@@ -101,8 +101,19 @@ test('a usage limit is told apart from the limits of one run and from other fail
     'Claude Code exited with code 1. Sign in to the terminal account again if its session expired.',
     'The worker did not finish within 20 minutes.',
     'The worker was stopped.',
-    'Codex stopped: stream disconnected before completion'
+    'Codex stopped: stream disconnected before completion',
+    // A line a command printed can end up in a failure; none of these is about the account.
+    'Claude Code exited with code 1: EDQUOT: disk quota exceeded, write. Sign in to the terminal account again if its session expired.',
+    'Claude Code exited with code 1: npm error 429 Too Many Requests - GET https://registry.example.com/pkg.',
+    'Claude Code exited with code 1: API rate limit exceeded for user ID 1234.',
+    'Codex stopped: container memory usage limit exceeded',
+    'Claude Code stopped: You\'ve hit your context window limit.',
+    'Claude Code stopped: You have reached your maximum output token limit.',
+    'Codex stopped: Rate limit reached for gpt-6 on tokens per min. Please try again in 1.2s.'
   ]) assert.equal(limitReached(new Error(message)), false, message);
+  for (const message of ['Claude Code stopped: Credit balance is too low.', 'Codex stopped: insufficient_quota', 'Codex stopped: You exceeded your current quota, please check your plan and billing details.', 'Claude Code stopped: you have reached your weekly usage limit.']) {
+    assert.equal(limitReached(message), true, message);
+  }
   assert.equal(limitReached(undefined), false);
 });
 
@@ -129,7 +140,7 @@ test('with "switch" another account of the same CLI takes the step over and the 
   assert.deepEqual(work().map(request => request.profile.name), ['main', 'spare']);
   const [first, second] = work().map(request => JSON.parse(request.prompt));
   assert.equal(first.taken_over, undefined);
-  assert.match(second.taken_over, /had no usage left.*"git status" and "git diff" first/);
+  assert.match(second.taken_over, /had no usage left.*look at the uncommitted changes first/);
   assert.equal(second.task, 'Build it');
   assert.equal(work()[1].settings.model, 'haiku', 'the task keeps its model under the same CLI');
 
@@ -174,7 +185,7 @@ test('a resumed session is not carried to the account that takes over', async ()
   assert.deepEqual([step.status, step.profile, step.resume ?? null], ['done', 'spare', null]);
 });
 
-test('named accounts take over across CLIs, the most quota first, and the step fails when none is left', async () => {
+test('named accounts take over across CLIs, Lead\'s account last, and a step nobody can finish goes back to its account', async () => {
   const used = { spare: 80, lead: 10, gpt: 5 };
   const limited = new Set(['main']);
   const { chat, start, work, profiles } = await setup({ onLimit: 'switch', poolAccounts: ['lead', 'spare', 'gpt', 'off', 'gem'] }, request => {
@@ -183,31 +194,34 @@ test('named accounts take over across CLIs, the most quota first, and the step f
   }, { quota: async profile => used[profile.name] });
   const runId = await start();
 
-  // Claude Code accounts come before Codex, and Lead's account after the other one, whatever the quota says.
+  // The same CLI comes before the other one, and Lead's account after every other account, whatever the quota says.
   limited.add('spare');
-  limited.add('lead');
+  limited.add('gpt');
   let entries = await (await chat.runStep(runId)).finished;
-  assert.deepEqual(work().map(request => request.profile.name), ['main', 'spare', 'lead', 'gpt']);
-  const codex = work().at(-1);
+  assert.deepEqual(work().map(request => request.profile.name), ['main', 'spare', 'gpt', 'lead']);
+  const codex = work()[2];
   assert.deepEqual([codex.executable, codex.settings.codexModel, codex.settings.model], ['/bin/codex', 'gpt-default', 'sonnet'], 'a Claude Code model does not follow the step to Codex');
   assert.match(codex.system, /^You are a headless Codex worker/);
   assert.equal(JSON.parse(codex.prompt).allowed_commands, undefined);
+  assert.equal(work()[3].settings.model, 'sonnet', 'nor back from Codex: the model was chosen for the first account');
   const [step] = chat.run(runId).steps;
-  assert.deepEqual([step.status, step.profile, step.accountId, step.model ?? null, step.tookOver], ['done', 'gpt', idOf(profiles[3]), null, ['main', 'spare', 'lead']]);
-  assert.ok(entries.some(entry => entry.text === 'lead reached its usage limit. Implement continues under gpt (Codex).'));
+  assert.deepEqual([step.status, step.profile, step.accountId, step.model ?? null, step.tookOver], ['done', 'lead', idOf(profiles[0]), null, ['main', 'spare', 'gpt']]);
+  assert.ok(entries.some(entry => entry.text === 'spare reached its usage limit. Implement continues under gpt (Codex).'));
+  assert.ok(entries.some(entry => entry.text === 'gpt reached its usage limit. Implement continues under lead (Claude Code).'));
 
-  // A second run: every account reached its limit a moment ago, so nobody is asked again but the step's own account.
-  limited.add('gpt');
+  // A second run: the others reached their limit a moment ago and are not asked again; Lead's account now has none left either.
+  limited.add('lead');
   const before = work().length;
   await chat.send('Another feature');
   await (async () => { while (chat.snapshot().busy) await tick(); })();
   await (await chat.approve(chat.snapshot().plan.id)).finished;
   const second = chat.snapshot().runs.find(run => run.id !== runId).id;
   entries = await (await chat.runStep(second)).finished;
-  assert.deepEqual(work().slice(before).map(request => request.profile.name), ['main', 'gpt'], 'gpt had not reached its limit yet; the others had');
+  assert.deepEqual(work().slice(before).map(request => request.profile.name), ['main', 'lead']);
+  // Nobody finished the step, so it is the planned account's again, with its model, for when its limit has reset.
   const failed = chat.run(second).steps[0];
-  assert.deepEqual([failed.status, failed.profile, failed.tookOver], ['failed', 'gpt', ['main']]);
-  assert.match(failed.summary, /You’ve hit your usage limit.*No other account is free to take the step over \(xdevAi\.squad\.poolAccounts\)\.$/);
+  assert.deepEqual([failed.status, failed.profile, failed.accountId, failed.model, failed.pooled ?? false, failed.tookOver ?? null], ['failed', 'main', idOf(profiles[1]), 'haiku', false, null]);
+  assert.match(failed.summary, /You've hit your session limit.*No other account is free to take the step over \(xdevAi\.squad\.poolAccounts\)\. The step is back with main\.$/);
 });
 
 test('an account whose quota reads 100% is not asked, and the one with the most quota left is', async () => {
@@ -223,7 +237,7 @@ test('an account whose quota reads 100% is not asked, and the one with the most 
 
 test('a Codex account named in the pool takes tasks, without a Claude Code model', async () => {
   const { chat, requests, settle } = await setup({ accountPool: 'roundRobin', poolAccounts: ['gpt', 'spare'] }, () => done(), {
-    plan: { parallel: true, tasks: [{ role: 'Implement', brief: 'One', model: 'haiku' }, { role: 'Implement', brief: 'Two', model: 'haiku' }, { role: 'Implement', brief: 'Three', model: 'gpt-6.2-sol' }] }
+    plan: { parallel: true, tasks: [{ role: 'Implement', brief: 'One', model: 'haiku' }, { role: 'Implement', brief: 'Two', model: 'claude-sonnet-5-5' }, { role: 'Implement', brief: 'Three', model: 'gpt-6.2-sol' }] }
   });
   await chat.send('Three things');
   await settle();
@@ -286,7 +300,7 @@ test('a Codex session file reads as a transcript, is found by its id, and is del
   await mkdir(join(account, 'sessions', '2026', '10', '02'), { recursive: true });
   const file = join(day, 'rollout-2026-11-28T17-11-43-thread-9.jsonl');
   const other = join(account, 'sessions', '2026', '10', '02', 'rollout-2026-10-02T09-00-00-thread-1.jsonl');
-  const similar = join(day, 'rollout-2026-11-28T18-00-00-other-thread-99.jsonl');
+  const similar = join(day, 'rollout-2026-11-28T18-00-00-other-thread-9.jsonl');
   await writeFile(file, rollout(cwd));
   await writeFile(other, '{}\n');
   await writeFile(similar, '{}\n');
@@ -294,6 +308,8 @@ test('a Codex session file reads as a transcript, is found by its id, and is del
   assert.equal(await codexSessionFile(account, 'thread-9'), file);
   assert.equal(await codexSessionFile(account, 'thread-1'), other);
   assert.equal(await codexSessionFile(account, 'thread-2'), undefined);
+  assert.equal(await codexSessionFile(account, 'other-thread-9'), similar);
+  for (const tail of ['9', 'read-9', '43-thread-9']) assert.equal(await codexSessionFile(account, tail), undefined, 'the end of another id, or of the time, finds nothing');
   assert.equal(await codexSessionFile(account, '../auth'), undefined, 'an id is never a path');
   assert.equal(await codexSessionFile(join(account, 'missing'), 'thread-9'), undefined);
 
@@ -385,4 +401,58 @@ test('a Codex reviewer gets the measured changes where git cannot diff in its sa
     assert.doesNotMatch(review.system, /must be run in a work tree/);
   }
   assert.deepEqual([codexGitReadOnly('win32'), codexGitReadOnly('linux'), codexGitReadOnly('darwin')], [true, false, false]);
+});
+
+test('a step whose new account fails for another reason, or is stopped while one is chosen, goes back to its account', async () => {
+  // The account that takes over is signed out: the step is not left with it.
+  const signedOut = await setup({ onLimit: 'switch' }, request => {
+    if (request.profile.name === 'main') throw new Error(claudeLimit);
+    throw new Error('Claude Code exited with code 1: Invalid API key · Please run /login. Sign in to the terminal account again if its session expired.');
+  });
+  let runId = await signedOut.start();
+  await (await signedOut.chat.runStep(runId)).finished;
+  assert.deepEqual(signedOut.work().map(request => request.profile.name), ['main', 'spare'], 'a failure that is not a usage limit moves the step no further');
+  let [step] = signedOut.chat.run(runId).steps;
+  assert.deepEqual([step.status, step.profile, step.model, step.pooled ?? false, step.tookOver ?? null], ['failed', 'main', 'haiku', false, null]);
+  assert.match(step.summary, /Invalid API key.*The step is back with main\.$/);
+
+  // The CLI of the account that would take over is not installed.
+  const missing = await setup({ onLimit: 'switch', poolAccounts: ['gpt'] }, () => { throw new Error(claudeLimit); });
+  missing.host.executable = async provider => {
+    if (provider === 'codex') throw new Error('Codex was not found.');
+    return '/bin/claude';
+  };
+  runId = await missing.start();
+  await (await missing.chat.runStep(runId)).finished;
+  [step] = missing.chat.run(runId).steps;
+  assert.deepEqual([step.status, step.profile, step.model, step.tookOver ?? null], ['failed', 'main', 'haiku', null]);
+  assert.match(step.summary, /^Codex was not found\. The step is back with main\.$/);
+
+  // Stop while the next account is being chosen: nobody takes over.
+  const controller = new AbortController();
+  const stopped = await setup({ onLimit: 'switch' }, () => { throw new Error(claudeLimit); }, { quota: async () => { controller.abort(); return 10; } });
+  runId = await stopped.start();
+  await (await stopped.chat.runStep(runId, undefined, controller.signal)).finished.catch(() => undefined);
+  [step] = stopped.chat.run(runId).steps;
+  assert.deepEqual([stopped.work().length, step.status, step.profile, step.tookOver ?? null], [1, 'failed', 'main', null]);
+  assert.ok(!stopped.chat.snapshot().entries.some(entry => /continues under/.test(entry.text)));
+});
+
+test('a name that a Claude Code account has does not bring a Codex account of that name into the pool', async () => {
+  const profiles = [
+    { provider: 'claude', name: 'lead', configDir: `/profiles/claude/${uuid(0)}` },
+    { provider: 'claude', name: 'work', configDir: `/profiles/claude/${uuid(1)}` },
+    { provider: 'codex', name: 'work', configDir: `/profiles/codex/${uuid(2)}` },
+    { provider: 'codex', name: 'gpt', configDir: `/profiles/codex/${uuid(3)}` }
+  ];
+  const plan = { parallel: true, tasks: [1, 2, 3].map(n => ({ role: 'Implement', brief: `Task ${n}` })) };
+  const byName = await setup({ accountPool: 'roundRobin', poolAccounts: ['work'] }, () => done(), { profiles, plan });
+  await byName.chat.send('Three things');
+  await byName.settle();
+  assert.deepEqual(byName.chat.snapshot().plan.jobs.map(job => job.cli ?? 'claude'), ['claude', 'claude', 'claude']);
+  // The Codex account of that name is named by its id; a name only Codex has is enough.
+  const byId = await setup({ accountPool: 'roundRobin', poolAccounts: ['work', idOf(profiles[2]), 'gpt'] }, () => done(), { profiles, plan });
+  await byId.chat.send('Three things');
+  await byId.settle();
+  assert.deepEqual(byId.chat.snapshot().plan.jobs.map(job => [job.profile, job.cli ?? 'claude']), [['work', 'claude'], ['work', 'codex'], ['gpt', 'codex']]);
 });

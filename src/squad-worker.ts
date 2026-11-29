@@ -35,15 +35,21 @@ export interface WorkerResult extends WorkerReport {
   denied: string[];
 }
 
+/** Words that name a limit of an account or its plan, between "your" and "limit". */
+const planWords = '(?:(?:session|weekly|monthly|daily|hourly|5-hour|usage|spend|spending|rate|plan|plan\'s|workspace|credit|fable|opus|sonnet|haiku|individual|org|organization\'s|channel\'s|team) ){0,3}';
+
 /**
  * How Claude Code and Codex say that an account has no usage left: a plan's session, weekly or monthly limit, a
- * spend limit, used-up credits, or a rate limit. Limits of one run (budget, turns, context) are not among them.
+ * spend limit, or used-up credits. The text of a failure can also hold a line a command printed, so the wording
+ * is narrow: a full disk, another service's 429, and the limits of one run (budget, turns, context, output
+ * tokens) are not among them.
  */
 const limitPattern = new RegExp([
-  'usage limit', 'usage_limit_reached', 'rate_limit_error',
-  'hit your (?:[\\w\'’-]+ ){0,3}(?:limit|spend cap)', 'reached your (?:[\\w\'’-]+ ){0,3}limit',
-  '(?:session|weekly|monthly|daily|hour) limit reached', 'out of (?:extra )?(?:usage|credits)', 'quota exceeded',
-  'too many requests', 'rate limit(?:ed| exceeded| reached)'
+  'your (?:[\\w-]+ )?usage limit', 'usage limit reached', 'usage_limit_reached', 'rate_limit_error', 'insufficient_quota',
+  `(?:hit|reached) your ${planWords}(?:limit|spend cap)`,
+  '(?:session|weekly|monthly|daily|hour) limit reached', 'out of (?:extra )?(?:usage|credits)',
+  'quota exceeded\\. check your plan', 'exceeded your current quota', 'credit balance is too low',
+  'API Error: 429', 'last status: 429'
 ].join('|'), 'i');
 
 /** Whether a worker failed because its account has no usage left, so that another account could do the work. */
@@ -610,7 +616,13 @@ export function runProcess(run: ProcessRun): Promise<void> {
       }
       if (!event || typeof event !== 'object') return;
       run.line(event as Record<string, unknown>, trimmed);
-      if (!lingering && !settled && run.answered?.()) lingering = setTimeout(leave, run.exitGraceMs ?? exitGraceMs);
+      const answered = run.answered?.();
+      if (!lingering && !settled && answered) lingering = setTimeout(leave, run.exitGraceMs ?? exitGraceMs);
+      else if (lingering && answered === false) {
+        // The CLI went on working after an answer; wait for the next one.
+        clearTimeout(lingering);
+        lingering = undefined;
+      }
     };
     child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
       buffer += chunk;

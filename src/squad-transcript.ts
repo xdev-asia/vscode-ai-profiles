@@ -134,7 +134,8 @@ export function parseCodexTranscript(text: string, cwd: string): TranscriptItem[
  */
 export async function codexSessionFile(configDir: string, sessionId: string): Promise<string | undefined> {
   if (!/^[A-Za-z0-9][\w-]{0,79}$/.test(sessionId)) return undefined;
-  const suffix = `-${sessionId}.jsonl`;
+  // The whole name: an id that is the end of another session's id must not find that session's file.
+  const wanted = new RegExp(`^rollout-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-${sessionId}\\.jsonl$`);
   const numbered = async (folder: string) => (await readdir(folder).catch(() => [] as string[])).filter(name => /^\d{1,4}$/.test(name)).sort().reverse();
   const root = join(configDir, 'sessions');
   // The newest days first: a session that is asked for is usually a recent one.
@@ -142,7 +143,7 @@ export async function codexSessionFile(configDir: string, sessionId: string): Pr
     for (const month of await numbered(join(root, year))) {
       for (const day of await numbered(join(root, year, month))) {
         const names = await readdir(join(root, year, month, day)).catch(() => [] as string[]);
-        const name = names.find(candidate => candidate.startsWith('rollout-') && candidate.endsWith(suffix));
+        const name = names.find(candidate => wanted.test(candidate));
         if (name) return join(root, year, month, day, name);
       }
     }

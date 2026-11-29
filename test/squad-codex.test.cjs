@@ -243,6 +243,17 @@ test('runCodex starts the CLI under the account, streams activity, and cleans up
   assert.deepEqual([kept.sessionId, kept.status, kept.tokens], ['thread-2', 'done', 6]);
   assert.equal(lingering.calls[0].child.killed, 'SIGTERM', 'the CLI was ended');
   assert.ok(Date.now() - began < 4_000, 'without waiting for the time limit');
+  // A Codex that starts another turn after an answer is still working: it is left alone, and the last answer counts.
+  const second = { ...report, summary: 'Second answer.' };
+  const again = fakeSpawn(child => {
+    child.stdout.write(lines({ type: 'thread.started', thread_id: 'thread-4' }, { type: 'turn.started' }, message(JSON.stringify(report)), { type: 'turn.completed' }, { type: 'turn.started' }));
+    setTimeout(() => {
+      child.stdout.end(lines(message(JSON.stringify(second)), { type: 'turn.completed' }));
+      child.emit('close', 0);
+    }, 200);
+  });
+  assert.equal(parseWorkerOutput(await runCodex(base, again.spawn, { exitGraceMs: 30 })).summary, 'Second answer.');
+  assert.equal(again.calls[0].child.killed, false);
   // Until the turn completes there is no answer to settle for: the run waits, and a stop still ends it.
   const working = fakeSpawn(child => { child.stdout.write(lines({ type: 'thread.started', thread_id: 'thread-3' }, { type: 'turn.started' }, message('Working on it.'))); });
   const stopWorking = new AbortController();

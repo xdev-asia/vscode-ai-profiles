@@ -759,7 +759,7 @@
             "The step fails with the CLI's message. You run it again later or give it another account.",
             "The step runs again under another account, and the run says which account took over from which."
           ],
-          "markdownDescription": "What a worker step does when its account reaches a usage limit of its plan (Claude Code or Codex). With `switch`, an account named in `xdevAi.squad.poolAccounts` takes over; with no names, another enabled account of the same CLI. An account of the same CLI comes first, then the one with the most quota left, and Lead's account last. The new account starts a fresh session in the same worktree and is told to continue from the changes already there. Lead and the AI review keep their own account."
+          "markdownDescription": "What a worker step does when its account reaches a usage limit of its plan (Claude Code or Codex). With `switch`, an account named in `xdevAi.squad.poolAccounts` takes over; with no names, another enabled account of the same CLI. Lead's account comes last; before it, an account of the same CLI comes first, then the one with the most quota left. A step that fails after a takeover goes back to its planned account. The new account starts a fresh session in the same worktree and is told to continue from the changes already there. Lead and the AI review keep their own account."
         },
         "xdevAi.squad.codexModel": {
           "type": "string",

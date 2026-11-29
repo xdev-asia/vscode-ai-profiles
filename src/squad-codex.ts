@@ -218,6 +218,8 @@ export class CodexOutcome {
   /** A top-level error, such as a reconnect notice; it ends the run only when no turn completes after it. */
   private notice?: string;
   private turns = 0;
+  /** A turn has started and not ended. */
+  private working = false;
   /** Input and output tokens of the session so far, as the last completed turn reports them. Input counts cached tokens too. */
   private tokens = 0;
   private readonly declined: string[] = [];
@@ -228,13 +230,18 @@ export class CodexOutcome {
       usage?: { input_tokens?: unknown; output_tokens?: unknown };
     };
     if (type === 'thread.started' && typeof thread_id === 'string') this.session = thread_id;
+    else if (type === 'turn.started') this.working = true;
     else if (type === 'turn.completed') {
       this.turns++;
+      this.working = false;
       this.notice = undefined;
       // Codex reports the totals of the whole session, also for a session that was resumed.
       const counts = [usage?.input_tokens, usage?.output_tokens];
       if (counts.every(count => typeof count === 'number' && Number.isFinite(count) && count >= 0)) this.tokens = (counts as number[])[0] + (counts as number[])[1];
-    } else if (type === 'turn.failed') this.error = String(error?.message ?? 'the turn failed');
+    } else if (type === 'turn.failed') {
+      this.working = false;
+      this.error = String(error?.message ?? 'the turn failed');
+    }
     // An "error" item inside a turn is a notice too, such as a warning about a feature; it is not read here.
     else if (type === 'error') this.notice = String(message ?? 'unknown error');
     else if (type === 'item.completed' && item?.type === 'agent_message' && typeof item.text === 'string') this.last = item.text;
@@ -247,6 +254,11 @@ export class CodexOutcome {
 
   get finished(): boolean {
     return this.turns > 0 && this.last !== undefined;
+  }
+
+  /** The answer is complete and no further turn is at work: the CLI only has to exit. */
+  get answered(): boolean {
+    return this.finished && !this.working;
   }
 
   /**
@@ -346,7 +358,7 @@ function startCodex(request: WorkerRequest, spawn: Spawn, exitGraceMs: number | 
       },
       done: () => outcome.finished || Boolean(outcome.failed),
       // Codex can stay open after its answer, for one when another run of the same account ended meanwhile.
-      answered: () => outcome.finished, exitGraceMs
+      answered: () => outcome.answered, exitGraceMs
     }))
     .then(() => {
       if (outcome.failed) throw new Error(`Codex stopped: ${outcome.failed.slice(0, 300)}`);

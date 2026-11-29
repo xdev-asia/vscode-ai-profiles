@@ -834,12 +834,15 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
   /**
    * The enabled accounts named in `poolAccounts`, Claude Code ones first. With no names: every enabled account of
    * `provider`. A Codex account is among them only when it is named or asked for, because its commands are
-   * confined by Codex's sandbox and not by the allowed list.
+   * confined by Codex's sandbox and not by the allowed list: a name that a Claude Code account also has means
+   * that Claude Code account, and the Codex one is then named by its id.
    */
   private poolCandidates(directory: { terminals: TerminalProfile[] }, options: SquadOptions, provider: TerminalProvider = 'claude'): TerminalProfile[] {
     const wanted = new Set(options.poolAccounts.map(name => name.trim()).filter(Boolean));
-    const listed = directory.terminals.filter(profile => !profile.disabled
-      && (wanted.size ? wanted.has(profile.name) || wanted.has(terminalProfileId(profile)) : profile.provider === provider));
+    const claudeNames = new Set(directory.terminals.filter(profile => profile.provider === 'claude').map(profile => profile.name));
+    const named = (profile: TerminalProfile) => wanted.has(terminalProfileId(profile))
+      || (wanted.has(profile.name) && (profile.provider === 'claude' || !claudeNames.has(profile.name)));
+    const listed = directory.terminals.filter(profile => !profile.disabled && (wanted.size ? named(profile) : profile.provider === provider));
     return [...listed.filter(profile => profile.provider === 'claude'), ...listed.filter(profile => profile.provider !== 'claude')];
   }
 
@@ -850,9 +853,9 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
 
   /**
    * The account that takes over a worker step from `failed`, which has no usage left: an enabled account named in
-   * `poolAccounts`, or with no names another account of the same CLI. An account of the same CLI comes first, then
-   * the one with the most quota left; Lead's account comes after the others, so an AI review of the step stays
-   * independent. Undefined when the user did not ask for a switch, or when no account is left.
+   * `poolAccounts`, or with no names another account of the same CLI. Lead's account comes after every other one,
+   * so an AI review of the step stays independent; before it, an account of the same CLI comes first, then the
+   * one with the most quota left. Undefined when the user did not ask for a switch, or when no account is left.
    */
   private async successor(failed: CliAgent, tried: ReadonlySet<string>): Promise<CliAgent | undefined> {
     const options = this.options();
@@ -869,7 +872,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     const ranked = candidates.map((profile, index) => ({ profile, index, used: used[index] ?? 50 }))
       // A reading of 100% means the account would stop at once too.
       .filter(item => item.used < 100)
-      .sort((a, b) => other(a.profile) - other(b.profile) || lead(a.profile) - lead(b.profile) || a.used - b.used || a.index - b.index);
+      .sort((a, b) => lead(a.profile) - lead(b.profile) || other(a.profile) - other(b.profile) || a.used - b.used || a.index - b.index);
     return ranked.length ? claudeAgent(ranked[0].profile) : undefined;
   }
 
@@ -891,9 +894,9 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     const assigned = jobs.map(job => {
       if (job.kind !== 'claude') return job;
       const agent = claudeAgent(order[next++ % order.length]);
-      // A Claude Code model chosen before the account was known means nothing to Codex, which keeps its own.
+      // A model chosen before the account was known is a Claude Code one; Codex keeps its own.
       const { model, ...task } = job;
-      const keep = model && !(agent.profile.provider === 'codex' && claudeAlias.test(model));
+      const keep = model && agent.profile.provider !== 'codex';
       return { ...task, ...(keep ? { model } : {}), profile: agent.name, accountId: agent.id, revision: agent.revision, pooled: true };
     });
     return { jobs: assigned, cursor: options.accountPool === 'roundRobin' ? (cursor + next) % pool.length : undefined };
@@ -1443,6 +1446,9 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     await this.updateRun(id, saved => Object.assign(saved.steps[index], { brief, status: 'running', gate: undefined, attempts: (saved.steps[index].attempts ?? 0) + 1 }), run);
     const context = this.stepContext(record, index);
     const elapsed = (saved: RunStep) => (saved.ms ?? 0) + Date.now() - started;
+    /** The step's account as planned. A step that fails after another account took it over goes back to it. */
+    const planned = { profile: step.profile, accountId: step.accountId, revision: step.revision, pooled: step.pooled, model: step.model, resume: step.resume };
+    let moved = false;
     /** The merge this step has open in its worktree, until it is committed or undone. */
     let merging: { tree: RunTree; change: string; branch: string; conflicts: string[] } | undefined;
     /** Undoes the open merge. Returns what to tell the user when that fails; the next run of the step, or finishing the run, tries again. */
@@ -1508,11 +1514,14 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
           const environment = settings.env && Object.keys(settings.env).length
             ? { note: 'Already set for your commands from the project\'s .env files. Do not look for, read, or print .env files.', names: Object.keys(settings.env).slice(0, 100) }
             : undefined;
+          const takenOver = !stopped ? undefined
+            : step.role === 'Review' ? 'Another worker started this review under an account that then had no usage left, and stopped without a report. Do the review from the start.'
+              : 'Another worker started this task under an account that then had no usage left, and stopped. What it changed so far may be in your working directory: look at the uncommitted changes first, keep what is right, and finish the task.';
           const request: WorkerRequest = {
             executable: await this.host!.executable(worker.profile.provider), profile: worker.profile, cwd: tree.path, role: step.role, mode: 'work',
             prompt: JSON.stringify({
               request: record.request, task: brief, repository: target, other_repositories: others.length ? others : undefined,
-              taken_over: stopped ? 'Another worker started this task under an account that then had no usage left, and stopped. What it changed so far may be in your working directory: look at "git status" and "git diff" first, keep what is right, and finish the task.' : undefined,
+              taken_over: takenOver,
               // The step was blocked on a question; this is the answer.
               your_question: step.answer ? step.question : undefined, answer: step.answer, merge: mergeNote || undefined,
               allowed_commands: commands,
@@ -1558,6 +1567,8 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
             const from = worker;
             this.limited.set(from.id, Date.now());
             const next = await this.successor(from, tried).catch(() => undefined);
+            // A stop while the next account was chosen: the step stays where it is.
+            run.signal.throwIfAborted();
             if (!next) {
               const advice = this.options().onLimit === 'switch'
                 ? 'No other account is free to take the step over (xdevAi.squad.poolAccounts).'
@@ -1565,6 +1576,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
               throw new Error(`${error instanceof Error ? error.message : 'The account has no usage left.'} ${advice}`, { cause: error });
             }
             tried.add(next.id);
+            moved = true;
             // A model is chosen for one CLI; the other CLI keeps its own.
             if (next.profile.provider !== from.profile.provider) model = undefined;
             const kept = model;
@@ -1658,9 +1670,13 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     } catch (error) {
       run.live = undefined;
       const trouble = await undoMerge();
-      const detail = `${run.signal.aborted ? 'Step stopped.' : error instanceof Error ? error.message : 'The step failed.'}${trouble}`;
+      // The account that took the step over did not finish it, so the next run starts with the planned account again.
+      const back = moved ? ` The step is back with ${planned.profile}.` : '';
+      const detail = `${run.signal.aborted ? 'Step stopped.' : error instanceof Error ? error.message : 'The step failed.'}${trouble}${back}`;
       // The reason replaces the summary of an earlier attempt, which no longer describes the step.
-      await this.updateRun(id, saved => { Object.assign(saved.steps[index], { status: 'failed', summary: shorten(detail, 600), ms: elapsed(saved.steps[index]) }); }).catch(() => undefined);
+      await this.updateRun(id, saved => {
+        Object.assign(saved.steps[index], { status: 'failed', summary: shorten(detail, 600), ms: elapsed(saved.steps[index]) }, moved ? { ...planned, tookOver: undefined } : {});
+      }).catch(() => undefined);
       throw new Error(`${step.role}: ${detail}`, { cause: error });
     }
   }
