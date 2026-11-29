@@ -92,13 +92,13 @@ test('worker output is parsed from the structured result', () => {
   assert.deepEqual(parsed, {
     status: 'done', summary: 'Added the endpoint', filesChanged: ['src/a.ts'], tests: 'npm test passed', memory: ['Use zod for input'],
     artifacts: [{ name: 'API design', content: '# Design' }],
-    sessionId: 'session-1', costUsd: 0.25, turns: 4, denied: ['Bash: curl https://example.com']
+    sessionId: 'session-1', costUsd: 0.25, tokens: 0, turns: 4, denied: ['Bash: curl https://example.com']
   });
   assert.throws(() => parseWorkerOutput(result({ subtype: 'error_max_budget_usd', is_error: true })), /budget limit/);
   assert.throws(() => parseWorkerOutput(result({ structured_output: { status: 'maybe', summary: 'x' } })), /structured report/);
   assert.throws(() => parseWorkerOutput('not json'), /JSON result/);
   assert.deepEqual(parsePlanOutput(result({ structured_output: { reply: 'Plan', tasks: [{ role: 'Implement', brief: 'Build' }] } })),
-    { reply: 'Plan', tasks: [{ role: 'Implement', brief: 'Build' }], costUsd: 0.25, sessionId: 'session-1' });
+    { reply: 'Plan', tasks: [{ role: 'Implement', brief: 'Build' }], costUsd: 0.25, tokens: 0, sessionId: 'session-1' });
 });
 
 function fakeSpawn(behave) {
@@ -143,11 +143,13 @@ test('runClaude spawns the CLI in the worktree and can be stopped', async () => 
   assert.equal(hanging.calls[0].child.killed, 'SIGTERM');
 
   // The stop is reported once the CLI has ended, so nothing still writes to the worktree when the caller goes on.
-  const slow = fakeSpawn(child => { child.kill = signal => { child.killed = signal; return true; }; });
+  let ready = false;
+  const slow = fakeSpawn(child => { child.kill = signal => { child.killed = signal; return true; }; ready = true; });
   const stopper = new AbortController();
   let settled = false;
   const stopping = runClaude({ ...request, signal: stopper.signal }, slow.spawn).catch(error => { settled = true; return error; });
-  await new Promise(resolve => setTimeout(resolve, 10));
+  // On a busy machine the CLI can start later than any fixed wait; stop only once this stand-in is in place.
+  while (!ready) await new Promise(resolve => setImmediate(resolve));
   stopper.abort();
   await new Promise(resolve => setTimeout(resolve, 50));
   assert.equal(slow.calls[0].child.killed, 'SIGTERM');

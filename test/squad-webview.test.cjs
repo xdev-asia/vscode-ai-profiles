@@ -463,7 +463,7 @@ test('a step that merges a left-out run has no Open in terminal', () => {
   assert.deepEqual(ui.$$('#run-list .step-controls button').map(node => node.textContent), ['Run headless', 'Skip step']);
 });
 
-test('a Codex task and step are named as Codex, without the terminal and transcript of Claude Code steps', () => {
+test('a Codex task and step are named as Codex, without the terminal of Claude Code steps, and with tokens for a cost', () => {
   const codex = { id: 'codex:9', kind: 'terminal', name: 'gpt', detail: 'Codex' };
   const ui = mount();
   ui.post({ ...state({ plan: { id: 'p1', repos: ['.'], jobs: [{ ...job('Implement', '.'), profile: 'gpt', cli: 'codex' }, job('Review', '.')] } }), accounts: [...accounts, codex] });
@@ -485,5 +485,23 @@ test('a Codex task and step are named as Codex, without the terminal and transcr
   second.post(state({ runs: [run], busyRuns: [], working: [] }));
   assert.deepEqual(second.$$('#run-list .step-controls button').map(node => node.textContent), ['Send answer', 'Run again', 'Skip step'], 'no Open in terminal for a Codex step');
   const actions = second.$$('#run-list li.run .actions button').map(node => node.textContent);
-  assert.ok(actions.includes('Resume Implement') && actions.includes('Transcript Review') && !actions.includes('Transcript Implement'));
+  assert.ok(actions.includes('Resume Implement') && actions.includes('Transcript Review') && actions.includes('Transcript Implement'));
+
+  // A finished Codex step shows its tokens, and the run their sum beside the cost of its Claude Code steps.
+  const third = mount();
+  third.post({ ...state({ runs: [{
+    ...run, status: 'done', finished: 60_000, costUsd: 0.2, tokens: 1_290_076,
+    steps: [
+      { ...job('Implement'), profile: 'gpt', accountId: 'codex:9', status: 'done', ms: 20_000, attempts: 1, tokens: 90_076, tookOver: ['alex', 'sam'] },
+      { ...job('Review'), status: 'done', ms: 5_000, attempts: 1, costUsd: 0.2 }
+    ]
+  }], busyRuns: [], working: [], onLimit: 'switch' }) });
+  const rows = third.$$('#run-list .step');
+  assert.match(rows[0].querySelector('span').textContent, /^Implement · gpt · .*20s · 90\.1k tokens$/);
+  assert.equal(rows[0].querySelector('.took-over').textContent, 'Took over from alex, sam, which reached its usage limit.');
+  assert.equal(rows[1].querySelector('.took-over'), null);
+  assert.match(rows[1].querySelector('span').textContent, /\$0\.20$/);
+  assert.match(third.$('#run-list li.run > small').textContent, / · \$0\.20 · 1\.3M tokens$/);
+  assert.match(third.$('#chat-mode').textContent, /switches account at a usage limit$/);
+  assert.doesNotMatch(second.$('#chat-mode').textContent, /usage limit/);
 });

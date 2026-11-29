@@ -151,12 +151,12 @@ test('a Codex run comes back as the result the Squad reads', () => {
     { type: 'item.completed', item: { type: 'error', message: 'Under-development features enabled: prefer_mxc.' } },
     { type: 'turn.started' }, message('I will change the file.'),
     { type: 'item.completed', item: { type: 'command_execution', command: 'bash -lc "curl example.com"', status: 'declined' } },
-    message(JSON.stringify(report)), { type: 'turn.completed', usage: { input_tokens: 10 } }
+    message(JSON.stringify(report)), { type: 'turn.completed', usage: { input_tokens: 10, cached_input_tokens: 4, output_tokens: 2 } }
   ]) outcome.read(event);
   assert.equal(outcome.failed, undefined, 'a notice item is not a failure');
   assert.equal(outcome.finished, true);
   const result = parseWorkerOutput(outcome.result());
-  assert.deepEqual([result.status, result.summary, result.filesChanged, result.sessionId, result.costUsd, result.turns], ['done', 'Changed the status.', ['README.md'], '01a2-thread', 0, 1]);
+  assert.deepEqual([result.status, result.summary, result.filesChanged, result.sessionId, result.costUsd, result.tokens, result.turns], ['done', 'Changed the status.', ['README.md'], '01a2-thread', 0, 12, 1]);
   assert.deepEqual(result.denied, ['Bash: curl example.com']);
   assert.equal(result.question, undefined);
   assert.deepEqual(result.artifacts, []);
@@ -164,11 +164,11 @@ test('a Codex run comes back as the result the Squad reads', () => {
   const plan = new CodexOutcome();
   plan.read(message(JSON.stringify({ reply: 'Plan', parallel: null, tasks: [{ role: 'Implement', brief: 'Build', repo: null, model: null }] })));
   plan.read({ type: 'turn.completed' });
-  assert.deepEqual(parsePlanOutput(plan.result()), { reply: 'Plan', tasks: [{ role: 'Implement', brief: 'Build' }], costUsd: 0 });
+  assert.deepEqual(parsePlanOutput(plan.result()), { reply: 'Plan', tasks: [{ role: 'Implement', brief: 'Build' }], costUsd: 0, tokens: 0 });
   const gate = new CodexOutcome();
   gate.read(message('{"verdict":"changes","reason":"No test."}'));
   gate.read({ type: 'turn.completed' });
-  assert.deepEqual(parseGateOutput(gate.result()), { verdict: 'changes', reason: 'No test.', costUsd: 0 });
+  assert.deepEqual(parseGateOutput(gate.result()), { verdict: 'changes', reason: 'No test.', costUsd: 0, tokens: 0 });
 
   const failed = new CodexOutcome();
   failed.read({ type: 'turn.failed', error: { message: 'You have hit your usage limit.' } });
@@ -233,6 +233,35 @@ test('runCodex starts the CLI under the account, streams activity, and cleans up
   // The same entry point runs either CLI by the account's provider.
   assert.equal(parseWorkerOutput(await runWorker(base, done.spawn)).sessionId, 'thread-1');
   await assert.rejects(runCodex({ ...base, profile: { ...profile, provider: 'claude' } }, done.spawn), /Codex terminal account/);
+
+  // A Codex that has answered but does not exit is ended after a short wait, and its answer is the result.
+  const lingering = fakeSpawn(child => {
+    child.stdout.write(lines({ type: 'thread.started', thread_id: 'thread-2' }, { type: 'turn.started' }, message(JSON.stringify(report)), { type: 'turn.completed', usage: { input_tokens: 5, output_tokens: 1 } }));
+  });
+  const began = Date.now();
+  const kept = parseWorkerOutput(await runCodex(base, lingering.spawn, { exitGraceMs: 30 }));
+  assert.deepEqual([kept.sessionId, kept.status, kept.tokens], ['thread-2', 'done', 6]);
+  assert.equal(lingering.calls[0].child.killed, 'SIGTERM', 'the CLI was ended');
+  assert.ok(Date.now() - began < 4_000, 'without waiting for the time limit');
+  // A Codex that starts another turn after an answer is still working: it is left alone, and the last answer counts.
+  const second = { ...report, summary: 'Second answer.' };
+  const again = fakeSpawn(child => {
+    child.stdout.write(lines({ type: 'thread.started', thread_id: 'thread-4' }, { type: 'turn.started' }, message(JSON.stringify(report)), { type: 'turn.completed' }, { type: 'turn.started' }));
+    setTimeout(() => {
+      child.stdout.end(lines(message(JSON.stringify(second)), { type: 'turn.completed' }));
+      child.emit('close', 0);
+    }, 200);
+  });
+  assert.equal(parseWorkerOutput(await runCodex(base, again.spawn, { exitGraceMs: 30 })).summary, 'Second answer.');
+  assert.equal(again.calls[0].child.killed, false);
+  // Until the turn completes there is no answer to settle for: the run waits, and a stop still ends it.
+  const working = fakeSpawn(child => { child.stdout.write(lines({ type: 'thread.started', thread_id: 'thread-3' }, { type: 'turn.started' }, message('Working on it.'))); });
+  const stopWorking = new AbortController();
+  const unfinished = runCodex({ ...base, signal: stopWorking.signal }, working.spawn, { exitGraceMs: 30 });
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(working.calls[0].child.killed, false, 'a run without its answer is left alone');
+  stopWorking.abort();
+  await assert.rejects(unfinished);
 
   const limit = fakeSpawn(child => {
     child.stdout.end(lines({ type: 'thread.started', thread_id: 't' }, { type: 'turn.failed', error: { message: 'You have hit your usage limit.' } }));
@@ -337,7 +366,8 @@ test('a role with a Codex account works through Squad like one with Claude Code'
   assert.deepEqual(worker.accounts, profiles.map(item => item.configDir), 'it is kept out of every account, of every provider');
   assert.match(chat.snapshot().entries.find(entry => entry.author === 'Implement').profile, /^codex-dev · Codex/);
   assert.deepEqual(chat.run(runId).sessions.map(session => [session.profileId, session.sessionId]), [[`codex:${uuid(1)}`, 'thread-9']]);
-  await assert.rejects(chat.transcript(runId), /A transcript can be shown for Claude Code sessions only\. Resume this Codex session in a terminal/);
+  // The transcript is read from the session file in the Codex account's folder, which this account does not have.
+  await assert.rejects(chat.transcript(runId), /The transcript of this session is no longer on disk/);
 
   // Feedback continues the Codex session under the Codex account; another account starts fresh.
   await chat.requestChanges(runId, 'Rename the function.');
@@ -352,4 +382,41 @@ test('a role with a Codex account works through Squad like one with Claude Code'
   await call('squad_run_step', { runId, waitSeconds: 20 }).catch(() => undefined);
   host.broken = false;
   assert.equal(requests.length, before, 'no worker was started');
+});
+
+test('on Windows one Codex run works at a time, and a stop while waiting does not hold up the next', async () => {
+  const base = { ...request, executable: join('/bin', 'codex'), accounts: [own] };
+  const order = [];
+  const make = name => fakeSpawn(child => {
+    order.push(`start ${name}`);
+    setTimeout(() => {
+      child.stdout.end(lines({ type: 'thread.started', thread_id: name }, message(JSON.stringify(report)), { type: 'turn.completed' }));
+      order.push(`end ${name}`);
+      child.emit('close', 0);
+    }, 30);
+  });
+  const [a, b, c] = ['a', 'b', 'c'].map(make);
+  const stop = new AbortController();
+  const runs = [
+    runCodex(base, a.spawn, { platform: 'win32' }),
+    runCodex({ ...base, signal: stop.signal }, b.spawn, { platform: 'win32' }),
+    runCodex(base, c.spawn, { platform: 'win32' })
+  ];
+  stop.abort();
+  const settled = await Promise.allSettled(runs);
+  assert.deepEqual(settled.map(result => result.status), ['fulfilled', 'rejected', 'fulfilled']);
+  assert.deepEqual(order, ['start a', 'end a', 'start c', 'end c'], 'the third waits for the first, not for the stopped second');
+  assert.equal(b.calls.length, 0, 'a run stopped while waiting never starts');
+  assert.deepEqual(settled.filter(result => result.status === 'fulfilled').map(result => parseWorkerOutput(result.value).sessionId), ['a', 'c']);
+
+  // A failing run does not block the ones behind it.
+  const failing = fakeSpawn(child => { child.stderr.end('Not logged in\n'); child.emit('close', 1); });
+  const after = make('d');
+  const next = await Promise.allSettled([runCodex(base, failing.spawn, { platform: 'win32' }), runCodex(base, after.spawn, { platform: 'win32' })]);
+  assert.deepEqual(next.map(result => result.status), ['rejected', 'fulfilled']);
+
+  // On other systems runs start together.
+  order.length = 0;
+  await Promise.all([runCodex(base, make('e').spawn, { platform: 'linux' }), runCodex(base, make('f').spawn, { platform: 'linux' })]);
+  assert.deepEqual(order, ['start e', 'start f', 'end e', 'end f']);
 });

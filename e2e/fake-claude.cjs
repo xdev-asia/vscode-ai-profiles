@@ -3,10 +3,12 @@
 // - a task "Create NAME.md" creates that file, after a moment so that parallel runs overlap;
 // - a task "Set NAME.md to WORD" writes WORD to that file, so two such tasks conflict;
 // - a prompt with "merge" resolves the open merge by keeping both sides of each conflicting file;
-// - a task with "Ask first" reports "blocked" with a question, and the answer creates ANSWER.md.
+// - a task with "Ask first" reports "blocked" with a question, and the answer creates ANSWER.md;
+// - a task with "No usage for ACCOUNT-FOLDER" ends as Claude Code does when that account has reached its usage
+//   limit; under any other account the rest of the task is done.
 // Without `-p` it is the interactive CLI: it prints a line and ends.
 const { readFileSync, writeFileSync } = require('node:fs');
-const { join } = require('node:path');
+const { basename, join } = require('node:path');
 
 if (!process.argv.includes('-p')) {
   console.log('stand-in for Claude Code');
@@ -34,6 +36,11 @@ process.stdin.on('end', () => {
     writeFileSync(join(process.cwd(), file), `${content}\n`);
   };
 
+  const limited = /No usage for ([\w-]+)/.exec(task)?.[1];
+  if (limited && limited === basename(process.env.CLAUDE_CONFIG_DIR ?? '')) {
+    emit({ type: 'result', subtype: 'success', is_error: true, total_cost_usd: 0, num_turns: 1, session_id: `fake-${process.pid}`, result: 'You\'ve hit your session limit · resets 3pm' });
+    return;
+  }
   if (prompt.merge) {
     const files = prompt.merge.conflicting_files ?? [];
     for (const file of files) {
@@ -61,5 +68,6 @@ process.stdin.on('end', () => {
   }
   const file = /Create ([\w.-]+\.md)/.exec(task)?.[1];
   if (file) create(file, file);
-  report({ status: 'done', summary: file ? `Created ${file}.` : 'Nothing to do.', files_changed: file ? [file] : [] }, Number(process.env.XDEV_E2E_WORK_MS ?? 3_000));
+  const summary = `${file ? `Created ${file}.` : 'Nothing to do.'}${prompt.taken_over ? ' Took the task over.' : ''}`;
+  report({ status: 'done', summary, files_changed: file ? [file] : [] }, Number(process.env.XDEV_E2E_WORK_MS ?? 3_000));
 });

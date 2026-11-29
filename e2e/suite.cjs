@@ -280,6 +280,37 @@ exports.run = async () => {
     }
   });
 
+  await step('an account at its usage limit hands its step to another account when the setting says "switch"', async () => {
+    const squadConfig = () => vscode.workspace.getConfiguration('xdevAi.squad');
+    const { client: session, call } = await client();
+    const submit = async file => {
+      const { plan } = await call('xdev_squad_submit_plan', {
+        request: `Trial: ${file} under an account without usage`, summary: 'One task whose account is at its limit',
+        tasks: [{ role: 'Implement', brief: `No usage for ${account.split(':')[1]}. Create ${file}`, account }]
+      });
+      const { run } = await within(call('xdev_squad_approve_plan', { planId: plan.id }), 60_000, 'Approving the plan');
+      return within(call('xdev_squad_run_step', { runId: run.id, waitSeconds: 60 }), 70_000, 'The step');
+    };
+    try {
+      // As installed, the step stops and says which setting continues it.
+      const stopped = (await submit('STOPPED.md')).run;
+      if (stopped.steps[0].status !== 'failed' || !/hit your session limit.*xdevAi\.squad\.onUsageLimit/.test(stopped.steps[0].summary)) throw new Error(`the step did not stop at the limit: ${JSON.stringify(stopped.steps[0])}`);
+      await within(call('xdev_squad_finish_run', { runId: stopped.id }), 60_000, 'Finishing the stopped run');
+
+      await squadConfig().update('onUsageLimit', 'switch', vscode.ConfigurationTarget.Global);
+      const switched = (await submit('LIMIT.md')).run;
+      const done = switched.steps[0];
+      if (done.status !== 'done' || done.account !== 'e2e-spare' || done.tookOverFrom?.join() !== 'e2e-worker' || !/Took the task over/.test(done.summary)) throw new Error(`no account took over: ${JSON.stringify(done)}`);
+      const tree = switched.repositories[0];
+      if (!tree.commit || !existsSync(join(tree.worktree, 'LIMIT.md'))) throw new Error(`LIMIT.md is not committed: ${JSON.stringify(tree)}`);
+      if ((await call('xdev_squad_status')).onUsageLimit !== 'switch') throw new Error('the status does not show the setting');
+      return `${done.tookOverFrom.join()} → ${done.account}; ${done.summary}`;
+    } finally {
+      await squadConfig().update('onUsageLimit', undefined, vscode.ConfigurationTarget.Global);
+      await session.close();
+    }
+  });
+
   await step('a client shares artifacts, and the Memory & Artifacts tab opens', async () => {
     const { client: session, call } = await client();
     try {

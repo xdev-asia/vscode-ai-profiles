@@ -15,7 +15,7 @@ import {
 } from './mcp-control';
 import type { McpConnection, McpTool } from './mcp-transport';
 import { artifactContentLimit, artifactDescriptionLimit, artifactKinds, artifactNameLimit, type SquadArtifact } from './squad-artifacts';
-import { approvers, chatPromptLimit, poolModes, workerCli, type LiveActivity, type PoolMode, type RunRecord, type RunStep, type SquadChat, type SquadChatEntry } from './squad-chat';
+import { approvers, chatPromptLimit, poolModes, workerCli, workerProviders, type LiveActivity, type PoolMode, type RunRecord, type RunStep, type SquadChat, type SquadChatEntry } from './squad-chat';
 import {
   maxNoteLength, maxTags, terminalProfileId, terminalProviderIds, type TerminalProfile, type TerminalProfiles, type TerminalProvider
 } from './terminal-profiles';
@@ -493,15 +493,15 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
       const done = await remove(String(id));
       return done ? { done } : declined;
     }),
-    manageTool('squad_set_pool', 'Set how Squad workers choose Claude Code accounts: role (each role’s own account), roundRobin, or quota (most quota left), and which account ids are in the pool. An empty list uses every enabled Claude Code account.', false, {
+    manageTool('squad_set_pool', 'Set how Squad workers choose accounts: role (each role’s own account), roundRobin, or quota (most quota left), and which Claude Code and Codex account ids are in the pool. An empty list uses every enabled Claude Code account; a Codex account is in the pool only when it is listed. With xdevAi.squad.onUsageLimit set to "switch", the same list names the accounts that take over a step whose account has no usage left.', false, {
       mode: { type: 'string', enum: [...poolModes] },
       accounts: { type: 'array', items: { type: 'string', maxLength: 200 }, maxItems: 50 }
     }, async ({ mode, accounts: ids }) => {
       if (!poolModes.includes(mode as PoolMode)) throw new Error('Unknown pool mode.');
-      const claude = await profiles.list('claude');
+      const workers = (await profiles.list()).filter(profile => workerProviders.includes(profile.provider));
       const chosen = [...new Set((ids as unknown[]).map(String))];
-      const unknown = chosen.filter(id => !claude.some(profile => terminalProfileId(profile) === id));
-      if (unknown.length) throw new Error(`Not a Claude Code account id: ${unknown.join(', ')}.`);
+      const unknown = chosen.filter(id => !workers.some(profile => terminalProfileId(profile) === id));
+      if (unknown.length) throw new Error(`Not a Claude Code or Codex account id: ${unknown.join(', ')}.`);
       await needs(host?.setPool)(mode as PoolMode, chosen);
       return { mode, accounts: chosen };
     })
@@ -513,16 +513,18 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
     index, role: step.role, account: step.profile, kind: step.kind ?? 'api', cli: workerCli(step), repo: step.repo, model: step.model, status: step.status,
     // In a combined run: the left-out run this step merges, resolving its conflicts.
     resolvesRunId: step.resolves,
+    // Accounts that reached their usage limit on this step before "account" took it over.
+    tookOverFrom: step.tookOver,
     ...(brief ? {} : {
       brief: clip(step.brief, 1_000), summary: step.summary === undefined ? undefined : clip(step.summary, 4_000),
       question: step.status === 'blocked' ? step.question : undefined,
       files: step.files?.slice(0, 80), review: step.gate && { verdict: step.gate.verdict, reason: step.gate.reason, by: step.gate.by },
-      costUsd: step.costUsd, seconds: step.ms === undefined ? undefined : Math.round(step.ms / 1_000), attempts: step.attempts
+      costUsd: step.costUsd, tokens: step.tokens, seconds: step.ms === undefined ? undefined : Math.round(step.ms / 1_000), attempts: step.attempts
     })
   });
   const runView = (record: RunRecord, brief = false) => ({
     id: record.id, request: clip(record.prompt, brief ? 200 : 500), status: record.status, approver: record.approver,
-    startedAt: iso(record.time), costUsd: Number(record.costUsd.toFixed(4)),
+    startedAt: iso(record.time), costUsd: Number(record.costUsd.toFixed(4)), tokens: record.tokens,
     currentStep: record.status === 'active' ? squad.currentStep(record) : null,
     // Runs of one parallel plan share a batch; finished ones can be combined with xdev_squad_combine.
     batch: record.batch, combinedInto: record.combinedInto,
@@ -624,7 +626,7 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
     squadReadTool('squad_status', 'See xDev Squad: whether a worker is running and what it is doing, the pending plan, the account each role uses, the account pool mode, and every kept run with the status of its steps (active, done, or stopped).', {}, async () => {
       const snapshot = squad.snapshot();
       return {
-        ...activity(), pendingPlan: planView(), roles: await squad.roster(), accountPool: snapshot.accountPool, defaultApprover: snapshot.approver,
+        ...activity(), pendingPlan: planView(), roles: await squad.roster(), accountPool: snapshot.accountPool, onUsageLimit: snapshot.onLimit, defaultApprover: snapshot.approver,
         runs: snapshot.runs.map(record => runView(record, true))
       };
     }),

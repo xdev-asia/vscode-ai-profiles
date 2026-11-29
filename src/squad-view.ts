@@ -9,12 +9,13 @@ import {
 } from './terminal-profiles';
 import { chat, providers } from './core';
 import { isRole, noteLimit, readTask, roles, SquadStore, type Role } from './squad';
-import { approvalSettings, disposableRun, poolModes, runName, settledAt, SquadChat, type RunTree, type SquadOptions, type WorkerHost } from './squad-chat';
+import { approvalSettings, disposableRun, limitActions, poolModes, runName, settledAt, SquadChat, type RunTree, type SquadOptions, type WorkerHost } from './squad-chat';
 import { readClaudeQuota } from './account-usage';
+import { highestUse, type UsageStatus } from './usage-status';
 import { allEnvFiles, envFilesFor, loadEnv } from './squad-env';
 import { mcpControl, mcpServerName, onMcpChanged } from './mcp-control';
 import { artifactContentLimit, artifactKinds, artifactLink, SquadArtifacts } from './squad-artifacts';
-import { transcriptMarkdown } from './squad-transcript';
+import { removeCodexSessions, transcriptMarkdown } from './squad-transcript';
 import { readMcpGrants, readProjectMcp, workerMcp, type McpGrant } from './squad-mcp';
 import { folderSize, formatBytes, freeBytes, removeFolders, sessionFolder, sessionFolders } from './squad-storage';
 import { FileMemento, workspaceKey } from './squad-state';
@@ -42,7 +43,9 @@ function approval(): Pick<SquadOptions, 'planApproval' | 'approver'> {
 
 function squadOptions(): SquadOptions {
   const pool = squadSetting<string>('accountPool', 'role');
+  const onLimit = squadSetting<string>('onUsageLimit', 'stop');
   return {
+    onLimit: limitActions.find(candidate => candidate === onLimit) ?? 'stop',
     leadSessionTurns: Number(squadSetting<number>('leadSessionTurns', 20)),
     ...approval(),
     accountPool: poolModes.find(candidate => candidate === pool) ?? 'role',
@@ -187,9 +190,10 @@ function workspaceIdentity(): string | undefined {
 }
 
 export function registerSquad(
-  context: vscode.ExtensionContext, accounts: Accounts, profiles: TerminalProfiles, onProfilesChanged: vscode.Event<void>
+  context: vscode.ExtensionContext, accounts: Accounts, profiles: TerminalProfiles, onProfilesChanged: vscode.Event<void>,
+  usage?: Pick<UsageStatus, 'usage'>
 ): SquadChat {
-  const view = new SquadView(context, accounts, profiles);
+  const view = new SquadView(context, accounts, profiles, usage);
   context.subscriptions.push(
     view,
     vscode.window.registerWebviewViewProvider(viewId, view),
@@ -269,7 +273,8 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly accounts: Accounts,
-    private readonly profiles: TerminalProfiles
+    private readonly profiles: TerminalProfiles,
+    usage?: Pick<UsageStatus, 'usage'>
   ) {
     const identity = workspaceIdentity();
     const key = identity ? workspaceKey(identity) : undefined;
@@ -321,12 +326,19 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       },
       options: squadOptions,
       quota: async profile => {
-        const usage = await readClaudeQuota(profile.configDir);
-        return usage.windows.length ? Math.max(...usage.windows.map(window => window.used)) : undefined;
+        // Codex: the rate-limit windows the account status last read. Claude Code: the newest sample of its status line.
+        if (profile.provider !== 'claude') return highestUse(usage?.usage(terminalProfileId(profile)));
+        const sample = await readClaudeQuota(profile.configDir);
+        return sample.windows.length ? Math.max(...sample.windows.map(window => window.used)) : undefined;
       },
-      forgetSessions: async paths => {
-        const accounts = await profiles.list('claude');
-        await removeFolders(accounts.flatMap(account => paths.map(path => sessionFolder(account.configDir, path))));
+      forgetSessions: async (paths, sessions = []) => {
+        const accounts = await profiles.list();
+        await removeFolders(accounts.filter(account => account.provider === 'claude').flatMap(account => paths.map(path => sessionFolder(account.configDir, path))));
+        // Codex keeps a session by its id, not by its folder: only the sessions of this run are deleted.
+        for (const account of accounts.filter(candidate => candidate.provider === 'codex')) {
+          const ids = sessions.filter(session => session.profileId === terminalProfileId(account)).map(session => session.sessionId);
+          if (ids.length) await removeCodexSessions(account.configDir, ids);
+        }
       }
     };
     const artifacts = new SquadArtifacts(key ? join(context.globalStorageUri.fsPath, 'squad-artifacts', key)

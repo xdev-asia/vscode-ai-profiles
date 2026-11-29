@@ -169,7 +169,7 @@ export function activate(context: vscode.ExtensionContext): XDevAI {
   const auditOutput = vscode.window.createOutputChannel('xDev AI Audit');
   const audit = new AuditLog(join(context.globalStorageUri.fsPath, 'audit', 'audit.jsonl'), auditOutput);
   const terminals = registerAiTerminals(context, profiles, audit);
-  const squad = registerSquad(context, accounts, profiles, terminals.onDidChange);
+  const squad = registerSquad(context, accounts, profiles, terminals.onDidChange, terminals.usage);
   const apiProfilesChanged = new vscode.EventEmitter<void>();
   const apiProfiles = vscode.window.createTreeView<ApiAccountItem>('xdevAi.apiAccounts', {
     treeDataProvider: {
