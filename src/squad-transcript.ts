@@ -1,9 +1,10 @@
-import { readFile, stat } from 'node:fs/promises';
-import { describeTool } from './squad-worker';
+import { readdir, readFile, rm, stat } from 'node:fs/promises';
+import { join } from 'node:path';
+import { describeTool, shortPath } from './squad-worker';
 
 export type TranscriptKind = 'prompt' | 'text' | 'tool' | 'result' | 'error';
 
-/** One thing a worker was told, said, or did in a Claude Code session. */
+/** One thing a worker was told, said, or did in a Claude Code or Codex session. */
 export interface TranscriptItem {
   kind: TranscriptKind;
   text: string;
@@ -71,11 +72,106 @@ export function parseTranscript(text: string, cwd: string): TranscriptItem[] {
   return items;
 }
 
-export async function readTranscript(file: string, cwd: string): Promise<TranscriptItem[]> {
-  const info = await stat(file).catch(() => undefined);
-  if (!info) throw new Error('The transcript of this session is no longer on disk.');
+/** The command of a Codex item: the last argument of the shell Codex starts, or the words of the command itself. */
+function codexItemCommand(command: unknown): string {
+  if (typeof command === 'string') return command;
+  if (!Array.isArray(command)) return '';
+  const words = command.filter((word): word is string => typeof word === 'string');
+  return /(?:powershell|pwsh|bash|zsh|sh)(?:\.exe)?$/i.test(words[0] ?? '') && words.length > 2 ? words[words.length - 1] : words.join(' ');
+}
+
+/**
+ * Reads the lines of a Codex session file (a "rollout", JSON Lines) as a transcript: what the worker was asked,
+ * what it said, each command it ran with its output, and each file it changed. The file also holds Codex's own
+ * instructions, tool definitions and token counts; those are left out. File paths are shown relative to `cwd`.
+ */
+export function parseCodexTranscript(text: string, cwd: string): TranscriptItem[] {
+  const items: TranscriptItem[] = [];
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    let entry: { timestamp?: unknown; type?: unknown; payload?: { type?: unknown; item?: Record<string, unknown> } };
+    try {
+      entry = JSON.parse(line) as typeof entry;
+    } catch {
+      continue;
+    }
+    const item = entry?.type === 'event_msg' && entry.payload?.type === 'item_completed' ? entry.payload.item : undefined;
+    if (!item || typeof item !== 'object') continue;
+    const stamp = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : NaN;
+    const time = Number.isFinite(stamp) ? { time: stamp } : {};
+    const add = (kind: TranscriptKind, value: string, limit: number) => {
+      const trimmed = value.trim();
+      if (trimmed) items.push({ kind, text: clip(trimmed, limit), ...time });
+    };
+    const said = () => Array.isArray(item.content)
+      ? item.content.map(part => String((part as { text?: unknown })?.text ?? '')).filter(Boolean).join('\n') : '';
+    switch (item.type) {
+      case 'UserMessage': add('prompt', said(), textLimit); break;
+      case 'AgentMessage': add('text', said(), textLimit); break;
+      case 'CommandExecution': {
+        add('tool', `run: ${codexItemCommand(item.command).replace(/\s+/g, ' ').slice(0, 400)}`, 600);
+        const output = typeof item.aggregated_output === 'string' ? item.aggregated_output : '';
+        const failed = item.status === 'declined' || item.status === 'failed' || (typeof item.exit_code === 'number' && item.exit_code !== 0);
+        if (item.status === 'declined') add('error', output || 'The sandbox refused this command.', resultLimit);
+        else if (output.trim() || failed) add(failed ? 'error' : 'result', output || `Exit code ${String(item.exit_code ?? 'unknown')}`, resultLimit);
+        break;
+      }
+      case 'FileChange': {
+        const changes = item.changes && typeof item.changes === 'object' ? Object.keys(item.changes) : [];
+        for (const path of changes) add('tool', `edit: ${shortPath(path, cwd)}`, 600);
+        if (item.status === 'failed') add('error', String(item.stderr ?? item.stdout ?? 'The change was not applied.'), resultLimit);
+        break;
+      }
+      default:
+    }
+  }
+  return items;
+}
+
+/**
+ * The file Codex keeps for one session: `sessions/<year>/<month>/<day>/rollout-<time>-<session id>.jsonl` in the
+ * account's folder. Only names are read to find it.
+ */
+export async function codexSessionFile(configDir: string, sessionId: string): Promise<string | undefined> {
+  if (!/^[A-Za-z0-9][\w-]{0,79}$/.test(sessionId)) return undefined;
+  const suffix = `-${sessionId}.jsonl`;
+  const numbered = async (folder: string) => (await readdir(folder).catch(() => [] as string[])).filter(name => /^\d{1,4}$/.test(name)).sort().reverse();
+  const root = join(configDir, 'sessions');
+  // The newest days first: a session that is asked for is usually a recent one.
+  for (const year of await numbered(root)) {
+    for (const month of await numbered(join(root, year))) {
+      for (const day of await numbered(join(root, year, month))) {
+        const names = await readdir(join(root, year, month, day)).catch(() => [] as string[]);
+        const name = names.find(candidate => candidate.startsWith('rollout-') && candidate.endsWith(suffix));
+        if (name) return join(root, year, month, day, name);
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Deletes the session files of these Codex sessions in one account's folder. Sessions already gone are skipped. */
+export async function removeCodexSessions(configDir: string, sessionIds: readonly string[]): Promise<void> {
+  for (const id of new Set(sessionIds)) {
+    const file = await codexSessionFile(configDir, id);
+    if (file) await rm(file, { force: true }).catch(() => undefined);
+  }
+}
+
+async function sessionText(file: string | undefined): Promise<string> {
+  const info = file ? await stat(file).catch(() => undefined) : undefined;
+  if (!file || !info) throw new Error('The transcript of this session is no longer on disk.');
   if (info.size > fileLimit) throw new Error('The transcript of this session is too large to show. Resume the session in a terminal instead.');
-  return parseTranscript(await readFile(file, 'utf8'), cwd);
+  return readFile(file, 'utf8');
+}
+
+export async function readTranscript(file: string, cwd: string): Promise<TranscriptItem[]> {
+  return parseTranscript(await sessionText(file), cwd);
+}
+
+/** The transcript of one Codex session of the account whose folder is `configDir`. */
+export async function readCodexTranscript(configDir: string, sessionId: string, cwd: string): Promise<TranscriptItem[]> {
+  return parseCodexTranscript(await sessionText(await codexSessionFile(configDir, sessionId)), cwd);
 }
 
 const headings: Record<TranscriptKind, string> = { prompt: 'Asked', text: 'Worker', tool: 'Tool', result: 'Result', error: 'Failed' };

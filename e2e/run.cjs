@@ -48,7 +48,10 @@ for (const key of Object.keys(process.env)) if (/^(VSCODE_|ELECTRON_|CLAUDE|ANTH
   }));
 
   const { TerminalProfiles, terminalProfileId } = require(join(root, 'dist', 'terminal-profiles.js'));
-  const profile = await new TerminalProfiles(join(userData, 'User', 'globalStorage', 'xdev-asia.xdev-ai')).add('claude', 'e2e-worker');
+  const profiles = new TerminalProfiles(join(userData, 'User', 'globalStorage', 'xdev-asia.xdev-ai'));
+  const profile = await profiles.add('claude', 'e2e-worker');
+  // A second account, which takes a step over when the first has no usage left.
+  await profiles.add('claude', 'e2e-spare');
 
   let failed = false;
   try {

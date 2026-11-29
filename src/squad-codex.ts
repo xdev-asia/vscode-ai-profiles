@@ -83,6 +83,16 @@ export function codexDenied(
   return [...denied].filter(path => path && !within(request.cwd, path, platform) && !within(own, path, platform));
 }
 
+/**
+ * Whether git cannot use the work tree in a Codex run that only reads. In Codex's Windows sandbox such a run
+ * cannot enter its working directory the way git does, so "git status" and "git diff" fail with "this operation
+ * must be run in a work tree". Commands that read the index or the history (ls-files, show, log) still work, and
+ * so does every git command of a run that may write.
+ */
+export function codexGitReadOnly(platform: NodeJS.Platform = process.platform): boolean {
+  return platform === 'win32';
+}
+
 /** A session id as Codex and Claude Code write them: letters, digits, and dashes. */
 export const sessionIdPattern = /^[A-Za-z0-9][\w-]{0,79}$/;
 
@@ -208,16 +218,22 @@ export class CodexOutcome {
   /** A top-level error, such as a reconnect notice; it ends the run only when no turn completes after it. */
   private notice?: string;
   private turns = 0;
+  /** Input and output tokens of the session so far, as the last completed turn reports them. Input counts cached tokens too. */
+  private tokens = 0;
   private readonly declined: string[] = [];
 
   read(event: unknown): void {
-    const { type, item, thread_id, error, message } = (event ?? {}) as {
+    const { type, item, thread_id, error, message, usage } = (event ?? {}) as {
       type?: unknown; item?: CodexItem; thread_id?: unknown; error?: { message?: unknown }; message?: unknown;
+      usage?: { input_tokens?: unknown; output_tokens?: unknown };
     };
     if (type === 'thread.started' && typeof thread_id === 'string') this.session = thread_id;
     else if (type === 'turn.completed') {
       this.turns++;
       this.notice = undefined;
+      // Codex reports the totals of the whole session, also for a session that was resumed.
+      const counts = [usage?.input_tokens, usage?.output_tokens];
+      if (counts.every(count => typeof count === 'number' && Number.isFinite(count) && count >= 0)) this.tokens = (counts as number[])[0] + (counts as number[])[1];
     } else if (type === 'turn.failed') this.error = String(error?.message ?? 'the turn failed');
     // An "error" item inside a turn is a notice too, such as a warning about a feature; it is not read here.
     else if (type === 'error') this.notice = String(message ?? 'unknown error');
@@ -235,7 +251,7 @@ export class CodexOutcome {
 
   /**
    * The run as the result line Claude Code prints, which the Squad's parse functions read. The structured answer
-   * is the last message. Codex does not report a cost.
+   * is the last message. Codex reports no cost; "tokens" is what the session used so far.
    */
   result(): string {
     let answer: unknown;
@@ -246,7 +262,7 @@ export class CodexOutcome {
     }
     return JSON.stringify({
       type: 'result', subtype: 'success', is_error: false, structured_output: answer && typeof answer === 'object' ? answer : {},
-      session_id: this.session, total_cost_usd: 0, num_turns: this.turns,
+      session_id: this.session, total_cost_usd: 0, tokens: this.tokens, num_turns: this.turns,
       permission_denials: this.declined.map(command => ({ tool_name: 'Bash', tool_input: { command } }))
     });
   }
@@ -261,13 +277,48 @@ export function codexEnvironment(request: Pick<WorkerRequest, 'profile' | 'setti
   return env;
 }
 
+/** Ends when the Codex run that is working now, and every run waiting behind it, has ended. Never rejects. */
+let codexTurns: Promise<void> = Promise.resolve();
+
+/**
+ * Starts `work` once the Codex runs started before it have ended. A stop while waiting rejects at once, and the
+ * runs behind still wait for the ones before.
+ *
+ * Used on Windows, where two Codex runs at the same time can leave one of them open after its answer: the helper
+ * process of its sandbox does not exit (seen with Codex CLI 0.166), and ending the run then leaves that helper behind.
+ */
+function inTurn<T>(signal: AbortSignal | undefined, work: () => Promise<T>): Promise<T> {
+  const before = codexTurns;
+  const stopped = () => signal?.reason instanceof Error ? signal.reason : new Error('The worker was stopped.');
+  const run = new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) return reject(stopped());
+    const stop = () => reject(stopped());
+    signal?.addEventListener('abort', stop, { once: true });
+    void before.then(() => {
+      signal?.removeEventListener('abort', stop);
+      resolve();
+    });
+  }).then(work);
+  codexTurns = Promise.all([before, run.then(() => undefined, () => undefined)]).then(() => undefined);
+  return run;
+}
+
 /**
  * Runs Codex once without a terminal under the given account. Events stream as JSON lines: tool use feeds
- * `onActivity`, and the answer comes back as the result line the Squad's parse functions read.
+ * `onActivity`, and the answer comes back as the result line the Squad's parse functions read. A Codex that has
+ * answered and does not exit is ended after a few seconds. On Windows one Codex run works at a time, and the
+ * next one waits for it.
  */
-export function runCodex(request: WorkerRequest, spawn: Spawn = spawnProcess): Promise<string> {
+export function runCodex(
+  request: WorkerRequest, spawn: Spawn = spawnProcess, options: { exitGraceMs?: number; platform?: NodeJS.Platform } = {}
+): Promise<string> {
+  if (request.profile.provider !== 'codex') return Promise.reject(new Error('This worker needs a Codex terminal account.'));
+  const start = () => startCodex(request, spawn, options.exitGraceMs);
+  return (options.platform ?? process.platform) === 'win32' ? inTurn(request.signal, start) : start();
+}
+
+function startCodex(request: WorkerRequest, spawn: Spawn, exitGraceMs: number | undefined): Promise<string> {
   const { executable, profile, cwd, settings, signal } = request;
-  if (profile.provider !== 'codex') return Promise.reject(new Error('This worker needs a Codex terminal account.'));
   const script = process.platform === 'win32' && /\.cmd$/i.test(executable);
   const outcome = new CodexOutcome();
   let folder: string | undefined;
@@ -293,7 +344,9 @@ export function runCodex(request: WorkerRequest, spawn: Spawn = spawnProcess): P
           }
         }
       },
-      done: () => outcome.finished || Boolean(outcome.failed)
+      done: () => outcome.finished || Boolean(outcome.failed),
+      // Codex can stay open after its answer, for one when another run of the same account ended meanwhile.
+      answered: () => outcome.finished, exitGraceMs
     }))
     .then(() => {
       if (outcome.failed) throw new Error(`Codex stopped: ${outcome.failed.slice(0, 300)}`);

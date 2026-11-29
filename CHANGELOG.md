@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.25.0 - 2026-11-29
+
+### Added
+
+- **A step continues under another account when its account runs out.** With `xdevAi.squad.onUsageLimit` set to `switch`, a worker step whose Claude Code or Codex account reaches a usage limit runs again under another account, in the same worktree. The accounts in `xdevAi.squad.poolAccounts` take over, or with no names another account of the same CLI. The step and the chat say which account took over from which; an AI client reads it as `tookOverFrom`. The default, `stop`, fails the step as before and names the setting.
+- **Codex accounts in the account pool.** A Codex account named in `xdevAi.squad.poolAccounts` takes pool tasks next to Claude Code accounts. `xdev_squad_set_pool` accepts Codex account ids. The `quota` mode reads a Codex account's rate-limit windows.
+- **Transcript for Codex sessions.** **Transcript <role>** and `xdev_squad_session` show what a Codex worker was asked, what it said, each command with its output, and each file it changed.
+- **Tokens for Codex steps.** A Codex step, its run, and its reply in chat show the tokens it used, where a Claude Code step shows its cost.
+
+### Changed
+
+- Removing a run also deletes the session files of its Codex steps from the Codex account's folder.
+- On Windows one Codex worker runs at a time and the next one waits. Two at once could leave one open after its answer until the time limit (Codex CLI 0.166). A Codex that has answered and does not exit is ended after ten seconds.
+
+### Fixed
+
+- A Codex worker on Review, on Windows, could not see the diff: `git status` and `git diff` fail in Codex's read-only sandbox there. It now gets the measured changes of the worktree in its task. Codex on Lead and in the AI review is told which git commands work.
+
 ## 0.24.0 - 2026-11-28
 
 ### Added

@@ -26,8 +26,30 @@ export interface WorkerReport {
 export interface WorkerResult extends WorkerReport {
   sessionId?: string;
   costUsd: number;
+  /**
+   * Input and output tokens the session used so far, when the CLI reports them instead of a cost. A resumed
+   * session reports its total again, so one run used the difference to the total before it.
+   */
+  tokens: number;
   turns: number;
   denied: string[];
+}
+
+/**
+ * How Claude Code and Codex say that an account has no usage left: a plan's session, weekly or monthly limit, a
+ * spend limit, used-up credits, or a rate limit. Limits of one run (budget, turns, context) are not among them.
+ */
+const limitPattern = new RegExp([
+  'usage limit', 'usage_limit_reached', 'rate_limit_error',
+  'hit your (?:[\\w\'’-]+ ){0,3}(?:limit|spend cap)', 'reached your (?:[\\w\'’-]+ ){0,3}limit',
+  '(?:session|weekly|monthly|daily|hour) limit reached', 'out of (?:extra )?(?:usage|credits)', 'quota exceeded',
+  'too many requests', 'rate limit(?:ed| exceeded| reached)'
+].join('|'), 'i');
+
+/** Whether a worker failed because its account has no usage left, so that another account could do the work. */
+export function limitReached(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  return limitPattern.test(message);
 }
 
 export interface PlanReport {
@@ -101,6 +123,8 @@ export const memoryNoteLimit = 300;
 const outputLimit = 4_000_000;
 /** How long a stopped CLI gets to end before its run is reported as stopped anyway. */
 const stopGraceMs = 5_000;
+/** How long a CLI that has given its whole answer gets to exit by itself. */
+const exitGraceMs = 10_000;
 
 const reportSchema = {
   type: 'object',
@@ -330,7 +354,11 @@ interface ResultMessage {
   total_cost_usd?: unknown;
   num_turns?: unknown;
   permission_denials?: unknown;
+  /** Written for a Codex run, which reports the tokens of its session so far and no cost. */
+  tokens?: unknown;
 }
+
+const tokenCount = (message: ResultMessage) => typeof message.tokens === 'number' && message.tokens > 0 ? Math.round(message.tokens) : 0;
 
 const activityText = 160;
 
@@ -445,12 +473,13 @@ export function parseWorkerOutput(stdout: string): WorkerResult {
       ? report.artifacts.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object' && !Array.isArray(item)).slice(0, 3) : [],
     sessionId: typeof message.session_id === 'string' ? message.session_id : undefined,
     costUsd: typeof message.total_cost_usd === 'number' ? message.total_cost_usd : 0,
+    tokens: tokenCount(message),
     turns: typeof message.num_turns === 'number' ? message.num_turns : 0,
     denied: deniedTools(message.permission_denials)
   };
 }
 
-export function parsePlanOutput(stdout: string): PlanReport & { costUsd: number } {
+export function parsePlanOutput(stdout: string): PlanReport & { costUsd: number; tokens: number } {
   const message = readResult(stdout);
   const error = failure(message);
   if (error) throw new Error(error);
@@ -466,11 +495,12 @@ export function parsePlanOutput(stdout: string): PlanReport & { costUsd: number 
       ...(workerModel(task?.model) ? { model: workerModel(task?.model) } : {})
     })),
     costUsd: typeof message.total_cost_usd === 'number' ? message.total_cost_usd : 0,
+    tokens: tokenCount(message),
     ...(typeof message.session_id === 'string' ? { sessionId: message.session_id } : {})
   };
 }
 
-export function parseGateOutput(stdout: string): { verdict: 'pass' | 'changes'; reason: string; costUsd: number } {
+export function parseGateOutput(stdout: string): { verdict: 'pass' | 'changes'; reason: string; costUsd: number; tokens: number } {
   const message = readResult(stdout);
   const error = failure(message);
   if (error) throw new Error(error);
@@ -478,7 +508,10 @@ export function parseGateOutput(stdout: string): { verdict: 'pass' | 'changes'; 
   if ((gate.verdict !== 'pass' && gate.verdict !== 'changes') || typeof gate.reason !== 'string') {
     throw new Error('The reviewer did not return a verdict.');
   }
-  return { verdict: gate.verdict, reason: gate.reason.trim().slice(0, 1_000), costUsd: typeof message.total_cost_usd === 'number' ? message.total_cost_usd : 0 };
+  return {
+    verdict: gate.verdict, reason: gate.reason.trim().slice(0, 1_000),
+    costUsd: typeof message.total_cost_usd === 'number' ? message.total_cost_usd : 0, tokens: tokenCount(message)
+  };
 }
 
 /** One run of a CLI that reads its input once and prints JSON lines. */
@@ -498,6 +531,13 @@ export interface ProcessRun {
   line(event: Record<string, unknown>, text: string): void;
   /** Whether the output holds the answer already; a failing exit code then does not matter. */
   done(): boolean;
+  /**
+   * Whether the CLI has printed its whole answer and only has to exit. A CLI that then stays open is ended after
+   * `exitGraceMs` and its run counts as finished; without this, it is waited for until `timeoutMs`.
+   */
+  answered?(): boolean;
+  /** How long an answered CLI gets to exit by itself; ten seconds when not given. */
+  exitGraceMs?: number;
 }
 
 /**
@@ -517,11 +557,14 @@ export function runProcess(run: ProcessRun): Promise<void> {
     let settled = false;
     let ending: Error | undefined;
     let grace: NodeJS.Timeout | undefined;
+    /** Runs once the answer is complete, in case the CLI does not exit. */
+    let lingering: NodeJS.Timeout | undefined;
     const finish = (error?: Error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       clearTimeout(grace);
+      clearTimeout(lingering);
       signal?.removeEventListener('abort', abort);
       if (error) reject(error);
       else resolve();
@@ -545,6 +588,13 @@ export function runProcess(run: ProcessRun): Promise<void> {
       if (child.exitCode !== null) finish(error);
       else grace = setTimeout(() => finish(error), stopGraceMs);
     };
+    /** Ends a CLI that has answered but stays open, and reports the run as finished once it has ended. */
+    const leave = () => {
+      if (ending || settled) return;
+      stop();
+      if (child.exitCode !== null) finish();
+      else grace = setTimeout(() => finish(), stopGraceMs);
+    };
     const abort = () => end(signal?.reason instanceof Error ? signal.reason : new Error('The worker was stopped.'));
     const timer = setTimeout(() => end(new Error(`The worker did not finish within ${Math.round(run.timeoutMs / 60_000)} minutes.`)), run.timeoutMs);
     signal?.addEventListener('abort', abort, { once: true });
@@ -558,7 +608,9 @@ export function runProcess(run: ProcessRun): Promise<void> {
       } catch {
         return;
       }
-      if (event && typeof event === 'object') run.line(event as Record<string, unknown>, trimmed);
+      if (!event || typeof event !== 'object') return;
+      run.line(event as Record<string, unknown>, trimmed);
+      if (!lingering && !settled && run.answered?.()) lingering = setTimeout(leave, run.exitGraceMs ?? exitGraceMs);
     };
     child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
       buffer += chunk;

@@ -306,6 +306,12 @@ function mountSquadChat(vscode, roles) {
   function money(cost) {
     return `$${cost.toFixed(cost < 0.1 ? 3 : 2)}`;
   }
+  // Codex reports the tokens a step used and no cost.
+  function tokens(count) {
+    if (!(count > 0)) return '';
+    if (count < 1000) return `${Math.round(count)} tokens`;
+    return count < 999500 ? `${(count / 1000).toFixed(count < 99950 ? 1 : 0)}k tokens` : `${(count / 1000000).toFixed(1)}M tokens`;
+  }
 
   const feedbackDrafts = new Map();
   function changesView(run, busy) {
@@ -454,7 +460,7 @@ function mountSquadChat(vscode, roles) {
       const multiple = trees.length > 1;
       const branch = trees[0]?.branch;
       const fileCount = trees.reduce((sum, tree) => sum + (tree.files ?? 0), 0);
-      const cost = run.costUsd ? ` · ${money(run.costUsd)}` : '';
+      const cost = [run.costUsd ? money(run.costUsd) : '', tokens(run.tokens)].filter(Boolean).map(text => ` · ${text}`).join('');
       const files = run.status === 'active' ? '' : ` · ${fileCount} file${fileCount === 1 ? '' : 's'}`;
       const took = run.finished ? ` · ${duration(run.finished - run.time)}` : '';
       const approvedBy = { human: 'you approve', 'ai+human': 'AI reviews, you approve', ai: 'AI approves' }[run.approver ?? 'human'];
@@ -469,9 +475,11 @@ function mountSquadChat(vscode, roles) {
         const row = element('li', undefined, `step ${step.status}${index === current ? ' current' : ''}`);
         const facts = [
           step.role + (step.feedback ? ' (feedback)' : step.resolves ? ' (merge)' : ''), multiple && step.repo ? step.repo : '', step.profile, step.model ?? '', stepLabels[step.status] ?? step.status,
-          step.ms ? duration(step.ms) : '', step.attempts > 1 ? `${step.attempts} tries` : '', step.costUsd ? money(step.costUsd) : ''
+          step.ms ? duration(step.ms) : '', step.attempts > 1 ? `${step.attempts} tries` : '', step.costUsd ? money(step.costUsd) : '', tokens(step.tokens)
         ].filter(Boolean);
         row.append(element('span', facts.join(' · ')));
+        // The step's account is the one that finished it; these stopped at their usage limit before.
+        if (step.tookOver?.length) row.append(element('p', `Took over from ${step.tookOver.join(', ')}, which reached its usage limit.`, 'subtle took-over'));
         if (step.gate) {
           row.append(element('p', `AI review (${step.gate.by}): ${step.gate.verdict === 'pass' ? 'pass' : 'changes requested'}. ${step.gate.reason}`,
             `gate ${step.gate.verdict}`));
@@ -596,7 +604,7 @@ function mountSquadChat(vscode, roles) {
           const where = multiple && session.repo ? ` (${session.repo})` : '';
           button(`Resume ${session.role}${where}`, 'runResume', { session: session.sessionId }, busy);
           // Reading does not change the run, so it stays available while a step works.
-          if (!String(session.profileId ?? '').startsWith('codex:')) button(`Transcript ${session.role}${where}`, 'runTranscript', { session: session.sessionId }, Boolean(pending));
+          button(`Transcript ${session.role}${where}`, 'runTranscript', { session: session.sessionId }, Boolean(pending));
         }
       }
       button('Remove', 'runRemove', {}, busy);
@@ -701,7 +709,8 @@ function mountSquadChat(vscode, roles) {
     const mode = [
       state.leadSession ? `Lead session ${state.leadSession.turns}/${state.leadSession.max}` : '',
       state.planApproval === 'auto' ? 'auto start' : '',
-      state.accountPool && state.accountPool !== 'role' ? `pool: ${state.accountPool === 'quota' ? 'most quota left' : 'round robin'}` : ''
+      state.accountPool && state.accountPool !== 'role' ? `pool: ${state.accountPool === 'quota' ? 'most quota left' : 'round robin'}` : '',
+      state.onLimit === 'switch' ? 'switches account at a usage limit' : ''
     ].filter(Boolean).join(' · ');
     byId('chat-mode').textContent = mode;
   }

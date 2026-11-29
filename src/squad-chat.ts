@@ -9,10 +9,11 @@ import { SquadCustomizations, type Skill } from './squad-customizations';
 import type { SquadArtifacts } from './squad-artifacts';
 import { SquadMemory } from './squad-memory';
 import { sessionFolder } from './squad-storage';
-import { readTranscript, type TranscriptItem } from './squad-transcript';
+import { readCodexTranscript, readTranscript, type TranscriptItem } from './squad-transcript';
 import { suggestRepository } from './squad-codegraph';
+import { codexGitReadOnly } from './squad-codex';
 import {
-  parseGateOutput, parsePlanOutput, parseWorkerOutput, summaryLimit, workerModel, type ActivityKind, type WorkerActivity, type WorkerMode, type WorkerRequest,
+  limitReached, parseGateOutput, parsePlanOutput, parseWorkerOutput, summaryLimit, workerModel, type ActivityKind, type WorkerActivity, type WorkerMode, type WorkerRequest,
   type WorkerResult, type WorkerSettings
 } from './squad-worker';
 import type { FileChange, PushResult, RunWorktree, Worktrees } from './squad-worktree';
@@ -70,6 +71,8 @@ export interface RunSession {
   profile: string;
   sessionId: string;
   repo?: string;
+  /** Tokens the session had used when this run of it ended, for a CLI that reports them. */
+  tokens?: number;
 }
 
 export type StepStatus = 'pending' | 'running' | 'terminal' | 'done' | 'blocked' | 'failed' | 'skipped';
@@ -78,6 +81,8 @@ export const approvers = ['human', 'ai+human', 'ai'] as const;
 export type Approver = typeof approvers[number];
 export const poolModes = ['role', 'roundRobin', 'quota'] as const;
 export type PoolMode = typeof poolModes[number];
+export const limitActions = ['stop', 'switch'] as const;
+export type LimitAction = typeof limitActions[number];
 
 /** Squad behaviour the user configures. Without a host, Squad keeps its original behaviour. */
 export interface SquadOptions {
@@ -86,10 +91,12 @@ export interface SquadOptions {
   /** 'auto' approves Lead's plan and runs its first step; later steps follow `approver`. */
   planApproval: 'manual' | 'auto';
   approver: Approver;
-  /** 'role' uses each role's account; the others spread Claude Code worker steps over `poolAccounts`. */
+  /** 'role' uses each role's account; the others spread worker steps over the account pool. */
   accountPool: PoolMode;
-  /** Claude Code account names or ids in the pool; empty uses every Claude Code account. */
+  /** Account names or ids in the pool; empty uses every Claude Code account. A Codex account is in the pool only when named. */
   poolAccounts: readonly string[];
+  /** 'switch' runs a worker step again under another account when its account has no usage left. */
+  onLimit: LimitAction;
   /** Request changes continues Implement's earlier session instead of starting a new one. */
   resumeFeedback: boolean;
   /** How many runs may have a step working at the same time. 1 runs one step at a time. */
@@ -97,8 +104,11 @@ export interface SquadOptions {
 }
 
 export const defaultSquadOptions: SquadOptions = {
-  leadSessionTurns: 0, planApproval: 'manual', approver: 'human', accountPool: 'role', poolAccounts: [], resumeFeedback: false, maxParallel: 3
+  leadSessionTurns: 0, planApproval: 'manual', approver: 'human', accountPool: 'role', poolAccounts: [], onLimit: 'stop', resumeFeedback: false, maxParallel: 3
 };
+
+/** How long an account that reached its usage limit is not asked to take over another account's step. */
+const limitMemoryMs = 30 * 60_000;
 
 /** The most runs that may work at the same time, whatever the setting says. */
 export const parallelLimit = 8;
@@ -132,6 +142,10 @@ export interface RunStep extends Job {
   ms?: number;
   attempts?: number;
   costUsd?: number;
+  /** Tokens used, for a CLI that reports them and no cost. */
+  tokens?: number;
+  /** Accounts that reached their usage limit on this step, before the step's account took it over. */
+  tookOver?: string[];
   /** Commands the allowed list blocked, over all attempts. */
   problems?: number;
   /** The step was added from review feedback on the changes. */
@@ -189,6 +203,8 @@ export interface RunRecord {
   /** When the run was committed. */
   finished?: number;
   costUsd: number;
+  /** Tokens used by the steps whose CLI reports them and no cost. */
+  tokens?: number;
   sessions: RunSession[];
 }
 
@@ -227,6 +243,8 @@ interface LeadSession {
   turns: number;
   /** Hash of the standing context (memory, commands, repositories) Lead last received. */
   context: string;
+  /** Tokens the session had used after its last turn, for a CLI that reports them. */
+  tokens?: number;
 }
 
 /** A chat session that is not shown. */
@@ -288,6 +306,8 @@ interface StartedRun {
 type Agent =
   | { kind: 'api'; id: string; name: string; revision: string; account: Account }
   | { kind: 'claude'; id: string; name: string; revision: string; profile: TerminalProfile };
+/** An agent that runs a CLI under a terminal account. */
+type CliAgent = Extract<Agent, { kind: 'claude' }>;
 
 /** The CLIs that can work headless in a worktree. A step of kind 'claude' runs one of them, by its account's provider. */
 export const workerProviders: readonly TerminalProvider[] = ['claude', 'codex'];
@@ -323,8 +343,8 @@ export interface WorkerHost {
   codegraphRoot?(): Promise<string | undefined>;
   /** Throws when the disk holding the worktrees is too full to start more work. */
   checkDisk?(): Promise<void>;
-  /** Deletes the Claude Code transcripts that workers left for these worktree paths. */
-  forgetSessions?(paths: readonly string[]): Promise<void>;
+  /** Deletes what workers left in the accounts' folders: Claude Code transcripts for these worktree paths, and the files of these Codex sessions. */
+  forgetSessions?(paths: readonly string[], sessions?: readonly RunSession[]): Promise<void>;
   /** The user's Squad options; missing ones keep the defaults. */
   options?(): Partial<SquadOptions>;
   /** The highest share used, in percent, of an account's rate limits, or undefined when unknown. */
@@ -382,6 +402,9 @@ const headlessEnd = 'Report through the required JSON fields and keep the summar
 const headless = `${headlessStart('Claude Code')} Shell commands are checked against an allowed list ("allowed_commands" when given, plus read-only git), and a command with pipes, redirects, ";", "&&", or "cd" is denied even when each part is allowed: run each allowed command on its own from the working directory, and create or edit files with the Write and Edit tools, not the shell. Use available skills when they apply. ${headlessEnd}`;
 /** Codex confines commands with its sandbox instead of an allowed list. */
 const headlessCodex = `${headlessStart('Codex')} Your commands run in a sandbox, and nothing can be approved during the run: a command the sandbox refuses fails. They can read the project; they can write only in the working directory and the temporary folder when your role changes files, and nowhere otherwise; they have no network access. Do not try to get around a refusal: report what you could not do. ${headlessEnd}`;
+/** For a Codex run that only reads, where git cannot use the work tree in Codex's sandbox. */
+const codexGitNote = ' In this read-only sandbox "git status" and "git diff" fail with "this operation must be run in a work tree". That is expected: do not try to get around it. "git ls-files -m" lists the changed files, "git show HEAD:<path>" prints a file as it was before the changes, "git diff --no-index <old file> <new file>" compares two files, and "git log" works.';
+const readOnlyGitNote = (profile: TerminalProfile) => profile.provider === 'codex' && codexGitReadOnly() ? codexGitNote : '';
 /** The instructions for a headless worker of the CLI its account belongs to. */
 const headlessFor = (profile: TerminalProfile) => profile.provider === 'codex' ? headlessCodex : headless;
 
@@ -399,6 +422,21 @@ function shorten(text: string, limit: number): string {
 
 function formatCost(cost: number): string {
   return cost > 0 ? `$${cost.toFixed(cost < 0.1 ? 3 : 2)}` : '';
+}
+
+/**
+ * The tokens one run of a session used. A CLI reports what the session used so far, so a run that resumed a
+ * session used the difference to the total `before` it.
+ */
+function tokensUsed(total: number, before = 0): number {
+  return total >= before ? total - before : total;
+}
+
+/** A token count as people read it: 950 tokens, 12.3k tokens, 1.2M tokens. */
+export function formatTokens(tokens: number): string {
+  if (!(tokens > 0)) return '';
+  if (tokens < 1_000) return `${Math.round(tokens)} tokens`;
+  return tokens < 999_500 ? `${(tokens / 1_000).toFixed(tokens < 99_950 ? 1 : 0)}k tokens` : `${(tokens / 1_000_000).toFixed(1)}M tokens`;
 }
 
 function workerText(result: WorkerResult): string {
@@ -464,7 +502,7 @@ export function runTitle(request: string): string {
   return sentence.length <= 72 ? sentence : `${sentence.slice(0, 71).trimEnd()}…`;
 }
 
-function claudeAgent(profile: TerminalProfile): Agent {
+function claudeAgent(profile: TerminalProfile): CliAgent {
   return { kind: 'claude', id: terminalProfileId(profile), name: profile.name, revision: profile.configDir, profile };
 }
 
@@ -510,6 +548,8 @@ export class SquadChat {
   private writes = Promise.resolve();
   /** Counts Stop run presses, so an automatic start does not continue after one. */
   private stops = 0;
+  /** When each account last reached its usage limit in this window, by account id. */
+  private readonly limited = new Map<string, number>();
   readonly customizations: SquadCustomizations;
   readonly memory: SquadMemory;
 
@@ -542,6 +582,7 @@ export class SquadChat {
       planApproval: options.planApproval,
       approver: options.approver,
       accountPool: options.accountPool,
+      onLimit: options.onLimit,
       runs: runs ?? [],
       workflow,
       workflowIssue: this.workflowIssue?.id === workflow?.id && this.workflowIssue?.step === workflow?.approved.length
@@ -606,7 +647,8 @@ export class SquadChat {
     if (!agent) throw new Error(`Assign an API profile or Claude Code account to ${role} under Roles, or open its AI terminal from chat.`);
     if (agent.kind === 'claude' && !this.host?.folder()) throw new Error('Open a workspace folder to use a Claude Code account in Squad.');
     const pool = this.poolProfiles(directory, options);
-    // With an account pool every worker role is a Claude Code worker; the account is chosen per task.
+    const mixedPool = pool.some(profile => profile.provider === 'codex') && pool.some(profile => profile.provider !== 'codex');
+    // With an account pool every worker role is a CLI worker; the account is chosen per task.
     const workers = new Map(workerRoles.flatMap(worker => {
       const candidate = pool.length ? claudeAgent(pool[0]) : this.agentFor(worker, directory);
       return candidate ? [[worker, candidate] as const] : [];
@@ -662,7 +704,7 @@ export class SquadChat {
           ? `${worker} (Codex worker: reads the repository, ${worker === 'Review' ? 'reviews the diff' : 'edits files and runs commands in a sandbox without network'} in a git worktree; do not set "model" for it)`
           : `${worker} (Claude Code worker: reads the repository, ${worker === 'Review' ? 'reviews the diff' : 'edits files and runs allowed commands'} in a git worktree)`
         : `${worker} (text API: proposes text only)`);
-      const leadSystem = `${roleInstructions.Lead} ${agent.kind === 'api' ? textOnly : 'You may read the repository (read-only) to answer or to make briefs concrete; do not change files. Start from "code" when given, and keep reading short.'} Available worker roles: ${capabilities.join(', ') || 'none'}.
+      const leadSystem = `${roleInstructions.Lead} ${agent.kind === 'api' ? textOnly : 'You may read the repository (read-only) to answer or to make briefs concrete; do not change files. Start from "code" when given, and keep reading short.'} Available worker roles: ${capabilities.join(', ') || 'none'}.${mixedPool ? ' The account pool may give a task to a Codex worker instead: it runs its commands in a sandbox without network access, not against the allowed list, and keeps its own model.' : ''}
 Return only a JSON object with a "reply" string and a "tasks" array. Each task has a "role" from the available worker roles and a "brief" string${multiple ? ' and a "repo"' : ''}. Use each role at most once${multiple ? ' per repository' : ''}.${claudeWorkers ? ' To save cost, a task for a Claude Code worker may set "model": "haiku" for simple mechanical work such as renames, small edits, or running tests; "sonnet" for most coding; "opus" only for the hardest tasks. Omit "model" to use the configured default. When the request is several independent pieces of work that do not need each other\'s changes, set "parallel": true at the top level: each task then gets its own worktree and branch and they work at the same time, so a role may take several tasks; never use it for tasks that build on one another, such as a review of another task.' : ''}${dataNote} Use an empty tasks array for questions, summaries, or when no workers are available. Write briefs that a worker can act on without the chat history. Reply in the user's language. ${options.planApproval === 'auto' ? 'Proposed tasks start as soon as you return them, so propose tasks only when the request asks for a change; keep the reply to a short summary of the plan (at most 80 words).' : 'The user reviews proposed tasks in the xDev Squad panel and approves them with a button, then starts each step there, so keep the reply to a short summary of the plan (at most 80 words) and do not ask the user to reply to start it.'}${multiple ? ' Each Claude Code task runs in one git repository from "repositories": set its "repo" to that entry exactly. A change that spans repositories, such as a backend API and the frontend screen that calls it, gets one Implement task per repository, listed so that dependencies come first. Write file paths relative to the task\'s repository root.' : ''}${allowedCommands?.includes('*') ? ' Claude Code workers may run any shell command.' : allowedCommands ? ` Claude Code workers may only run "allowed_commands"${perRepository ? ' plus, in a repository listed in "repository_commands", the commands listed for it' : ''} and read-only git; do not ask them to run anything else, and do not tell them a command is not allowed.` : ''} When given, "code" is a CodeGraph excerpt of the relevant symbols and call paths: name concrete files and symbols in each brief so workers do not have to search.${keepLead ? ' Later turns of this chat continue this session: they send only the new request, "history" since your last reply, and "memory", "allowed_commands", "repository_commands", or "repositories" when they changed.' : ''}`;
       const standing = {
         memory: memory.length ? memory : undefined, allowed_commands: allowedCommands,
@@ -685,7 +727,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         const call = async (content: string, resume?: string) => this.work({
           executable: await this.host!.executable(agent.profile.provider), profile: agent.profile, cwd: this.host!.folder()!, role,
           mode: role === 'Lead' ? 'plan' : 'ask', prompt: content, resume, persist: keepLead || undefined,
-          system: role === 'Lead' ? leadSystem : `You are ${role} in xDev Squad. Answer the question using the repository. Do not edit files.${dataNote} Reply in the user's language.`,
+          system: (role === 'Lead' ? leadSystem : `You are ${role} in xDev Squad. Answer the question using the repository. Do not edit files.${dataNote} Reply in the user's language.`) + readOnlyGitNote(agent.profile),
           settings: graph ? { ...settings, codegraph: true } : settings, signal: run.signal, onActivity: this.track(run, role, agent.name)
         });
         let stdout: string | undefined;
@@ -712,16 +754,18 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
           const report = parsePlanOutput(stdout);
           const plan = parsePlan(JSON.stringify(report), workers, repositories);
           const next: LeadSession | undefined = keepLead && report.sessionId ? {
-            sessionId: report.sessionId, profileId: agent.id, revision: agent.revision, turns: (resumed?.turns ?? 0) + 1, context: contextKey
+            sessionId: report.sessionId, profileId: agent.id, revision: agent.revision, turns: (resumed?.turns ?? 0) + 1, context: contextKey,
+            ...(report.tokens ? { tokens: report.tokens } : {})
           } : undefined;
+          const leadTokens = tokensUsed(report.tokens, resumed && resumed.sessionId === report.sessionId ? resumed.tokens : 0);
           const assigned = plan?.jobs.length && pool.length ? await this.assignPool(plan.jobs, pool, options) : undefined;
           if (plan && assigned) plan.jobs = assigned.jobs;
           await this.recordPlan(role, agent, prompt, plan, report.reply, run, report.costUsd,
-            { repos: multiple ? repositories : undefined, code: excerpt, lead: next, keepLead, cursor: assigned?.cursor });
+            { repos: multiple ? repositories : undefined, code: excerpt, lead: next, keepLead, cursor: assigned?.cursor, tokens: leadTokens });
         } else {
           const result = parseWorkerOutput(stdout);
           await this.memory.add(result.memory, role);
-          await this.write(state => state.entries.push(this.reply(role, agent, workerText(result), result.costUsd)), run);
+          await this.write(state => state.entries.push(this.reply(role, agent, workerText(result), result.costUsd, result.tokens)), run);
         }
         return;
       }
@@ -787,17 +831,50 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     return (await Promise.all(steps.map(step => step.finished))).flat();
   }
 
-  /** Claude Code accounts in the account pool, or none when each role uses its own account. */
-  private poolProfiles(directory: { terminals: TerminalProfile[] }, options: SquadOptions): TerminalProfile[] {
-    if (options.accountPool === 'role' || !this.host) return [];
+  /**
+   * The enabled accounts named in `poolAccounts`, Claude Code ones first. With no names: every enabled account of
+   * `provider`. A Codex account is among them only when it is named or asked for, because its commands are
+   * confined by Codex's sandbox and not by the allowed list.
+   */
+  private poolCandidates(directory: { terminals: TerminalProfile[] }, options: SquadOptions, provider: TerminalProvider = 'claude'): TerminalProfile[] {
     const wanted = new Set(options.poolAccounts.map(name => name.trim()).filter(Boolean));
-    // The pool is for Claude Code accounts: their quota is what the pool reads. A Codex account works where it is assigned.
-    return directory.terminals.filter(profile => !profile.disabled && profile.provider === 'claude' &&
-      (!wanted.size || wanted.has(profile.name) || wanted.has(terminalProfileId(profile))));
+    const listed = directory.terminals.filter(profile => !profile.disabled
+      && (wanted.size ? wanted.has(profile.name) || wanted.has(terminalProfileId(profile)) : profile.provider === provider));
+    return [...listed.filter(profile => profile.provider === 'claude'), ...listed.filter(profile => profile.provider !== 'claude')];
+  }
+
+  /** The accounts in the account pool, or none when each role uses its own account. */
+  private poolProfiles(directory: { terminals: TerminalProfile[] }, options: SquadOptions): TerminalProfile[] {
+    return options.accountPool === 'role' || !this.host ? [] : this.poolCandidates(directory, options);
   }
 
   /**
-   * Spreads Claude Code tasks over the pool: in turn ('roundRobin') or from the account with the most quota left
+   * The account that takes over a worker step from `failed`, which has no usage left: an enabled account named in
+   * `poolAccounts`, or with no names another account of the same CLI. An account of the same CLI comes first, then
+   * the one with the most quota left; Lead's account comes after the others, so an AI review of the step stays
+   * independent. Undefined when the user did not ask for a switch, or when no account is left.
+   */
+  private async successor(failed: CliAgent, tried: ReadonlySet<string>): Promise<CliAgent | undefined> {
+    const options = this.options();
+    if (options.onLimit !== 'switch' || !this.host) return undefined;
+    const since = Date.now() - limitMemoryMs;
+    const candidates = this.poolCandidates(await this.directory(), options, failed.profile.provider).filter(profile => {
+      const id = terminalProfileId(profile);
+      return !tried.has(id) && (this.limited.get(id) ?? 0) < since;
+    });
+    const used = await Promise.all(candidates.map(profile => this.host?.quota?.(profile).catch(() => undefined)));
+    const leadSeat = this.squad.seat('Lead').account;
+    const other = (profile: TerminalProfile) => Number(profile.provider !== failed.profile.provider);
+    const lead = (profile: TerminalProfile) => Number(terminalProfileId(profile) === leadSeat);
+    const ranked = candidates.map((profile, index) => ({ profile, index, used: used[index] ?? 50 }))
+      // A reading of 100% means the account would stop at once too.
+      .filter(item => item.used < 100)
+      .sort((a, b) => other(a.profile) - other(b.profile) || lead(a.profile) - lead(b.profile) || a.used - b.used || a.index - b.index);
+    return ranked.length ? claudeAgent(ranked[0].profile) : undefined;
+  }
+
+  /**
+   * Spreads worker tasks over the pool: in turn ('roundRobin') or from the account with the most quota left
    * ('quota'). Lead's account comes last when there are others, so an AI review of a step stays independent.
    */
   private async assignPool(jobs: Job[], pool: TerminalProfile[], options: SquadOptions): Promise<{ jobs: Job[]; cursor?: number }> {
@@ -814,20 +891,23 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     const assigned = jobs.map(job => {
       if (job.kind !== 'claude') return job;
       const agent = claudeAgent(order[next++ % order.length]);
-      return { ...job, profile: agent.name, accountId: agent.id, revision: agent.revision, pooled: true };
+      // A Claude Code model chosen before the account was known means nothing to Codex, which keeps its own.
+      const { model, ...task } = job;
+      const keep = model && !(agent.profile.provider === 'codex' && claudeAlias.test(model));
+      return { ...task, ...(keep ? { model } : {}), profile: agent.name, accountId: agent.id, revision: agent.revision, pooled: true };
     });
     return { jobs: assigned, cursor: options.accountPool === 'roundRobin' ? (cursor + next) % pool.length : undefined };
   }
 
   private recordPlan(
     role: Role, agent: Agent, prompt: string, plan: ReturnType<typeof parsePlan>, fallback: string, run: ActiveRun, cost = 0,
-    planned: { repos?: string[]; code?: string; lead?: LeadSession; keepLead?: boolean; cursor?: number } = {}
+    planned: { repos?: string[]; code?: string; lead?: LeadSession; keepLead?: boolean; cursor?: number; tokens?: number } = {}
   ): Promise<void> {
     run.live = undefined;
     return this.write(state => {
       if (planned.keepLead) state.lead = planned.lead;
       if (planned.cursor !== undefined) state.poolCursor = planned.cursor;
-      state.entries.push(this.reply(role, agent, plan?.reply ?? fallback, cost));
+      state.entries.push(this.reply(role, agent, plan?.reply ?? fallback, cost, planned.tokens));
       if (plan?.jobs.length) {
         const repos = planned.repos;
         // Lead names a repository per task; otherwise suggest one from the task's own brief, then from the whole plan.
@@ -1041,7 +1121,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
 
   /**
    * What a worker did in one headless session of a run: the newest session when none is named. Read from the
-   * session file Claude Code keeps in the account's folder; nothing else of that folder is read.
+   * session file Claude Code or Codex keeps in the account's folder; nothing else of that folder is read.
    */
   async transcript(id: unknown, sessionInput?: unknown): Promise<{ session: RunSession; items: TranscriptItem[] }> {
     const record = this.run(id);
@@ -1053,7 +1133,8 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     const tree = record.trees?.find(candidate => candidate.target === session.repo) ?? record.trees?.[0];
     const profile = (await this.host?.profiles() ?? []).find(candidate => terminalProfileId(candidate) === session.profileId);
     if (!tree || !profile) throw new Error('The worktree or the account of this session was removed.');
-    if (profile.provider !== 'claude') throw new Error(`A transcript can be shown for Claude Code sessions only. Resume this ${terminalProviders[profile.provider].name} session in a terminal to read it.`);
+    if (profile.provider === 'codex') return { session, items: await readCodexTranscript(profile.configDir, session.sessionId, tree.path) };
+    if (profile.provider !== 'claude') throw new Error(`A transcript can be shown for Claude Code and Codex sessions only. Resume this ${terminalProviders[profile.provider].name} session in a terminal to read it.`);
     return { session, items: await readTranscript(join(sessionFolder(profile.configDir, tree.path), `${session.sessionId}.jsonl`), tree.path) };
   }
 
@@ -1407,54 +1488,102 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         const changed = step.role !== 'Implement'
           ? await this.host!.worktrees.changedFiles?.(tree).catch(() => []) ?? [] : [];
         const graph = await this.host!.codegraphRoot?.().catch(() => undefined);
-        const configured = this.host!.settings(step.role, tree.target);
-        const codex = agent.profile.provider === 'codex';
-        const settings = !step.model ? configured : codex ? { ...configured, codexModel: step.model } : { ...configured, model: step.model };
-        const commands = step.role === 'Review' || codex ? undefined : settings.allowedCommands;
         const shared = await this.artifacts?.context().catch(() => []) ?? [];
-        const environment = settings.env && Object.keys(settings.env).length
-          ? { note: 'Already set for your commands from the project\'s .env files. Do not look for, read, or print .env files.', names: Object.keys(settings.env).slice(0, 100) }
-          : undefined;
-        const request: WorkerRequest = {
-          executable: await this.host!.executable(agent.profile.provider), profile: agent.profile, cwd: tree.path, role: step.role, mode: 'work',
-          prompt: JSON.stringify({
-            request: record.request, task: brief, repository: target, other_repositories: others.length ? others : undefined,
-            // The step was blocked on a question; this is the answer.
-            your_question: step.answer ? step.question : undefined, answer: step.answer, merge: mergeNote || undefined,
-            allowed_commands: commands,
-            // Names only: the values reach the worker's commands as environment variables, never the prompt.
-            environment_variables: environment,
-            previous: context.previous.length ? context.previous : undefined, changed_files: changed.length ? changed : undefined, memory: context.memory,
-            artifacts: shared.length ? shared : undefined
-          }),
-          system: `${headlessFor(agent.profile)}${dataNote}${this.artifacts ? artifactNote : ''} You are ${step.role}. ${workerInstructions[step.role]}${target ? ` Your working directory is the root of the repository "${target}"; read a leading "${target}/" in a path as this directory.` : ''}${others.length ? ' Other steps of this run work in the other repositories; change only this one, and read "previous" for what they did.' : ''}${graph ? ` A CodeGraph index of the workspace is at ${graph}: run \`codegraph explore -p ${graph} "<symbols or question>"\` to locate code before searching files. Its paths point to the main checkout; edit the matching files in this worktree.` : ''} Reply in the user's language.`,
-          settings: graph ? { ...settings, codegraph: true } : settings, signal: run.signal, onActivity: this.track(run, step.role, agent.name)
-        };
-        let stdout: string | undefined;
-        if (step.resume) {
-          // The earlier session already holds the request and the context; send only the new task.
+        /** The account doing the step; another one takes over when this one has no usage left. */
+        let worker = agent;
+        let model = step.model;
+        /** The account the step was taken over from. */
+        let stopped: string | undefined;
+        const tried = new Set([agent.id]);
+        let problems = 0;
+        let result: WorkerResult;
+        for (;;) {
+          const configured = this.host!.settings(step.role, tree.target);
+          const codex = worker.profile.provider === 'codex';
+          const settings = !model ? configured : codex ? { ...configured, codexModel: model } : { ...configured, model };
+          const commands = step.role === 'Review' || codex ? undefined : settings.allowedCommands;
+          // A Codex reviewer that cannot run "git diff" gets the changes as the extension measured them.
+          const blind = step.role === 'Review' ? readOnlyGitNote(worker.profile) : '';
+          const measured = blind ? gateChanges(await this.host!.worktrees.changes(tree).catch(() => [])) : undefined;
+          const environment = settings.env && Object.keys(settings.env).length
+            ? { note: 'Already set for your commands from the project\'s .env files. Do not look for, read, or print .env files.', names: Object.keys(settings.env).slice(0, 100) }
+            : undefined;
+          const request: WorkerRequest = {
+            executable: await this.host!.executable(worker.profile.provider), profile: worker.profile, cwd: tree.path, role: step.role, mode: 'work',
+            prompt: JSON.stringify({
+              request: record.request, task: brief, repository: target, other_repositories: others.length ? others : undefined,
+              taken_over: stopped ? 'Another worker started this task under an account that then had no usage left, and stopped. What it changed so far may be in your working directory: look at "git status" and "git diff" first, keep what is right, and finish the task.' : undefined,
+              // The step was blocked on a question; this is the answer.
+              your_question: step.answer ? step.question : undefined, answer: step.answer, merge: mergeNote || undefined,
+              allowed_commands: commands,
+              // Names only: the values reach the worker's commands as environment variables, never the prompt.
+              environment_variables: environment,
+              previous: context.previous.length ? context.previous : undefined, changed_files: changed.length ? changed : undefined,
+              changes: measured?.files.length ? measured : undefined, memory: context.memory,
+              artifacts: shared.length ? shared : undefined
+            }),
+            system: `${headlessFor(worker.profile)}${dataNote}${this.artifacts ? artifactNote : ''} You are ${step.role}. ${workerInstructions[step.role]}${target ? ` Your working directory is the root of the repository "${target}"; read a leading "${target}/" in a path as this directory.` : ''}${others.length ? ' Other steps of this run work in the other repositories; change only this one, and read "previous" for what they did.' : ''}${graph ? ` A CodeGraph index of the workspace is at ${graph}: run \`codegraph explore -p ${graph} "<symbols or question>"\` to locate code before searching files. Its paths point to the main checkout; edit the matching files in this worktree.` : ''}${blind}${blind && measured?.files.length ? ` "changes" holds the uncommitted changes of this worktree as measured with git${measured.truncated ? '; it is cut short, so read the changed files themselves as well' : ''}.` : ''} Reply in the user's language.`,
+            settings: graph ? { ...settings, codegraph: true } : settings, signal: run.signal, onActivity: this.track(run, step.role, worker.name)
+          };
           try {
-            stdout = await this.work({
-              ...request, resume: step.resume,
-              prompt: JSON.stringify({
-                ...(step.answer
-                  ? { answer: step.answer, note: 'This answers the question you reported as "blocked". Continue your earlier session in this worktree and finish the task.' }
-                  : { task: brief, note: 'Continue your earlier session in this worktree.' }),
-                merge: mergeNote || undefined,
-                allowed_commands: commands, environment_variables: environment,
-                changed_files: changed.length ? changed : undefined
-              })
-            }, [tree.repo]);
-          } catch {
+            let stdout: string | undefined;
+            // A session belongs to one account: the account that takes over starts a new one.
+            if (step.resume && !stopped) {
+              // The earlier session already holds the request and the context; send only the new task.
+              try {
+                stdout = await this.work({
+                  ...request, resume: step.resume,
+                  prompt: JSON.stringify({
+                    ...(step.answer
+                      ? { answer: step.answer, note: 'This answers the question you reported as "blocked". Continue your earlier session in this worktree and finish the task.' }
+                      : { task: brief, note: 'Continue your earlier session in this worktree.' }),
+                    merge: mergeNote || undefined,
+                    allowed_commands: commands, environment_variables: environment,
+                    changed_files: changed.length ? changed : undefined
+                  })
+                }, [tree.repo]);
+              } catch {
+                run.signal.throwIfAborted();
+                request.onActivity = this.track(run, step.role, worker.name);
+              }
+            }
+            stdout ??= await this.work(request, [tree.repo]);
             run.signal.throwIfAborted();
-            request.onActivity = this.track(run, step.role, agent.name);
+            problems += run.live?.denied ?? 0;
+            result = parseWorkerOutput(stdout);
+            break;
+          } catch (error) {
+            run.signal.throwIfAborted();
+            if (!limitReached(error)) throw error;
+            const from = worker;
+            this.limited.set(from.id, Date.now());
+            const next = await this.successor(from, tried).catch(() => undefined);
+            if (!next) {
+              const advice = this.options().onLimit === 'switch'
+                ? 'No other account is free to take the step over (xdevAi.squad.poolAccounts).'
+                : 'Set xdevAi.squad.onUsageLimit to "switch" to continue such a step under another account.';
+              throw new Error(`${error instanceof Error ? error.message : 'The account has no usage left.'} ${advice}`, { cause: error });
+            }
+            tried.add(next.id);
+            // A model is chosen for one CLI; the other CLI keeps its own.
+            if (next.profile.provider !== from.profile.provider) model = undefined;
+            const kept = model;
+            await this.updateRun(id, (saved, state) => {
+              const current = saved.steps[index];
+              Object.assign(current, { profile: next.name, accountId: next.id, revision: next.revision, pooled: true, resume: undefined, model: kept });
+              current.tookOver = [...(current.tookOver ?? []), from.name].slice(-5);
+              state.entries.push({
+                author: 'Squad', run: id,
+                text: `${from.name} reached its usage limit. ${step.role} continues under ${next.name} (${terminalProviders[next.profile.provider].name}).`
+              });
+            }, run);
+            worker = next;
+            stopped = from.name;
+            run.status = `${step.role} is working under ${next.name}…`;
+            this.changed();
           }
         }
-        stdout ??= await this.work(request, [tree.repo]);
-        run.signal.throwIfAborted();
-        const problems = run.live?.denied ?? 0;
         run.live = undefined;
-        let result = parseWorkerOutput(stdout);
         let resolved: string[] | undefined;
         let whole = false;
         if (merging) {
@@ -1475,19 +1604,29 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         }
         await this.memory.add(result.memory, step.role);
         // Saved under the account that wrote them, so every other account can read them later.
-        const documents = result.artifacts.length ? await this.artifacts?.saveAll(result.artifacts, agent.name, id).catch(() => []) ?? [] : [];
+        const documents = result.artifacts.length ? await this.artifacts?.saveAll(result.artifacts, worker.name, id).catch(() => []) ?? [] : [];
         const reported = documents.length ? `${workerText(result)}\nArtifacts: ${documents.map(item => item.name).join(', ')}` : workerText(result);
         await this.updateRun(id, (saved, state) => {
           saved.costUsd += result.costUsd;
-          if (result.sessionId) saved.sessions.push({ role: step.role, profileId: agent.id, profile: agent.name, sessionId: result.sessionId, repo: tree.target });
+          // A resumed session reports its total again; only what this run added counts.
+          const before = result.sessionId ? Math.max(0, ...saved.sessions.filter(session => session.sessionId === result.sessionId).map(session => session.tokens ?? 0)) : 0;
+          const tokens = tokensUsed(result.tokens, before);
+          if (tokens) saved.tokens = (saved.tokens ?? 0) + tokens;
+          if (result.sessionId) {
+            saved.sessions.push({
+              role: step.role, profileId: worker.id, profile: worker.name, sessionId: result.sessionId, repo: tree.target,
+              ...(result.tokens ? { tokens: result.tokens } : {})
+            });
+          }
           const current = saved.steps[index];
           if (current.resume && result.sessionId) current.resume = result.sessionId;
           Object.assign(current, {
             question: result.question, answer: undefined,
             status: result.status, summary: result.summary, files: result.filesChanged, ms: elapsed(current),
-            costUsd: (current.costUsd ?? 0) + result.costUsd, problems: (current.problems ?? 0) + problems
+            costUsd: (current.costUsd ?? 0) + result.costUsd, problems: (current.problems ?? 0) + problems,
+            ...(tokens ? { tokens: (current.tokens ?? 0) + tokens } : {})
           });
-          state.entries.push({ ...this.reply(step.role, agent, reported, result.costUsd), run: id });
+          state.entries.push({ ...this.reply(step.role, worker, reported, result.costUsd, tokens), run: id });
           if (resolved) {
             this.recordResolved(saved, state, index, resolved, whole);
             state.entries.push({ author: 'Squad', run: id, text: `Merged “${saved.combined?.find(part => part.run === step.resolves)?.title ?? 'the run'}”: ${step.role} resolved the conflicts in ${resolved.slice(0, 5).join(', ')}. Review the result with Changes.` });
@@ -1554,12 +1693,17 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         const stdout = await this.work({
           executable: await this.host!.executable(reviewer.profile.provider), profile: reviewer.profile, cwd: tree?.path ?? this.host!.folder()!, role: 'Lead', mode: 'gate',
           prompt: JSON.stringify(evidence),
-          system: `You review one step of an xDev Squad run. ${gateEvidence} ${tree ? 'Inspect the uncommitted changes yourself with git diff as well, always when "changes" is marked truncated. ' : ''}Do not edit files. ${criteria}`,
+          system: `You review one step of an xDev Squad run. ${gateEvidence} ${!tree ? '' : readOnlyGitNote(reviewer.profile)
+            ? `When "changes" is marked truncated, read the changed files themselves as well.${readOnlyGitNote(reviewer.profile)} `
+            : 'Inspect the uncommitted changes yourself with git diff as well, always when "changes" is marked truncated. '}Do not edit files. ${criteria}`,
           settings: this.host!.settings('Lead'), signal: run.signal, onActivity: this.track(run, 'Lead', reviewer.name)
         });
         const verdict = parseGateOutput(stdout);
         gate = { verdict: verdict.verdict, reason: verdict.reason, by: reviewer.name };
-        await this.updateRun(id, saved => { saved.costUsd += verdict.costUsd; }, run);
+        await this.updateRun(id, saved => {
+          saved.costUsd += verdict.costUsd;
+          if (verdict.tokens) saved.tokens = (saved.tokens ?? 0) + verdict.tokens;
+        }, run);
       } else if (changes?.truncated) {
         // A text reviewer sees only what it is sent, so it cannot answer for the part that was cut.
         gate = { verdict: 'changes', reason: 'The changes are too large for a text-only reviewer to see in full. Review the step yourself.', by: reviewer.name };
@@ -1682,7 +1826,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
           blocked: ran.filter(step => (step.problems ?? 0) > 0).length, files, repos: saved.trees?.length ?? 0
         }, ...(state.history ?? [])].slice(0, historyLimit);
       }
-      const cost = formatCost(saved.costUsd);
+      const cost = [formatCost(saved.costUsd), formatTokens(saved.tokens ?? 0)].filter(Boolean).join(' · ');
       const trees = saved.trees ?? [];
       const committed = trees.filter(tree => tree.commit);
       const branch = trees[0]?.branch;
@@ -1828,7 +1972,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     if (record.trees?.length) {
       if (!this.host) throw new Error('Claude Code workers are not available here.');
       for (const tree of record.trees) await this.host.worktrees.remove(tree);
-      await this.host.forgetSessions?.(record.trees.map(tree => tree.path)).catch(() => undefined);
+      await this.host.forgetSessions?.(record.trees.map(tree => tree.path), record.sessions).catch(() => undefined);
     }
     const branch = record.trees?.[0]?.branch;
     await this.write(state => {
@@ -1843,7 +1987,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     const record = this.run(stale.id);
     if (!record || !disposableRun(record) || this.busyRun(record.id)) return;
     for (const tree of record.trees ?? []) await this.host?.worktrees.remove(tree).catch(() => undefined);
-    if (record.trees?.length) await this.host?.forgetSessions?.(record.trees.map(tree => tree.path)).catch(() => undefined);
+    if (record.trees?.length) await this.host?.forgetSessions?.(record.trees.map(tree => tree.path), record.sessions).catch(() => undefined);
     await this.write(state => {
       if (!state.runs?.some(candidate => candidate.id === record.id)) return;
       state.runs = state.runs.filter(candidate => candidate.id !== record.id);
@@ -2089,9 +2233,9 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     return agent;
   }
 
-  private reply(role: Role, agent: Agent, answer: string, cost = 0): SquadChatEntry {
+  private reply(role: Role, agent: Agent, answer: string, cost = 0, tokens = 0): SquadChatEntry {
     const label = agent.kind === 'claude' ? `${agent.name} · ${terminalProviders[agent.profile.provider].name}` : agent.name;
-    const price = formatCost(cost);
+    const price = formatCost(cost) || formatTokens(tokens);
     return { author: role, profile: price ? `${label} · ${price}` : label, text: shorten(answer, responseLimit) };
   }
 
@@ -2143,6 +2287,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       approver: approvers.find(candidate => candidate === options.approver) ?? 'human',
       accountPool: poolModes.find(candidate => candidate === options.accountPool) ?? 'role',
       poolAccounts: Array.isArray(options.poolAccounts) ? options.poolAccounts.filter(item => typeof item === 'string') : [],
+      onLimit: options.onLimit === 'switch' ? 'switch' : 'stop',
       maxParallel: Math.max(1, Math.min(parallelLimit, Math.floor(Number(options.maxParallel) || 1)))
     };
   }

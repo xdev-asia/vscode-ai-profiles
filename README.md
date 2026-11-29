@@ -121,7 +121,7 @@ Assign a **Claude Code** terminal account (instead of an API profile) to a role 
 
 **Answer a worker that is stuck.** A headless worker cannot ask you during its run. When it lacks a fact it stops with the status blocked and a question, shown on the step. Write the answer and click **Send answer**: the worker continues in the same Claude Code session, so it keeps what it had read. You can still edit the brief and run the step again, which starts over.
 
-**Read what a worker did.** **Transcript <role>** on a run opens the session as a document: what the worker was asked, what it said, each file it read or edited, each command, and what failed. Its reasoning and the work of sub-agents are left out. **Resume <role>** opens the same session in a terminal.
+**Read what a worker did.** **Transcript <role>** on a run opens the session as a document: what the worker was asked, what it said, each file it read or edited, each command, and what failed. Its reasoning and the work of sub-agents are left out. It works for Claude Code and Codex sessions. **Resume <role>** opens the same session in a terminal.
 
 **What a worker can reach.** A worker reads its worktree, your checkout of the same repository, and the shared artifacts. It edits files only in its worktree. Reading or writing anywhere else is denied and shown in the run. No worker can read the folder of another account, or the sign-in files of its own. These rules cover Claude Code's file tools; a role you allow every shell command (`"*"`) can still reach other files through the shell, so allow only the commands the work needs.
 
@@ -148,12 +148,21 @@ Assign a **Claude Code** terminal account (instead of an API profile) to a role 
 - **Lead keeps its session.** With a Claude Code account on Lead, later turns of a chat continue the same session (`xdevAi.squad.leadSessionTurns`, 20 by default). They send only the new message, what workers reported since Lead's last reply, and context that changed. `0` starts every turn fresh.
 - **One message can run the plan.** By default you approve each plan and start every step (`xdevAi.squad.planApproval`: `manual`, `xdevAi.squad.approver`: `human`). Set `planApproval` to `auto` and `approver` to `ai` in your user settings to have Lead's plan start at once and each passing AI review start the next step, up to a local commit. Blocked steps, requested changes, merging, and pushing still wait for you.
 - **Lead picks a model per task.** Squad's own Lead, and a lead that plans through MCP, may set a model on each Claude Code task: a cheaper one for simple work, a stronger one only where it is needed. Tasks without a choice use the role's configured model. Lead decides, so check the model shown on each task before you approve the plan.
-- **Spread steps over accounts.** Set `xdevAi.squad.accountPool` to `roundRobin` or `quota`, and list the accounts in `xdevAi.squad.poolAccounts` (empty uses every Claude Code account):
+- **Spread steps over accounts.** Set `xdevAi.squad.accountPool` to `roundRobin` or `quota`, and list the accounts in `xdevAi.squad.poolAccounts` (empty uses every Claude Code account; a Codex account is in the pool only when you name it):
 
   ```json
   "xdevAi.squad.accountPool": "quota",
   "xdevAi.squad.poolAccounts": ["dev-1", "dev-2", "dev-3"]
   ```
+
+- **Keep going when an account runs out.** Set `xdevAi.squad.onUsageLimit` to `switch`. A worker step whose account reaches a usage limit of its plan then runs again under another account, in the same worktree, and the run says which account took over from which:
+
+  ```json
+  "xdevAi.squad.onUsageLimit": "switch",
+  "xdevAi.squad.poolAccounts": ["dev-1", "dev-2", "codex-1"]
+  ```
+
+  The accounts named in `xdevAi.squad.poolAccounts` may take over; with no names, every other enabled account of the same CLI. An account of the same CLI comes first, then the one with the most quota left, and Lead's account last. An account that reached its limit is not asked again for 30 minutes. The new account starts a fresh session and is told to check the changes already in the worktree and finish the task. When a step moves between Claude Code and Codex, the model chosen for it is dropped and the other CLI uses its own. Without the setting, or when no account is left, the step fails with the CLI's message and you decide. Lead and the AI review keep their own account.
 
 - **Run independent tasks at the same time.** Several runs can be open, and up to `xdevAi.squad.maxParallelRuns` of them (3 by default, 8 at most) may have a step working at once. Each run has its own worktree and branch, so their workers do not touch each other's files. Start a step in one run while another works; each working run shows its own live feed and a **Stop this run** button. When Lead marks a plan **parallel**, approving it makes one run per task, and with automatic start they begin together. Use it for tasks that do not need each other's changes; you review, merge, and push each run on its own. Combine it with the account pool so each task uses a different account's quota. Set `1` to run one step at a time.
 - **Combine parallel runs.** When two or more runs of a parallel plan are finished, **Combine N runs** merges their branches into one new run on its own branch and worktree, in the order of the plan. A run whose changes conflict with one merged before it is left out, its conflicting files are listed, and nothing of it stays in the new branch. The combined run has a Review and a Tests step, when those roles have an account, to check the changes together. You then merge or push one branch instead of several.
@@ -204,7 +213,7 @@ On a pushed run, **Deploy** fetches the branches and shows, per repository, how 
 - removes a run whose work is merged or pushed, with nothing committed since, after `xdevAi.squad.cleanupAfterDays` (7 by default; pushed branches stay on the remote);
 - keeps 10 runs per project; the oldest run makes room only when its work is merged or pushed;
 - refuses to create worktrees or start a step when less than `xdevAi.squad.minFreeDiskGb` (2 GB) is free;
-- deletes a run's worker transcripts when the run is removed.
+- deletes a run's worker transcripts when the run is removed: the Claude Code transcripts of its worktrees and the session files of its Codex steps.
 
 Linked folders such as `node_modules` are shared with your checkout, not copied. Memory is capped at 200 notes and about 3,000 characters per prompt.
 
@@ -234,6 +243,7 @@ The reviewer is the account assigned to Lead and must differ from the account th
 | `xdevAi.squad.minFreeDiskGb` | `2` | Free disk Squad needs before creating worktrees or starting a step. `0` turns the check off. |
 | `xdevAi.squad.repositoryBaseBranches` | `{}` | Base branch per repository, overriding `xdevAi.squad.baseBranch`; its merge requests target it. |
 | `xdevAi.squad.maxParallelRuns` | `3` | How many runs may have a step working at the same time (1–8). |
+| `xdevAi.squad.onUsageLimit` | `stop` | `switch` runs a worker step again under another account when its account reaches a usage limit. |
 | `xdevAi.squad.codexModel` | `""` | The model for workers under a Codex account. Empty uses Codex's default. |
 | `xdevAi.squad.codexWindowsSandbox` | `mxc` | On Windows, the sandbox for a Codex worker's commands: `mxc` or `elevated`. |
 | `xdevAi.squad.workerEnvFiles` | `{}` | `.env` files per repository whose variables Implement and Tests get as environment variables. |
@@ -241,7 +251,7 @@ The reviewer is the account assigned to Lead and must differ from the account th
 
 Workers do not use `--dangerously-skip-permissions` or `--bare` (bare mode ignores claude.ai sign-in). Built-in tools a role does not need are not loaded, and only the MCP servers granted in `xdevAi.squad.mcpServers` start (`--strict-mcp-config` with `--mcp-config`), which keeps each request small. [Claude Code headless mode](https://code.claude.com/docs/en/headless) · [CLI reference](https://code.claude.com/docs/en/cli-reference)
 
-Each account's own plan and usage limits apply. A step starts only when you start it, or when a passing AI review starts the next one under the **AI** approver. Each run works on one step at a time, and up to `xdevAi.squad.maxParallelRuns` runs work at once.
+Each account's own plan and usage limits apply; `xdevAi.squad.onUsageLimit` decides what a step does when its account reaches one. A step starts only when you start it, or when a passing AI review starts the next one under the **AI** approver. Each run works on one step at a time, and up to `xdevAi.squad.maxParallelRuns` runs work at once.
 
 ### Run Codex workers on the repository
 
@@ -253,10 +263,13 @@ What differs from a Claude Code worker:
 - **What a command can read.** A Codex command can read the machine, as in Codex itself, except what xDev AI denies: the folder of every other account, the worker's own sign-in file, the project's .env files from `xdevAi.squad.workerEnvFiles`, and the usual places of credentials in your home folder (`.ssh`, `.aws`, `.azure`, `.kube`, `.gnupg`, `.netrc`, `.git-credentials`, `.config/gh`, `.config/gcloud`, `.claude`, `.codex`, `.gemini`, and on Windows `AppData\Roaming\GitHub CLI` and `AppData\Roaming\gcloud`). If the accounts cannot be listed, a Codex worker does not start. A Claude Code worker reads only its worktree and the main checkout, which is stricter. Files that builds read, such as `.npmrc` and `.gitconfig`, stay readable.
 - **Windows.** The sandbox must be able to deny reads. xDev AI uses Codex's MXC sandbox, which needs a recent Windows 11 build and which Codex still marks as under development; set `xdevAi.squad.codexWindowsSandbox` to `elevated` to use the sandbox an administrator sets up once from a Codex terminal. Codex's unelevated sandbox cannot deny reads, so Squad does not use it. When no sandbox works, the worker's commands fail and its report says so.
 - **Your Codex config is not loaded.** The run ignores the account's `config.toml` and command rules, so its MCP servers, plugins, and model setting do not apply. MCP servers granted in `xdevAi.squad.mcpServers` are for Claude Code workers only. Project instructions in `AGENTS.md` are still read.
-- **Model, cost, and limits.** Set the model in `xdevAi.squad.codexModel`, or per task from an AI client; the aliases `haiku`, `sonnet`, and `opus` are refused for a Codex account, and Lead does not choose a model for it. Codex reports no cost, so a Codex step shows none and `xdevAi.squad.workerBudgetUsd` does not cap it. The time limit applies.
-- **Not yet for Codex steps.** **Open in terminal** and **Transcript** are for Claude Code steps. **Resume** opens the Codex session in a terminal (`codex resume`), where you can read it. The account pool spreads work over Claude Code accounts only. Removing a run deletes the transcripts of its Claude Code sessions; the session files of its Codex steps stay in the Codex account's folder.
+- **Model, cost, and limits.** Set the model in `xdevAi.squad.codexModel`, or per task from an AI client; the aliases `haiku`, `sonnet`, and `opus` are refused for a Codex account, and Lead does not choose a model for it. Codex reports no cost, so `xdevAi.squad.workerBudgetUsd` does not cap a Codex step. The step and the run show the tokens Codex used instead (input and output, cached input included). The time limit applies.
+- **The account pool.** A Codex account takes pool tasks only when it is named in `xdevAi.squad.poolAccounts`. A Claude Code model chosen for a task is dropped when the pool gives the task to a Codex account.
+- **One at a time on Windows.** Two Codex runs at the same time can leave one of them open after its answer (seen with Codex CLI 0.166), so on Windows a Codex worker waits until the one before it has ended, also in a parallel plan. A Codex that has answered and does not exit is ended after ten seconds.
+- **Git for reading roles on Windows.** In Codex's read-only sandbox on Windows, `git status` and `git diff` fail (`git log`, `git show`, and `git ls-files` work). A Codex worker on Review therefore gets the uncommitted changes of its worktree in its task, as xDev measured them with git, and is told which commands work. Implement and Tests run git as usual.
+- **Not yet for Codex steps.** **Open in terminal** is for Claude Code steps. **Resume** opens the Codex session in a terminal (`codex resume`).
 
-Codex workers were tried on Windows 11 with Codex CLI 0.166. On macOS and Linux the same permissions profile is passed to Codex's own sandboxes; that path has unit tests but was not run on those systems.
+Codex workers were tried on Windows 11 with Codex CLI 0.166, installed as the program and through npm (`codex.cmd`). On macOS and Linux the same permissions profile is passed to Codex's own sandboxes; that path has unit tests but was not run on those systems.
 
 ### Share memory between agents
 

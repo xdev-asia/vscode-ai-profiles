@@ -2,7 +2,7 @@
   "name": "xdev-ai",
   "displayName": "xDev AI",
   "description": "Manage AI accounts, open Claude Code, Codex, and Gemini terminals, and coordinate AI tasks in VS Code.",
-  "version": "0.24.0",
+  "version": "0.25.0",
   "publisher": "xdev-asia",
   "icon": "media/icon.png",
   "private": true,
@@ -735,10 +735,10 @@
           "default": "role",
           "enumDescriptions": [
             "Each worker role uses the account assigned to it under Roles.",
-            "Claude Code worker steps take accounts from `xdevAi.squad.poolAccounts` in turn.",
-            "Each Claude Code worker step takes the pool account with the most rate-limit quota left (from the quota status line)."
+            "Worker steps take accounts from `xdevAi.squad.poolAccounts` in turn.",
+            "Each worker step takes the pool account with the most rate-limit quota left (the reading shown under Accounts)."
           ],
-          "markdownDescription": "How worker steps (Implement, Review, Tests) choose a Claude Code account. With a pool, every worker role runs as Claude Code, Lead keeps its own account, and Lead's account is used for workers only when no other account is in the pool, so AI reviews stay independent."
+          "markdownDescription": "How worker steps (Implement, Review, Tests) choose an account. With a pool, every worker role runs as a Claude Code or Codex worker, Lead keeps its own account, and Lead's account is used for workers only when no other account is in the pool, so AI reviews stay independent."
         },
         "xdevAi.squad.poolAccounts": {
           "type": "array",
@@ -746,7 +746,20 @@
             "type": "string"
           },
           "default": [],
-          "markdownDescription": "Claude Code accounts in the worker pool, by id (`claude:<uuid>`, shown by the xDev AI MCP tool `xdev_accounts_list`) or by name as shown under Roles. Ids keep working after a rename. Empty uses every enabled Claude Code account. Disabled accounts are always left out. Used when `xdevAi.squad.accountPool` is not `role`."
+          "markdownDescription": "Accounts in the worker pool, by id (`claude:<uuid>` or `codex:<uuid>`, shown by the xDev AI MCP tool `xdev_accounts_list`) or by name as shown under Roles. Ids keep working after a rename. Empty uses every enabled Claude Code account; a Codex account is in the pool only when you name it here. Disabled accounts are always left out. Used when `xdevAi.squad.accountPool` is not `role`, and by `xdevAi.squad.onUsageLimit`."
+        },
+        "xdevAi.squad.onUsageLimit": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "switch"
+          ],
+          "default": "stop",
+          "enumDescriptions": [
+            "The step fails with the CLI's message. You run it again later or give it another account.",
+            "The step runs again under another account, and the run says which account took over from which."
+          ],
+          "markdownDescription": "What a worker step does when its account reaches a usage limit of its plan (Claude Code or Codex). With `switch`, an account named in `xdevAi.squad.poolAccounts` takes over; with no names, another enabled account of the same CLI. An account of the same CLI comes first, then the one with the most quota left, and Lead's account last. The new account starts a fresh session in the same worktree and is told to continue from the changes already there. Lead and the AI review keep their own account."
         },
         "xdevAi.squad.codexModel": {
           "type": "string",

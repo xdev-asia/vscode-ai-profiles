@@ -203,7 +203,10 @@ test('MCP account tools follow the access level, confirm risky changes, and neve
   assert.equal(selected, 'api1');
   await call('squad_set_pool', { mode: 'quota', accounts: [ids.Busy, ids.Free] });
   assert.deepEqual(pool, { mode: 'quota', accounts: [ids.Busy, ids.Free] });
-  assert.equal((await invoke('squad_set_pool', { mode: 'quota', accounts: [ids.Codex] })).isError, true);
+  // A Codex account can be named in the pool; an account of another kind cannot.
+  await call('squad_set_pool', { mode: 'quota', accounts: [ids.Busy, ids.Codex] });
+  assert.deepEqual(pool, { mode: 'quota', accounts: [ids.Busy, ids.Codex] });
+  assert.equal((await invoke('squad_set_pool', { mode: 'quota', accounts: ['gemini:00000000-0000-0000-0000-000000000009'] })).isError, true);
 
   assert.ok(audited.some(entry => entry.action === 'account_set_tags' && entry.ok));
   assert.ok(audited.some(entry => entry.action === 'squad_set_pool' && !entry.ok));
