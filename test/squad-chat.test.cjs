@@ -37,7 +37,7 @@ async function setup(t, answerTask) {
     return new Response(JSON.stringify({ choices: [{ message: { content } }] }));
   });
   const openChat = () => new SquadChat(storage, accounts, squad, () => {});
-  return { openChat, accounts, profiles, requests };
+  return { openChat, accounts, profiles, requests, storage };
 }
 
 async function until(condition) {
@@ -167,30 +167,53 @@ test('SDLC drafts use approved results and enabled skills without advancing the 
   await chat.customizations.saveSkill({ name: 'API compatibility', instructions: 'Keep v1 clients working.', enabled: true });
   await chat.customizations.saveSkill({ name: 'Timing', instructions: 'Include a timeline.', enabled: false });
   await chat.startWorkflow('Add a paging cursor');
-  const { id } = chat.snapshot().workflow;
+  const { id, time } = chat.snapshot().workflow;
+  assert.deepEqual(chat.snapshot().workflowStages.map(stage => stage.name), ['Requirements', 'Design', 'Plan', 'Build', 'Verify', 'Release']);
   await assert.rejects(chat.startWorkflow('Another project'), /already open/);
   await assert.rejects(chat.approveStage('old-workflow', 0, 'Stale plan'), /no longer current/);
 
   await (await chat.draftStage(id, 0)).finished;
-  assert.deepEqual(chat.snapshot().workflow, { id, brief: 'Add a paging cursor', approved: [], draft: 'lead result' });
-  await chat.approveStage(id, 0, 'Keep offset paging and add the cursor');
+  assert.deepEqual(chat.snapshot().workflow, { id, brief: 'Add a paging cursor', approved: [], draft: 'lead result', version: 2, time });
+  await chat.approveStage(id, 0, 'REQ-1: Clients page with a cursor\nREQ-2: Offset paging keeps working');
+  assert.deepEqual(chat.snapshot().workflow.requirements, [
+    { id: 'REQ-1', text: 'Clients page with a cursor' }, { id: 'REQ-2', text: 'Offset paging keeps working' }
+  ]);
   await assert.rejects(chat.approveStage(id, 0, 'Duplicate approval'), /no longer current/);
   chat = openChat();
   await (await chat.draftStage(id, 1)).finished;
-  assert.equal(requests.at(-1).model, 'implement');
-  assert.deepEqual(requests.at(-1).request.approved, [{ stage: 'Plan', result: 'Keep offset paging and add the cursor' }]);
+  assert.equal(requests.at(-1).model, 'lead');
+  assert.deepEqual(requests.at(-1).request.approved, [{ stage: 'Requirements', result: 'REQ-1: Clients page with a cursor\nREQ-2: Offset paging keeps working' }]);
+  assert.deepEqual(requests.at(-1).request.requirements.map(item => item.id), ['REQ-1', 'REQ-2']);
   assert.deepEqual(requests.at(-1).request.skills, [{ name: 'API compatibility', instructions: 'Keep v1 clients working.' }]);
-  assert.equal(chat.snapshot().workflow.draft, 'implement result');
   await chat.approveStage(id, 1, 'Add a cursor parameter and next cursor');
-  await chat.approveStage(id, 2, 'Preserve the old response format');
-  await chat.approveStage(id, 3, 'Cursor and offset tests passed');
-  await chat.approveStage(id, 4, 'Update the API changelog');
+  await assert.rejects(chat.submitStageDraft(id, 2, 'A plan'), /completes in Squad/);
+  await chat.approveStage(id, 2, 'Planned outside Squad');
+  await chat.approveStage(id, 3, 'Built outside Squad');
+  await assert.rejects(chat.approveStage(id, 4, 'Looks fine'), /Run the checks first/);
+  await chat.approveStage(id, 4, 'Checked by hand', undefined, { override: true });
+  assert.equal(chat.snapshot().workflow.log[4].override, true);
+  await chat.approveStage(id, 5, '## 1.1.0\n- Cursor paging');
   chat = openChat();
-  assert.equal(chat.snapshot().workflow.approved.length, 5);
+  assert.equal(chat.snapshot().workflow.approved.length, 6);
   assert.equal(chat.snapshot().entries.at(-1).text, 'SDLC stage approved · Release');
-  await assert.rejects(chat.draftStage(id, 5), /no longer current/);
+  await assert.rejects(chat.draftStage(id, 6), /no longer current/);
+  const report = chat.workflowReport();
+  assert.match(report, /\| REQ-1: Clients page with a cursor \| — \| Not covered \|/);
+  assert.match(report, /\| Verify \| Approved with failing checks \|/);
   await chat.resetWorkflow(id);
   assert.equal(openChat().snapshot().workflow, undefined);
+});
+
+test('a workflow started before version 2 keeps its five text stages', async t => {
+  const { openChat, storage } = await setup(t);
+  await storage.update('squadChat.v1', { entries: [], workflow: { id: 'old', brief: 'Legacy', approved: ['Plan result'] } });
+  const chat = openChat();
+  assert.deepEqual(chat.snapshot().workflowStages.map(stage => stage.name), ['Plan', 'Implement', 'Review', 'Test', 'Release']);
+  await (await chat.draftStage('old', 1)).finished;
+  assert.equal(chat.snapshot().workflow.draft, 'implement result');
+  for (const [index, result] of ['Implemented', 'Reviewed', 'Tested', 'Released'].entries()) await chat.approveStage('old', index + 1, result);
+  assert.equal(chat.snapshot().workflow.approved.length, 5);
+  assert.equal(chat.snapshot().workflow.requirements, undefined);
 });
 
 test('workspace customizations persist across sessions and disable tool use', async t => {

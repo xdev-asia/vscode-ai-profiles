@@ -442,3 +442,10 @@ button.link:hover { color: var(--vscode-textLink-activeForeground, var(--accent)
 .live-head .live-run::before { content: "· "; }
 .step .why { margin: 4px 0 6px; white-space: pre-wrap; }
 .step .took-over { margin: 2px 0 4px; }
+.workflow-stages li.override { border-block-start-color: var(--vscode-testing-iconQueued, var(--vscode-editorWarning-foreground, var(--accent))); }
+.workflow-list { list-style: none; margin: 8px 0; padding: 0; display: grid; gap: 4px; }
+.workflow-list li { display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }
+.workflow-list .pass { color: var(--vscode-testing-iconPassed, inherit); }
+.workflow-list .fail { color: var(--vscode-testing-iconFailed, var(--vscode-errorForeground, inherit)); }
+.workflow-list details { flex-basis: 100%; }
+.workflow-list pre { margin: 4px 0; max-height: 200px; overflow: auto; white-space: pre-wrap; font-size: 0.9em; }

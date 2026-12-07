@@ -18,7 +18,10 @@ import {
 } from './squad-worker';
 import type { FileChange, PushResult, RunWorktree, Worktrees } from './squad-worktree';
 import { terminalProfileId, terminalProviders, type TerminalProfile, type TerminalProvider } from './terminal-profiles';
-import { workflowBriefLimit, workflowOutputLimit, workflowStage, workflowStages, workflowText, type Workflow } from './workflow';
+import {
+  parseRequirements, stagesOf, verifyReport, workflowBriefLimit, workflowOutputLimit, workflowReport, workflowStage, workflowText,
+  type StageKind, type TraceRun, type VerifyCheck, type Workflow, type WorkflowStage
+} from './workflow';
 
 const storageKey = 'squadChat.v1';
 const workerRoles = ['Implement', 'Review', 'Tests'] as const satisfies readonly Role[];
@@ -349,6 +352,12 @@ export interface WorkerHost {
   options?(): Partial<SquadOptions>;
   /** The highest share used, in percent, of an account's rate limits, or undefined when unknown. */
   quota?(profile: TerminalProfile): Promise<number | undefined>;
+  /** The quality-gate commands the SDLC Verify stage runs in a repository's worktree. */
+  verifyCommands?(repo?: string): readonly string[];
+  /** Runs one quality-gate command through the shell in a folder. */
+  check?(cwd: string, command: string, signal: AbortSignal): Promise<{ code: number | null; output: string; ms: number }>;
+  /** Adds an approved changelog entry to CHANGELOG.md in a folder. */
+  writeChangelog?(folder: string, entry: string): Promise<void>;
 }
 
 /**
@@ -585,6 +594,8 @@ export class SquadChat {
       onLimit: options.onLimit,
       runs: runs ?? [],
       workflow,
+      /** The stages of the current workflow: the version 2 stages, or the text stages of an older workflow. */
+      workflowStages: stagesOf(workflow),
       workflowIssue: this.workflowIssue?.id === workflow?.id && this.workflowIssue?.step === workflow?.approved.length
         ? this.workflowIssue?.text : undefined,
       plan: plan && { id: plan.id, jobs: plan.jobs, repos: plan.repos, parallel: plan.parallel },
@@ -918,6 +929,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         const jobs = plan.jobs.map(job => job.kind !== 'claude' || !repos || job.repo ? job
           : { ...job, repo: suggestRepository(repos, [job.brief]) ?? overall });
         state.plan = { id: randomUUID(), prompt, jobs, repos, ...(plan.parallel ? { parallel: true } : {}) };
+        linkPlan(state);
       }
       if (!plan || plan.invalid) {
         state.entries.push({ author: 'Squad', text: 'Lead did not return a valid plan. Ask again to generate tasks.' });
@@ -933,8 +945,10 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
    */
   async submitPlan(input: unknown, lead = 'External lead'): Promise<NonNullable<ReturnType<SquadChat['pendingPlan']>>> {
     this.requireChatIdle();
-    const { request, summary, tasks, parallel } = (input ?? {}) as { request?: unknown; summary?: unknown; tasks?: unknown; parallel?: unknown };
+    const { request, summary, tasks, parallel, workflow: forWorkflow } = (input ?? {}) as { request?: unknown; summary?: unknown; tasks?: unknown; parallel?: unknown; workflow?: unknown };
     if (parallel !== undefined && typeof parallel !== 'boolean') throw new Error('"parallel" is true or false.');
+    if (forWorkflow !== undefined && typeof forWorkflow !== 'boolean') throw new Error('"workflow" is true or false.');
+    if (forWorkflow && workflowStage(this.read().workflow)?.kind !== 'plan') throw new Error('The SDLC workflow is not at its Plan stage. Get the current workflow status.');
     if (typeof request !== 'string' || !request.trim() || request.length > chatPromptLimit) throw new Error('Give the request the plan answers, up to 8,000 characters.');
     if (typeof summary !== 'string' || !summary.trim() || summary.length > 4_000) throw new Error('Give a summary of the plan, up to 4,000 characters.');
     if (!Array.isArray(tasks) || !tasks.length || tasks.length > 8) throw new Error('Give one to eight tasks.');
@@ -999,6 +1013,8 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       state.entries.push({ author: 'You', text: request.trim(), to: 'Lead' });
       state.entries.push({ author: 'Lead', profile: shorten(lead, 80), text: shorten(summary.trim(), responseLimit) });
       state.plan = { id: randomUUID(), prompt: request.trim(), jobs, repos: multiple ? repositories : undefined, ...(parallel && jobs.length > 1 ? { parallel: true } : {}) };
+      if (forWorkflow && state.workflow && workflowStage(state.workflow)?.kind === 'plan') state.workflow.planning = true;
+      linkPlan(state);
     });
     this.changed();
     return this.pendingPlan()!;
@@ -1058,6 +1074,13 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       state.plan = undefined;
       state.entries.push({ author: 'Squad', text: 'Plan approved.' });
     }, async run => {
+      const linkRuns = (state: Thread, ids: string[]) => {
+        const workflow = state.workflow;
+        if (!workflow || workflow.planId !== plan.id || workflowStage(workflow)?.kind !== 'plan') return;
+        workflow.planId = undefined;
+        workflow.runs = ids;
+        completeStage(state, workflow, planResult(plan, jobs), 'auto');
+      };
       for (const old of overflow) await this.disposeRun(old);
       const records: RunRecord[] = [];
       const batch = groups.length > 1 ? randomUUID() : undefined;
@@ -1102,6 +1125,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       const trees = records[0].trees ?? [];
       await this.write(state => {
         state.runs = [...records, ...(state.runs ?? [])].slice(0, runLimit);
+        linkRuns(state, records.map(record => record.id));
         if (records.length > 1) {
           const branches = records.flatMap(record => (record.trees ?? []).slice(0, 1).map(tree => tree.branch));
           state.entries.push({
@@ -1852,6 +1876,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
             ? `Committed ${files} changed file${files === 1 ? '' : 's'} to ${branch}${trees.length > 1 ? ` in ${committed.map(tree => repoName(tree.target)).join(', ')}` : ''}${cost ? ` · ${cost}` : ''}.${issues.length ? ` Not committed: ${issues.join('; ')}.` : ''} Review the run below, then merge, push, or remove it.`
             : `No file changes on ${branch}${cost ? ` · ${cost}` : ''}.`;
       state.entries.push({ author: 'Squad', run: id, text });
+      completeBuild(state);
     }, run);
   }
 
@@ -2041,6 +2066,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     await this.write(state => {
       if (state.plan?.id !== plan.id) throw new Error('This plan is no longer available.');
       state.plan = undefined;
+      if (state.workflow?.planId === plan.id) state.workflow.planId = undefined;
       state.entries.push({ author: 'Squad', text: 'Plan discarded.' });
     });
   }
@@ -2050,7 +2076,8 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     const brief = workflowText(input, workflowBriefLimit, 'a project brief');
     return this.write(state => {
       if (state.workflow) throw new Error('A workflow is already open in this workspace.');
-      state.workflow = { id: randomUUID(), brief, approved: [] };
+      state.workflow = { id: randomUUID(), brief, approved: [], version: 2, time: Date.now() };
+      state.entries.push({ author: 'Squad', text: `SDLC workflow started · ${shorten(brief, 120)}` });
     });
   }
 
@@ -2059,6 +2086,9 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     const output = workflowText(input, workflowOutputLimit, 'a stage draft');
     return this.write(state => {
       const { workflow, stage } = this.currentStage(state, id, step);
+      if (stage.kind === 'plan' || stage.kind === 'build' || stage.kind === 'verify') {
+        throw new Error(`The ${stage.name} stage completes in Squad, not from a draft. ${stageHint(stage.kind)}`);
+      }
       if (workflow.draft) throw new Error('There is already a draft for this stage. Review it in Workflow.');
       this.workflowIssue = undefined;
       workflow.draft = output;
@@ -2066,16 +2096,73 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     });
   }
 
-  approveStage(id: unknown, step: unknown, input: unknown, approval?: { draft: string; signal: AbortSignal }): Promise<void> {
+  /**
+   * Approves the current stage. Plan and Build stages normally complete by themselves from Squad; approving
+   * them by hand records a result made outside Squad. Verify needs every check to pass, or `override`.
+   * Release writes the entry to CHANGELOG.md in every worktree of the workflow's runs and commits it.
+   */
+  async approveStage(
+    id: unknown, step: unknown, input: unknown, approval?: { draft: string; signal: AbortSignal },
+    options: { override?: boolean; by?: string } = {}
+  ): Promise<void> {
     this.requireIdle();
     const output = workflowText(input, workflowOutputLimit, 'a stage result');
-    return this.write(state => {
+    const current = this.currentStage(this.read(), id, step);
+    const linked = this.linkedRuns(current.workflow);
+    if (current.stage.kind === 'plan' && current.workflow.planId && this.read().plan?.id === current.workflow.planId) {
+      throw new Error('Lead\'s plan for this workflow is waiting in Chat. Approve or discard it there.');
+    }
+    if (current.stage.kind === 'build' && linked.some(record => record.status === 'active')) {
+      throw new Error('A run of this workflow is still active. Run or skip its steps under Worker runs, or finish it.');
+    }
+    if (current.stage.kind === 'verify' && !options.override) {
+      const checks = current.workflow.checks ?? [];
+      if (!checks.length) throw new Error('Run the checks first, or approve with failing checks.');
+      const failed = checks.filter(check => !check.ok).length;
+      if (failed) throw new Error(`${failed} of ${checks.length} checks failed. Fix them and run the checks again, or approve with failing checks.`);
+    }
+    let released: Workflow['released'];
+    const commits = new Map<string, { target: string; commit?: string; stat?: string; files?: number }[]>();
+    if (current.stage.kind === 'release' && this.host?.writeChangelog) {
+      released = [];
+      for (const record of linked) {
+        this.requireRunIdle(record.id);
+        for (const tree of record.trees ?? []) {
+          try {
+            await this.host.writeChangelog(tree.path, output);
+            const result = await this.host.worktrees.commit(tree, `Release notes: ${runName(record)}`);
+            commits.set(record.id, [...(commits.get(record.id) ?? []), { target: tree.target, ...result }]);
+            released.push({ repo: tree.target, ...(result.commit ? { commit: result.commit } : {}) });
+          } catch (error) {
+            released.push({ repo: tree.target, error: error instanceof Error ? error.message.slice(0, 300) : 'Could not write the changelog.' });
+          }
+        }
+      }
+    }
+    await this.write(state => {
       const { workflow, stage } = this.currentStage(state, id, step);
       approval?.signal.throwIfAborted();
       if (approval && workflow.draft !== approval.draft) throw new Error('The stage draft has changed.');
-      workflow.approved.push(output);
-      workflow.draft = undefined;
-      state.entries.push({ author: 'Squad', text: `SDLC stage approved · ${stage.name}` });
+      if (stage.kind === 'text' && stage.name === 'Requirements' && workflow.version === 2) workflow.requirements = parseRequirements(output);
+      if (stage.kind === 'plan') workflow.planning = undefined;
+      for (const [runId, trees] of commits) {
+        const record = state.runs?.find(candidate => candidate.id === runId);
+        for (const result of trees) {
+          const tree = record?.trees?.find(candidate => candidate.target === result.target);
+          if (tree && result.commit) Object.assign(tree, { commit: result.commit, stat: result.stat, files: result.files });
+        }
+        // A push from before the release commit no longer covers the branch, so the run is not removed to make room.
+        if (record && trees.some(result => result.commit)) record.finished = Date.now();
+      }
+      if (released) workflow.released = released;
+      const failing = stage.kind === 'verify' && (!workflow.checks?.length || workflow.checks.some(check => !check.ok));
+      completeStage(state, workflow, output, options.by ?? 'human', failing);
+      if (released?.length) {
+        const done = released.filter(item => item.commit).length;
+        state.entries.push({
+          author: 'Squad', text: `Release notes committed to CHANGELOG.md in ${done} of ${released.length} worktree${released.length === 1 ? '' : 's'}.${released.some(item => item.error) ? ` Not committed: ${released.filter(item => item.error).map(item => `${repoName(item.repo)}: ${item.error}`).join('; ')}.` : ''} Use Push & MR on the run to open the merge request.`
+        });
+      }
     });
   }
 
@@ -2093,48 +2180,188 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     approved: { stage: string; result: string }[];
     skills: Pick<Skill, 'name' | 'instructions'>[];
     memory?: string[];
+    requirements?: { id: string; text: string }[];
+    runs?: TraceRun[];
+    checks?: VerifyCheck[];
   } {
     const { workflow, stage } = this.currentStage(this.read(), id, step);
     const memory = this.memory.context();
+    const stages = stagesOf(workflow);
+    const runs = stage.kind === 'release' ? this.traceRuns(workflow) : [];
     return {
       instruction: stage.instruction,
       brief: workflow.brief,
       approved: workflow.approved.map((result, index) => ({
-        stage: workflowStages[index].name, result: shorten(result, 2_000)
+        stage: stages[index].name, result: shorten(result, 2_000)
       })),
       skills: this.customizations.activeSkills(),
-      ...(memory.length ? { memory } : {})
+      ...(memory.length ? { memory } : {}),
+      ...(workflow.requirements?.length ? { requirements: workflow.requirements } : {}),
+      ...(runs.length ? { runs } : {}),
+      ...(stage.kind === 'release' && workflow.checks?.length ? { checks: workflow.checks.map(check => ({ ...check, output: shorten(check.output, 300) })) } : {})
     };
   }
 
+  /**
+   * Drafts the current stage. A text or Release stage is drafted by its role's API profile or Claude Code
+   * account; Plan asks Lead for a Squad plan; Verify runs the checks. Build has no draft.
+   */
   async draftStage(id: unknown, step: unknown, signal?: AbortSignal): Promise<StartedRun> {
     this.requireIdle();
     const { workflow, stage } = this.currentStage(this.read(), id, step);
+    if (stage.kind === 'plan') return this.planStage(id, step, signal);
+    if (stage.kind === 'verify') return this.verifyStage(id, step, signal);
+    if (stage.kind === 'build') throw new Error(stageHint('build'));
     const request = this.stageRequest(id, step);
     const agent = this.agentFor(stage.role, await this.directory());
-    if (agent?.kind !== 'api') throw new Error(`Assign an API profile to ${stage.role} under Roles or copy the stage brief to a terminal.`);
+    if (!agent && stage.kind === 'release') {
+      await this.write(state => {
+        this.currentStage(state, id, step).workflow.draft = releaseDraft(workflow, this.traceRuns(workflow));
+      });
+      return { finished: Promise.resolve([]) };
+    }
+    if (!agent) throw new Error(`Assign an API profile or Claude Code account to ${stage.role} under Roles, or copy the stage brief to a terminal.`);
+    if (agent.kind === 'claude' && (!this.host || !this.host.folder())) throw new Error('Open a workspace folder to draft with a Claude Code account.');
     const run = await this.launch(`Drafting ${stage.name}…`, signal, state => {
       this.currentStage(state, id, step);
       if (state.plan) throw new Error('Approve or discard the pending Squad plan before drafting a stage.');
       this.workflowIssue = undefined;
       state.entries.push({ author: 'You', to: stage.role, text: `Draft the SDLC ${stage.name} stage.` });
     }, async run => {
-      const answer = await chat(agent.account, [
-        { role: 'system', content: `You are ${stage.role}, drafting the ${stage.name} stage. ${textOnly} Use the provided project brief, approved results, and workspace skill instructions. Reply in the user's language.` },
-        { role: 'user', content: JSON.stringify(request) }
-      ], { signal: run.signal });
+      let answer: string;
+      let cost = 0;
+      if (agent.kind === 'claude') {
+        await this.host!.prepare?.();
+        const stdout = await this.work({
+          executable: await this.host!.executable(agent.profile.provider), profile: agent.profile, cwd: this.host!.folder()!, role: stage.role,
+          mode: 'ask', prompt: JSON.stringify(request),
+          system: `You are ${stage.role} in xDev Squad, drafting the ${stage.name} stage of an SDLC workflow. ${stage.instruction} You may read the repository (read-only) to make the document concrete; do not change files. Return status "done", a one-line "summary", and the complete stage document in Markdown as one artifact named "${stage.name}" of kind "markdown".${dataNote} Reply in the user's language.${readOnlyGitNote(agent.profile)}`,
+          settings: this.host!.settings(stage.role), signal: run.signal, onActivity: this.track(run, stage.role, agent.name)
+        });
+        const result = parseWorkerOutput(stdout);
+        const document = result.artifacts.find(item => typeof item.content === 'string' && item.content.trim())?.content;
+        answer = typeof document === 'string' ? document : result.summary;
+        cost = result.costUsd;
+      } else {
+        answer = await chat(agent.account, [
+          { role: 'system', content: `You are ${stage.role}, drafting the ${stage.name} stage. ${stage.instruction} ${textOnly} Use the provided project brief, approved results, and workspace skill instructions. Reply in the user's language.` },
+          { role: 'user', content: JSON.stringify(request) }
+        ], { signal: run.signal });
+      }
       run.signal.throwIfAborted();
       const draft = answer.trim().slice(0, workflowOutputLimit);
-      if (!draft) throw new Error('The API returned an empty draft.');
+      if (!draft) throw new Error('The AI returned an empty draft.');
       await this.write(state => {
         run.signal.throwIfAborted();
         this.currentStage(state, id, step).workflow.draft = draft;
-        state.entries.push(this.reply(stage.role, agent, draft));
+        state.entries.push(this.reply(stage.role, agent, draft, cost));
       }, run);
     });
+    return this.withIssue(run, workflow);
+  }
+
+  /** Asks Lead for a Squad plan built from the approved requirements and design. The plan is linked to the workflow. */
+  async planStage(id: unknown, step: unknown, signal?: AbortSignal): Promise<StartedRun> {
+    this.requireIdle();
+    const { workflow, stage } = this.currentStage(this.read(), id, step);
+    if (stage.kind !== 'plan') throw new Error('This workflow stage is not a Plan stage.');
+    if (this.read().plan) throw new Error('Approve or discard the pending Squad plan in Chat first.');
+    const stages = stagesOf(workflow);
+    const section = (name: string) => workflow.approved[stages.findIndex(candidate => candidate.name === name)];
+    const requirements = workflow.requirements?.map(item => `${item.id}: ${item.text}`).join('\n') || section('Requirements') || '';
+    const prompt = shorten([
+      'SDLC workflow · Plan stage. Turn the approved requirements and design into tasks for the workers.',
+      'Start each task brief with the requirement ids it covers, such as "REQ-1, REQ-2:". Include Implement, Review, and Tests tasks unless the design says otherwise. Each brief states its acceptance criteria.',
+      `Project brief:\n${shorten(workflow.brief, 1_500)}`,
+      requirements && `Requirements:\n${shorten(requirements, 2_500)}`,
+      section('Design') && `Design:\n${shorten(section('Design')!, 3_000)}`
+    ].filter(Boolean).join('\n\n'), chatPromptLimit);
+    await this.write(state => {
+      const current = this.currentStage(state, id, step).workflow;
+      this.workflowIssue = undefined;
+      current.planning = true;
+      current.planId = undefined;
+    });
+    try {
+      return this.withIssue(await this.send(prompt, signal), workflow);
+    } catch (error) {
+      await this.write(state => {
+        if (state.workflow?.id === workflow.id) state.workflow.planning = undefined;
+      }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /**
+   * Runs the quality-gate commands in every worktree of the workflow's runs, or in the workspace folder when
+   * the workflow has no run with a worktree. The results become the Verify draft.
+   */
+  async verifyStage(id: unknown, step: unknown, signal?: AbortSignal): Promise<StartedRun> {
+    this.requireIdle();
+    const { workflow, stage } = this.currentStage(this.read(), id, step);
+    if (stage.kind !== 'verify') throw new Error('This workflow stage is not a Verify stage.');
+    const host = this.host;
+    if (!host?.check) throw new Error('Checks run only in a VS Code window with a workspace folder.');
+    const linked = this.linkedRuns(workflow);
+    if (linked.some(record => record.status === 'active')) throw new Error('A run of this workflow is still active. Finish it before running the checks.');
+    const folder = host.folder();
+    const targets = linked.flatMap(record => (record.trees ?? []).map(tree => ({ repo: tree.target, cwd: tree.path })));
+    if (!targets.length && folder) targets.push({ repo: '.', cwd: folder });
+    if (!targets.length) throw new Error('Open a workspace folder to run the checks.');
+    const plan = targets.map(target => ({
+      ...target,
+      commands: [...(host.verifyCommands?.(target.repo === '.' ? undefined : target.repo) ?? [])]
+    }));
+    if (!plan.some(target => target.commands.length)) {
+      throw new Error('Set the checks to run in xdevAi.sdlc.verifyCommands, such as "npm test" and "npm run lint".');
+    }
+    const run = await this.launch('Running checks…', signal, state => {
+      this.currentStage(state, id, step);
+      this.workflowIssue = undefined;
+    }, async run => {
+      const checks: VerifyCheck[] = [];
+      for (const target of plan) {
+        for (const command of target.commands) {
+          run.status = `Checking ${targets.length > 1 ? `${repoName(target.repo)}: ` : ''}${command}…`;
+          this.changed();
+          const result = await host.check!(target.cwd, command, run.signal);
+          run.signal.throwIfAborted();
+          checks.push({ repo: target.repo, command, ok: result.code === 0, code: result.code, ms: result.ms, output: result.output });
+        }
+      }
+      await this.write(state => {
+        run.signal.throwIfAborted();
+        const current = this.currentStage(state, id, step).workflow;
+        current.checks = checks;
+        current.draft = verifyReport(checks);
+        const passed = checks.filter(check => check.ok).length;
+        state.entries.push({ author: 'Squad', text: `Verify · ${passed} of ${checks.length} checks passed.${passed < checks.length ? ` Failed: ${checks.filter(check => !check.ok).map(check => check.command).join(', ')}.` : ''}` });
+      }, run);
+    });
+    return this.withIssue(run, workflow);
+  }
+
+  /** A Markdown report of the current workflow with requirement traceability. */
+  workflowReport(id?: unknown): string {
+    const workflow = this.read().workflow;
+    if (!workflow || (id !== undefined && workflow.id !== id)) throw new Error('Start a workflow in xDev Squad → Workflow.');
+    return workflowReport(workflow, this.traceRuns(workflow));
+  }
+
+  private linkedRuns(workflow: Workflow): RunRecord[] {
+    const runs = this.read().runs ?? [];
+    return (workflow.runs ?? []).flatMap(runId => runs.filter(record => record.id === runId));
+  }
+
+  private traceRuns(workflow: Workflow): TraceRun[] {
+    return this.linkedRuns(workflow).map(traceRun);
+  }
+
+  private withIssue(run: StartedRun, workflow: Workflow): StartedRun {
     return { finished: run.finished.then(entries => {
-      const issue = entries.find(entry => entry.author === 'Squad');
-      if (issue) {
+      const issue = entries.find(entry => entry.author === 'Squad' && !/^Verify ·|^Plan approved|^SDLC/.test(entry.text));
+      const current = this.read().workflow;
+      if (issue && current?.id === workflow.id && current.approved.length === workflow.approved.length && !current.planId && !current.draft) {
         this.workflowIssue = { id: workflow.id, step: workflow.approved.length, text: issue.text };
         this.changed();
       }
@@ -2453,6 +2680,89 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     return run.entries;
   }
 }
+
+
+/** Links the plan just proposed to the workflow that asked Lead for it. */
+function linkPlan(state: Thread): void {
+  const workflow = state.workflow;
+  if (!state.plan || !workflow?.planning || workflowStage(workflow)?.kind !== 'plan') return;
+  workflow.planning = undefined;
+  workflow.planId = state.plan.id;
+  state.entries.push({ author: 'Squad', text: 'This plan is for the SDLC workflow. Approving it completes the Plan stage and starts Build.' });
+}
+
+/** Records an approved stage result and moves the workflow to the next stage. */
+function completeStage(state: Thread, workflow: Workflow, output: string, by: string, override = false): void {
+  const stage = workflowStage(workflow);
+  if (!stage) return;
+  const index = workflow.approved.length;
+  workflow.approved.push(output.slice(0, workflowOutputLimit));
+  workflow.draft = undefined;
+  const log = workflow.log ?? [];
+  log[index] = { stage: stage.name, time: Date.now(), ...(by ? { by } : {}), ...(override ? { override } : {}) };
+  workflow.log = log;
+  state.entries.push({ author: 'Squad', text: `SDLC stage ${by === 'auto' ? 'completed' : 'approved'} · ${stage.name}${override ? ' (with failing checks)' : ''}` });
+}
+
+function planResult(plan: Plan, jobs: readonly Job[]): string {
+  return [
+    `Squad plan · ${jobs.length} task${jobs.length === 1 ? '' : 's'}${plan.parallel && jobs.length > 1 ? ', in parallel' : ''}`,
+    ...jobs.map(job => `- ${job.role} (${job.profile}${job.repo && job.repo !== '.' ? ` · ${job.repo}` : ''}): ${shorten(job.brief.replace(/\s+/g, ' '), 600)}`)
+  ].join('\n');
+}
+
+/** Completes the Build stage once every linked run that still exists has finished. */
+function completeBuild(state: Thread): void {
+  const workflow = state.workflow;
+  if (!workflow || workflowStage(workflow)?.kind !== 'build' || !workflow.runs?.length) return;
+  const linked = (state.runs ?? []).filter(record => workflow.runs!.includes(record.id));
+  if (!linked.length || linked.some(record => record.status === 'active')) return;
+  const lines = linked.flatMap(record => {
+    const trace = traceRun(record);
+    return [
+      `${trace.title} · ${record.status}${record.costUsd ? ` · ${formatCost(record.costUsd)}` : ''}`,
+      ...trace.steps.map(step => `- ${step.role} (${step.status}): ${shorten((step.summary || step.brief).replace(/\s+/g, ' '), 500)}`),
+      ...trace.branches.map(branch => `- Branch ${branch.branch}${branch.repo !== '.' ? ` (${branch.repo})` : ''}${branch.commit ? ` · ${branch.commit.slice(0, 10)}` : ' · no commit'}`)
+    ];
+  });
+  completeStage(state, workflow, lines.join('\n'), 'auto');
+}
+
+function traceRun(record: RunRecord): TraceRun {
+  return {
+    id: record.id, title: runName(record), status: record.status, costUsd: record.costUsd,
+    steps: record.steps.map(step => ({ role: step.role, brief: step.brief, status: step.status, ...(step.summary ? { summary: step.summary } : {}) })),
+    branches: (record.trees ?? []).map(tree => ({
+      repo: tree.target, branch: tree.branch, ...(tree.commit ? { commit: tree.commit } : {}),
+      ...(tree.pushed ? { pushed: `${tree.pushed.remote}/${tree.pushed.target}` } : {}),
+      ...(tree.pushed?.url ? { mergeRequest: tree.pushed.url } : {})
+    }))
+  };
+}
+
+/** A changelog entry built from the workflow's results, for a Release stage without an AI to draft it. */
+function releaseDraft(workflow: Workflow, runs: readonly TraceRun[]): string {
+  const date = new Date().toISOString().slice(0, 10);
+  const changes = runs.flatMap(run => run.steps.filter(step => step.role === 'Implement' && step.status === 'done')
+    .map(step => `- ${shorten((step.summary || step.brief).replace(/\s+/g, ' '), 300)}`));
+  const requirements = (workflow.requirements ?? []).map(item => `- ${item.id}: ${shorten(item.text, 200)}`);
+  return [
+    `## [Unreleased] - ${date}`,
+    '',
+    '### Added',
+    '',
+    ...(changes.length ? changes : [`- ${shorten(workflow.brief.replace(/\s+/g, ' '), 300)}`]),
+    ...(requirements.length ? ['', '### Requirements covered', '', ...requirements] : [])
+  ].join('\n').slice(0, workflowOutputLimit);
+}
+
+function stageHint(kind: StageKind): string {
+  return kind === 'plan' ? 'Click Plan with Lead, then approve Lead\'s plan in Chat.'
+    : kind === 'build' ? 'Run the steps of the workflow\'s run under Chat → Worker runs; Build completes when the run finishes.'
+      : kind === 'verify' ? 'Click Run checks.' : '';
+}
+
+export type { WorkflowStage };
 
 export type { WorkerMode };
 

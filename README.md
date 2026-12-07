@@ -92,13 +92,20 @@ VS Code manages the chat session's agent harness and model picker. To change the
 
 ### Run an AI SDLC workflow
 
-1. Open **xDev Squad → Workflow** or run **xDev AI: Open SDLC Workflow**. Enter the project brief to start **Plan → Implement → Review → Test → Release**.
-2. For an AI draft, assign the stage's role an API profile in **Roles**, then click **Draft with AI** in **Workflow**. The draft also appears in the shared **Chat**. In Copilot Chat, `#xdevSdlc` can show the current stage or request a draft.
-3. Edit the draft or enter your own result, then click **Approve stage**. For terminal accounts, use **Copy stage brief** and open the role's terminal. Check approved results in the same workflow after reloading the workspace.
+A workflow takes one change from requirements to a release commit: **Requirements → Design → Plan → Build → Verify → Release**. Plan, Build, Verify, and Release do real work in Squad: a Squad plan, worker runs on a git worktree, check commands, and a commit of the release notes. They do not stop at text.
 
-The **Release** stage drafts a Markdown changelog entry from approved results. Review it in **Workflow**, then copy the entry to your project's changelog when preparing the release.
+1. Open **xDev Squad → Workflow** or run **xDev AI: Open SDLC Workflow**. Enter the project brief and click **Start workflow**.
+2. **Requirements.** Click **Draft with AI**, or write the result yourself, with one requirement per line in the form `REQ-1: …`. Click **Approve stage**. xDev reads the requirement ids for traceability.
+3. **Design.** Draft and approve in the same way. A Claude Code or Codex account on Lead reads the repository (read-only) to draft. An API profile drafts from the text alone.
+4. **Plan.** Click **Plan with Lead**. Lead receives the brief, requirements, and design, and proposes Squad tasks that start with the requirement ids they cover. Review the plan in **Chat** and approve it there. This completes the Plan stage and links the run to the workflow. An AI client can do the same with `xdev_squad_submit_plan` and `"workflow": true`.
+5. **Build.** Run each step of the linked run under **Chat → Worker runs** (see [Run Claude Code workers on the repository](#run-claude-code-workers-on-the-repository)). When the run finishes and commits its branch, Build completes by itself.
+6. **Verify.** Click **Run checks**. xDev runs each command in `xdevAi.sdlc.verifyCommands` (for example `npm test`, `npm run lint`) in every worktree of the run. When the setting is empty, it uses the allowed worker commands that look like checks. You can approve only when every check passes. Otherwise, fix the failure and run the checks again, or click **Approve with failing checks**. The workflow records that override.
+7. **Release.** Draft the changelog entry, or click **Draft from results** when Lead has no account. Approving writes the entry to `CHANGELOG.md` on the run branch and commits it. Then use **Push & MR** on the run.
+8. Click **Open report**, or run **xDev AI: Open SDLC Report**, for a Markdown report. It lists each stage and who approved it, a requirement → task → status matrix, branches and commits, check results, and release commits.
 
-Each AI draft sends the project brief, excerpts of earlier approved results, and enabled workspace skills to the assigned API provider. Each stage produces a text result. Run code changes, tests, and releases in your editor, CLI, or CI. Open **Workflow** to approve results from either chat interface. Each workspace keeps one current workflow, with a reset action to start another.
+A Plan or Build result made outside Squad can be approved by hand with **Approve result made outside Squad**. Checks run only in a trusted workspace, each for at most `xdevAi.sdlc.checkTimeoutMinutes` (15 by default). They get the project `.env` values configured for Tests (`xdevAi.squad.workerEnvFiles`). A workflow started before version 0.26 keeps its five text stages until you reset it.
+
+Each AI draft sends the project brief, excerpts of earlier approved results, the requirements, and enabled workspace skills to the role's account or API provider. In Copilot Chat, `#xdevSdlc` shows the current stage or advances it. Over MCP, `xdev_workflow_status`, `xdev_workflow_advance`, `xdev_workflow_report`, and `xdev_workflow_request_approval` drive the same workflow. Each workspace keeps one current workflow, with a reset action to start another.
 
 If VS Code reports that the workflow command is missing after an update, check **Extensions** for the installed xDev AI version on the workspace host, then run **Developer: Reload Window**. To diagnose a failed activation, open **Output** and select **Log (Extension Host)** or **Log (Remote Extension Host)**.
 

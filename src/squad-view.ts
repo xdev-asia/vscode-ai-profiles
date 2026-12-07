@@ -27,6 +27,7 @@ import { codexWindowsSandboxes, runWorker, sessionIdPattern } from './squad-code
 import { launch, terminalArguments, validCommand, workerSummary, type WorkerSettings } from './squad-worker';
 import { git, validBranch, Worktrees, type MergeRequestMode } from './squad-worktree';
 import { mergeSkills, readSyncFolder, syncProfileSkills, writeSyncFolder } from './skill-sync';
+import { runCheck, writeChangelog } from './sdlc-check';
 
 const viewId = 'xdevAi.squad';
 type SquadTab = 'workflow' | 'customizations' | 'memory' | 'project' | 'mcp';
@@ -178,6 +179,22 @@ function workerEnv(role: Role, repo?: string): Pick<WorkerSettings, 'env' | 'den
   return { ...(env && Object.keys(env).length ? { env } : {}), ...(denyRead.length ? { denyRead } : {}) };
 }
 
+/**
+ * The SDLC Verify commands for a repository: xdevAi.sdlc.verifyCommands, else the allowed worker commands that
+ * look like checks (test, lint, build, typecheck). Never "*", and nothing in an untrusted workspace.
+ */
+function verifyCommandsFor(repo?: string): string[] {
+  if (!vscode.workspace.isTrusted) return [];
+  const configured = vscode.workspace.getConfiguration('xdevAi.sdlc').get<unknown[]>('verifyCommands', []).filter(validCommand);
+  const commands = configured.length ? configured : commandsFor(repo).filter(command => /\b(test|lint|build|check|typecheck|tsc|vet)\b/i.test(command));
+  return [...new Set(commands.filter(command => command !== '*'))].slice(0, 12);
+}
+
+function checkTimeoutMs(): number {
+  const minutes = Number(vscode.workspace.getConfiguration('xdevAi.sdlc').get<number>('checkTimeoutMinutes', 15));
+  return (Number.isFinite(minutes) ? Math.min(Math.max(minutes, 1), 120) : 15) * 60_000;
+}
+
 function codegraphTimeoutMs(): number {
   const seconds = Number(squadSetting<number>('codegraphTimeoutSeconds', 20));
   return (Number.isFinite(seconds) ? Math.min(Math.max(seconds, 5), 300) : 20) * 1000;
@@ -199,6 +216,7 @@ export function registerSquad(
     vscode.window.registerWebviewViewProvider(viewId, view),
     vscode.commands.registerCommand('xdevAi.squad.open', () => vscode.commands.executeCommand(`${viewId}.focus`)),
     vscode.commands.registerCommand('xdevAi.squad.workflow', () => view.open('workflow')),
+    vscode.commands.registerCommand('xdevAi.sdlc.report', () => view.openWorkflowReport()),
     vscode.commands.registerCommand('xdevAi.squad.customizations', () => view.open('customizations')),
     vscode.commands.registerCommand('xdevAi.squad.memory', () => view.open('memory')),
     vscode.commands.registerCommand('xdevAi.squad.project', () => view.open('project')),
@@ -325,6 +343,14 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
         }
       },
       options: squadOptions,
+      verifyCommands: verifyCommandsFor,
+      check: (cwd, command, signal) => {
+        if (!vscode.workspace.isTrusted) return Promise.reject(new Error('Trust this workspace to run checks.'));
+        const repo = relative(workspaceFolder() ?? cwd, cwd);
+        const env = workerEnv('Tests', repo && !repo.startsWith('..') ? repo : undefined).env;
+        return runCheck(cwd, command, signal, checkTimeoutMs(), env ? { ...process.env, ...env } : process.env);
+      },
+      writeChangelog,
       quota: async profile => {
         // Codex: the rate-limit windows the account status last read. Claude Code: the newest sample of its status line.
         if (profile.provider !== 'claude') return highestUse(usage?.usage(terminalProfileId(profile)));
@@ -782,6 +808,16 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     view.webview.html = squadHtml(view.webview, media);
   }
 
+  /** Opens the SDLC report of the current workflow as an unsaved Markdown document. */
+  async openWorkflowReport(): Promise<void> {
+    try {
+      const document = await vscode.workspace.openTextDocument({ language: 'markdown', content: this.teamChat.workflowReport() });
+      await vscode.window.showTextDocument(document, { preview: false });
+    } catch (error) {
+      void vscode.window.showWarningMessage(error instanceof Error ? error.message : 'Could not build the SDLC report.');
+    }
+  }
+
   async open(tab: SquadTab): Promise<void> {
     this.requestedTab = tab;
     await vscode.commands.executeCommand(`${viewId}.focus`);
@@ -1047,9 +1083,21 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     switch (message.action) {
       case 'start': return squad.startWorkflow(message.brief);
       case 'approve': return squad.approveStage(id, step, message.output);
+      case 'override': {
+        const checks = squad.snapshot().workflow?.checks ?? [];
+        const failed = checks.filter(check => !check.ok).length;
+        const approve = 'Approve with Failing Checks';
+        if (await vscode.window.showWarningMessage(checks.length ? `${failed} of ${checks.length} checks failed. Approve Verify anyway?` : 'No checks ran. Approve Verify anyway?', {
+          modal: true, detail: 'The workflow records that this stage was approved with failing checks. Release can still ship the branch.'
+        }, approve) === approve) await squad.approveStage(id, step, message.output, undefined, { override: true });
+        return;
+      }
       case 'draft':
+      case 'plan':
+      case 'verify':
         await squad.draftStage(id, step);
         return;
+      case 'report': return this.openWorkflowReport();
       case 'stop': return squad.cancel();
       case 'copy': {
         const { instruction, brief, approved, skills } = squad.stageRequest(id, step);

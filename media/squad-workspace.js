@@ -1,6 +1,6 @@
 function mountSquadWorkspace(vscode) {
   const byId = id => document.getElementById(id);
-  const steps = [...byId('workflow-stages').children];
+  let steps = [...byId('workflow-stages').children];
   const output = byId('workflow-output');
   const skills = byId('skills');
   const skillForm = byId('skill-form');
@@ -12,60 +12,139 @@ function mountSquadWorkspace(vscode) {
   let skillId;
   let memoryId;
 
+  function stageList(workflow) {
+    const stages = state.teamChat.workflowStages ?? [];
+    if (stages.map(stage => stage.name).join('|') !== steps.map(element => element.dataset.stage).join('|')) {
+      byId('workflow-stages').replaceChildren(...stages.map(stage => {
+        const item = document.createElement('li');
+        Object.assign(item.dataset, { stage: stage.name, role: stage.role, kind: stage.kind });
+        const name = document.createElement('strong');
+        const role = document.createElement('small');
+        name.textContent = stage.name;
+        role.textContent = stage.role;
+        item.append(name, role);
+        return item;
+      }));
+      steps = [...byId('workflow-stages').children];
+    }
+    return stages;
+  }
+
+  function listItem(className, text, detail) {
+    const item = document.createElement('li');
+    const label = document.createElement('span');
+    if (className) label.className = className;
+    label.textContent = text;
+    item.append(label);
+    if (detail) {
+      const more = document.createElement('details');
+      const summary = document.createElement('summary');
+      const pre = document.createElement('pre');
+      summary.textContent = 'Output';
+      pre.textContent = detail;
+      more.append(summary, pre);
+      item.append(more);
+    }
+    return item;
+  }
+
   function renderWorkflow() {
-    const { workflow, busy, plan, status, workflowIssue } = state.teamChat;
+    const { workflow, busy, plan, status, workflowIssue, runs = [] } = state.teamChat;
+    const stages = stageList(workflow);
     const step = workflow?.approved.length ?? 0;
-    const stage = steps[step]?.dataset;
+    const stage = workflow ? stages[step] : undefined;
+    const kind = stage?.kind ?? 'text';
     const key = workflow ? `${workflow.id}:${step}` : '';
     if (key !== stageKey || (workflow?.draft !== savedDraft && output.value === (savedDraft ?? ''))) {
       output.value = workflow?.draft ?? '';
     }
     savedDraft = workflow?.draft;
     steps.forEach((element, index) => {
-      element.classList.toggle('approved', index < step);
-      element.setAttribute('aria-label', index < step ? `${element.dataset.stage} (approved)` : element.dataset.stage);
+      element.classList.toggle('approved', Boolean(workflow) && index < step);
+      element.classList.toggle('override', Boolean(workflow?.log?.[index]?.override));
+      element.setAttribute('aria-label', workflow && index < step ? `${element.dataset.stage} (approved)` : element.dataset.stage);
       if (workflow && index === step) element.setAttribute('aria-current', 'step');
       else element.removeAttribute('aria-current');
     });
     byId('workflow-start').hidden = Boolean(workflow);
     byId('workflow-start').querySelector('button').disabled = busy || Boolean(pending);
     byId('workflow-current').hidden = !workflow;
-    byId('workflow-results').hidden = step === 0;
+    byId('workflow-results').hidden = !workflow || step === 0;
     if (stageKey !== key) {
       stageKey = key;
       byId('workflow-artifacts').replaceChildren(...(workflow?.approved ?? []).map((result, index) => {
         const item = document.createElement('details');
         const title = document.createElement('summary');
         const text = document.createElement('p');
-        title.textContent = steps[index].dataset.stage;
+        const record = workflow.log?.[index];
+        title.textContent = `${stages[index]?.name ?? `Stage ${index + 1}`}${record?.by === 'auto' ? ' · completed by Squad' : ''}${record?.override ? ' · failing checks' : ''}`;
         text.textContent = result;
         text.className = 'preserve-lines';
         item.append(title, text);
         return item;
       }));
     }
-    byId('workflow-title').textContent = stage ? `${stage.stage} · ${stage.role}` : 'Workflow complete';
-    byId('workflow-instruction').textContent = stage?.instruction ?? '';
+    const requirements = workflow?.requirements ?? [];
+    byId('workflow-requirements').hidden = !requirements.length;
+    byId('workflow-requirement-list').replaceChildren(...requirements.map(item => listItem('', `${item.id}: ${item.text}`)));
+
+    const linked = (workflow?.runs ?? []).map(id => runs.find(run => run.id === id)).filter(Boolean);
+    byId('workflow-runs').hidden = !linked.length || (kind !== 'build' && kind !== 'verify' && kind !== 'release');
+    byId('workflow-runs').replaceChildren(...linked.map(run => {
+      const done = run.steps.filter(item => item.status === 'done' || item.status === 'skipped').length;
+      const branch = run.trees?.[0]?.branch;
+      return listItem(run.status === 'active' ? '' : 'pass',
+        `${run.title || run.prompt.slice(0, 80)} · ${run.status} · ${done}/${run.steps.length} steps${branch ? ` · ${branch}` : ''}`);
+    }));
+    const checks = kind === 'verify' ? workflow?.checks ?? [] : [];
+    byId('workflow-checks').hidden = !checks.length;
+    byId('workflow-checks').replaceChildren(...checks.map(check => listItem(check.ok ? 'pass' : 'fail',
+      `${check.ok ? '✓' : '✗'} ${check.command}${check.repo !== '.' ? ` (${check.repo})` : ''} · ${check.code === null ? 'stopped' : `exit ${check.code}`} · ${(check.ms / 1000).toFixed(1)}s`,
+      check.ok ? '' : check.output)));
+
+    byId('workflow-title').textContent = stage ? `${stage.name} · ${stage.role}` : 'Workflow complete';
+    byId('workflow-instruction').textContent = stage?.instruction ?? (workflow ? 'All stages are approved. Open the report for traceability, then push the branch under Chat → Worker runs.' : '');
     byId('workflow-project').textContent = workflow?.brief ?? '';
     byId('workflow-actions').hidden = !stage;
-    byId('workflow-approve').hidden = !stage;
+    byId('workflow-approve').hidden = !stage || (kind === 'plan' && Boolean(workflow?.planId));
     byId('workflow-reset').disabled = busy || Boolean(pending);
     byId('workflow-copy').disabled = Boolean(pending);
+    byId('workflow-copy').hidden = kind === 'build' || kind === 'verify';
     byId('workflow-stop').hidden = !busy;
     byId('workflow-stop').disabled = Boolean(pending);
+    byId('workflow-chat').hidden = !(kind === 'plan' || kind === 'build');
     const profile = state.accounts.find(candidate => candidate.id === state.seats[stage?.role]?.account);
-    byId('workflow-draft').disabled = busy || Boolean(plan || pending) || profile?.kind !== 'api';
-    byId('workflow-draft').textContent = workflow?.draft ? 'Draft again with AI' : 'Draft with AI';
+    const canDraft = kind === 'verify' || kind === 'plan' ? Boolean(profile) || kind === 'verify'
+      : kind === 'release' ? true : kind === 'text' ? Boolean(profile) : false;
+    const draft = byId('workflow-draft');
+    draft.hidden = kind === 'build';
+    draft.disabled = busy || Boolean(plan || pending) || !canDraft || (kind === 'plan' && Boolean(workflow?.planId));
+    draft.textContent = kind === 'plan' ? 'Plan with Lead' : kind === 'verify' ? (checks.length ? 'Run checks again' : 'Run checks')
+      : workflow?.draft ? 'Draft again with AI' : kind === 'release' && !profile ? 'Draft from results' : 'Draft with AI';
+    draft.dataset.action = kind === 'plan' ? 'plan' : kind === 'verify' ? 'verify' : 'draft';
     output.readOnly = busy || Boolean(pending);
-    byId('workflow-status').textContent = status || (stage ? workflowIssue || (plan
-      ? 'Approve or discard the pending plan in Chat before drafting.'
-      : profile?.kind === 'api' ? `Drafts use ${profile.name} · ${profile.detail}`
-        : `Assign an API profile to ${stage.role} under Roles, or copy the brief to a terminal.`) : '');
+    const failing = kind === 'verify' && (!checks.length || checks.some(check => !check.ok));
+    byId('workflow-override').hidden = !failing || !output.value.trim();
+    byId('workflow-approve-button').textContent = kind === 'release' ? 'Approve and commit changelog'
+      : kind === 'plan' || kind === 'build' ? 'Approve result made outside Squad' : 'Approve stage';
+    const hint = !stage ? ''
+      : kind === 'plan' ? (workflow.planId ? 'Lead\'s plan is waiting in Chat. Approve it there to start Build.' : plan ? 'Approve or discard the pending plan in Chat first.' : profile ? `Lead (${profile.name}) turns the requirements and design into Squad tasks.` : 'Assign an account to Lead under Roles.')
+        : kind === 'build' ? (linked.length ? 'Run each step under Chat → Worker runs. Build completes when the run finishes.' : 'No run is linked. Approve a result made outside Squad to continue.')
+          : kind === 'verify' ? (checks.length ? `${checks.filter(check => check.ok).length} of ${checks.length} checks passed.` : 'Runs xdevAi.sdlc.verifyCommands on the run worktrees.')
+            : kind === 'release' ? 'Approving writes the entry to CHANGELOG.md on the run branch and commits it.'
+              : plan ? 'Approve or discard the pending plan in Chat before drafting.'
+                : profile ? `Drafts use ${profile.name} · ${profile.detail}` : `Assign an API profile or Claude Code account to ${stage.role} under Roles, or copy the brief to a terminal.`;
+    byId('workflow-status').textContent = status || (stage ? workflowIssue || hint : '');
     updateApprove();
   }
 
   function updateApprove() {
-    byId('workflow-approve-button').disabled = !state?.teamChat.workflow || output.readOnly || !output.value.trim();
+    const workflow = state?.teamChat.workflow;
+    const kind = workflow && state.teamChat.workflowStages?.[workflow.approved.length]?.kind;
+    const failing = kind === 'verify' && (!workflow.checks?.length || workflow.checks.some(check => !check.ok));
+    byId('workflow-approve-button').disabled = !workflow || output.readOnly || !output.value.trim() || failing;
+    byId('workflow-override').hidden = !failing || !output.value.trim();
+    byId('workflow-override').disabled = output.readOnly;
   }
 
   function renderCustomizations() {
@@ -444,9 +523,13 @@ function mountSquadWorkspace(vscode) {
     event.preventDefault();
     stepAction('start', { brief: byId('workflow-brief').value });
   });
-  for (const action of ['draft', 'copy', 'reset', 'stop']) {
+  for (const action of ['copy', 'reset', 'stop']) {
     byId(`workflow-${action}`).addEventListener('click', () => stepAction(action));
   }
+  byId('workflow-draft').addEventListener('click', () => stepAction(byId('workflow-draft').dataset.action || 'draft'));
+  byId('workflow-override').addEventListener('click', () => stepAction('override', { output: output.value }));
+  byId('workflow-report').addEventListener('click', () => stepAction('report'));
+  byId('workflow-chat').addEventListener('click', () => byId('show-chat').click());
   output.addEventListener('input', updateApprove);
   byId('workflow-approve').addEventListener('submit', event => {
     event.preventDefault();

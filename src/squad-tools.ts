@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { approvalSettings, chatPromptLimit, type SquadChat, type SquadChatEntry } from './squad-chat';
 import type { squadTools } from './squad-customizations';
-import { workflowStage, workflowStages } from './workflow';
+import { stagesOf, workflowStage } from './workflow';
 
 interface AskInput {
   message: string;
@@ -173,7 +173,7 @@ export function registerSquadTools(context: vscode.ExtensionContext, squad: Squa
         invocationMessage: `Drafting SDLC ${stage.name}`,
         confirmationMessages: {
           title: `Draft ${stage.name} with ${stage.role}?`,
-          message: new vscode.MarkdownString('The assigned API profile receives the project brief, approved results, and enabled workspace skills.')
+          message: new vscode.MarkdownString(stage.kind === 'verify' ? 'Runs the quality-gate commands on the workflow\'s worktrees.' : stage.kind === 'plan' ? 'Lead receives the brief, requirements, and design, and proposes a Squad plan for you to approve in Chat.' : 'The assigned profile receives the project brief, approved results, and enabled workspace skills.')
         }
       };
     },
@@ -185,8 +185,8 @@ export function registerSquadTools(context: vscode.ExtensionContext, squad: Squa
           if (!workflow) return 'Start a workflow in xDev Squad → Workflow.';
           const stage = workflowStage(workflow);
           return stage
-            ? `${stage.name} (${stage.role}) · ${workflow.approved.length}/${workflowStages.length} approved. Workflow ID ${workflow.id}. Step ${workflow.approved.length}. ${workflow.draft ? 'Draft available.' : 'No draft yet.'}`
-            : `All ${workflowStages.length} stages are approved.`;
+            ? `${stage.name} (${stage.role}) · ${workflow.approved.length}/${stagesOf(workflow).length} approved. Workflow ID ${workflow.id}. Step ${workflow.approved.length}. ${workflow.draft ? 'Draft available.' : 'No draft yet.'}${workflow.planId ? ' Lead\'s plan is waiting in Chat.' : ''}${workflow.checks ? ` Checks: ${workflow.checks.filter(check => check.ok).length}/${workflow.checks.length} passed.` : ''}`
+            : `All ${stagesOf(workflow).length} stages are approved.`;
         }
         if (input?.action !== 'draft') throw new Error('Choose view or draft.');
         const run = await squad.draftStage(input.workflowId, input.step, signal);
