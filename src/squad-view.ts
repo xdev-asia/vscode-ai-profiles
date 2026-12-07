@@ -24,6 +24,7 @@ import { squadPage } from './squad-html';
 import { registerXdevParticipant } from './xdev-participant';
 import type { AuditLog } from './audit';
 import { memberId, type TeamAction } from './team-board';
+import { poolTermsMessage, poolTermsWarning } from './terms';
 import { detectCommands, gitHost, parseSetupValue, presetChanges, setupField, setupFields, setupPreset, type DetectedCommands, type GitHost } from './project-setup';
 import { gitIn, TeamBranch } from './team-git';
 import { TeamSync, type TeammateApprovals } from './team-sync';
@@ -265,6 +266,7 @@ export function registerSquad(
     }),
     vscode.workspace.onDidChangeConfiguration(event => {
       if (event.affectsConfiguration('xdevAi.squad.team')) void view.configureTeam();
+      if (['accountPool', 'poolAccounts', 'onUsageLimit'].some(key => event.affectsConfiguration(`xdevAi.squad.${key}`))) void view.checkPoolTerms();
       if (event.affectsConfiguration('xdevAi.squad')) void view.refresh();
     }),
     vscode.workspace.onDidGrantWorkspaceTrust(() => void view.configureTeam()),
@@ -279,6 +281,8 @@ export function registerSquad(
   view.registerChatTools();
   registerXdevParticipant(context, view.teamChat);
   void view.configureTeam();
+  void view.checkPoolTerms();
+  context.subscriptions.push(onProfilesChanged(() => void view.checkPoolTerms()));
   return view.teamChat;
 }
 
@@ -1022,6 +1026,46 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       board: kanbanBoard({ runs: snapshot.runs, plan: snapshot.plan, busyRuns: snapshot.busyRuns, workflow: snapshot.workflow }),
       team: this.team?.view()
     });
+  }
+
+  private poolTermsAsking = false;
+
+  /**
+   * Asks once per combination of settings and accounts before Squad moves worker steps between two or more Claude
+   * Code accounts, as Anthropic's terms limit pooling and sharing. "Turn off" puts both settings back to their defaults.
+   */
+  async checkPoolTerms(): Promise<void> {
+    if (this.poolTermsAsking) return;
+    const warning = poolTermsWarning({
+      accountPool: squadSetting<string>('accountPool', 'role'),
+      onUsageLimit: squadSetting<string>('onUsageLimit', 'stop'),
+      poolAccounts: squadSetting<unknown[]>('poolAccounts', []).filter((item): item is string => typeof item === 'string')
+    }, await Promise.resolve().then(() => this.profiles.list()).catch(() => []));
+    const acknowledged = 'xdevAi.squad.poolTermsAcknowledged';
+    if (!warning || this.context.globalState.get<string[]>(acknowledged, []).includes(warning.key)) return;
+    this.poolTermsAsking = true;
+    try {
+      const { message, detail } = poolTermsMessage(warning);
+      const allowed = 'They are allowed';
+      const off = 'Turn off';
+      const choice = await vscode.window.showWarningMessage(message, { modal: true, detail }, allowed, off);
+      if (choice === allowed) {
+        await this.context.globalState.update(acknowledged, [...this.context.globalState.get<string[]>(acknowledged, []), warning.key].slice(-20));
+        void this.audit?.record('user', 'squad_pool_terms_acknowledged', true, { accounts: warning.accounts.length, modes: warning.modes.length });
+        return;
+      }
+      if (choice !== off) return;
+      const config = vscode.workspace.getConfiguration('xdevAi.squad');
+      for (const key of ['accountPool', 'onUsageLimit']) {
+        const value = config.inspect(key);
+        if (value?.workspaceFolderValue !== undefined) await config.update(key, undefined, vscode.ConfigurationTarget.WorkspaceFolder);
+        if (value?.workspaceValue !== undefined) await config.update(key, undefined, vscode.ConfigurationTarget.Workspace);
+        if (value?.globalValue !== undefined) await config.update(key, undefined, vscode.ConfigurationTarget.Global);
+      }
+      void vscode.window.showInformationMessage('Squad keeps each worker step on its role\'s account and stops at a usage limit.');
+    } finally {
+      this.poolTermsAsking = false;
+    }
   }
 
   /** Starts, restarts, or stops the shared team board from the xdevAi.squad.team settings. */

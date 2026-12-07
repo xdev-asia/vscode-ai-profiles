@@ -2,7 +2,7 @@
   "name": "xdev-ai",
   "displayName": "xDev AI: SDLC Platform",
   "description": "Go from an issue to a released change with AI agents: requirements, plan, build on git worktrees, verify, and release, with approval at each step. Also manages Claude Code, Codex, and Gemini CLI accounts.",
-  "version": "0.29.0",
+  "version": "0.30.0",
   "publisher": "xdev-asia",
   "icon": "media/icon.png",
   "private": true,
@@ -812,7 +812,7 @@
             "Worker steps take accounts from `xdevAi.squad.poolAccounts` in turn.",
             "Each worker step takes the pool account with the most rate-limit quota left (the reading shown under Accounts)."
           ],
-          "markdownDescription": "How worker steps (Implement, Review, Tests) choose an account. With a pool, every worker role runs as a Claude Code or Codex worker, Lead keeps its own account, and Lead's account is used for workers only when no other account is in the pool, so AI reviews stay independent."
+          "markdownDescription": "How worker steps (Implement, Review, Tests) choose an account. With a pool, every worker role runs as a Claude Code or Codex worker, Lead keeps its own account, and Lead's account is used for workers only when no other account is in the pool, so AI reviews stay independent. **Terms:** pool only accounts allowed to be used this way, such as Claude Console API keys, Amazon Bedrock, Google Cloud, or a Team or Enterprise plan, each used by its owner. Anthropic's usage limits for Pro, Max, and Ultra assume ordinary, individual use, and its terms forbid sharing accounts or using several accounts to get around limits ([Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)). xDev AI asks before it moves steps between two or more Claude Code accounts."
         },
         "xdevAi.squad.poolAccounts": {
           "type": "array",
@@ -820,7 +820,7 @@
             "type": "string"
           },
           "default": [],
-          "markdownDescription": "Accounts in the worker pool, by id (`claude:<uuid>` or `codex:<uuid>`, shown by the xDev AI MCP tool `xdev_accounts_list`) or by name as shown under Roles. Ids keep working after a rename. Empty uses every enabled Claude Code account; a Codex account is in the pool only when you name it here. Disabled accounts are always left out. Used when `xdevAi.squad.accountPool` is not `role`, and by `xdevAi.squad.onUsageLimit`."
+          "markdownDescription": "Accounts in the worker pool, by id (`claude:<uuid>` or `codex:<uuid>`, shown by the xDev AI MCP tool `xdev_accounts_list`) or by name as shown under Roles. Ids keep working after a rename. Empty uses every enabled Claude Code account; a Codex account is in the pool only when you name it here. Disabled accounts are always left out. Used when `xdevAi.squad.accountPool` is not `role`, and by `xdevAi.squad.onUsageLimit`. **Terms:** pool only accounts allowed to be used this way, such as Claude Console API keys, Amazon Bedrock, Google Cloud, or a Team or Enterprise plan, each used by its owner. Anthropic's usage limits for Pro, Max, and Ultra assume ordinary, individual use, and its terms forbid sharing accounts or using several accounts to get around limits ([Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)). xDev AI asks before it moves steps between two or more Claude Code accounts."
         },
         "xdevAi.squad.onUsageLimit": {
           "type": "string",
@@ -833,7 +833,7 @@
             "The step fails with the CLI's message. You run it again later or give it another account.",
             "The step runs again under another account, and the run says which account took over from which."
           ],
-          "markdownDescription": "What a worker step does when its account reaches a usage limit of its plan (Claude Code or Codex). With `switch`, an account named in `xdevAi.squad.poolAccounts` takes over; with no names, another enabled account of the same CLI. Lead's account comes last; before it, an account of the same CLI comes first, then the one with the most quota left. A step that fails after a takeover goes back to its planned account. The new account starts a fresh session in the same worktree and is told to continue from the changes already there. Lead and the AI review keep their own account."
+          "markdownDescription": "What a worker step does when its account reaches a usage limit of its plan (Claude Code or Codex). With `switch`, an account named in `xdevAi.squad.poolAccounts` takes over; with no names, another enabled account of the same CLI. Lead's account comes last; before it, an account of the same CLI comes first, then the one with the most quota left. A step that fails after a takeover goes back to its planned account. The new account starts a fresh session in the same worktree and is told to continue from the changes already there. Lead and the AI review keep their own account. **Terms:** pool only accounts allowed to be used this way, such as Claude Console API keys, Amazon Bedrock, Google Cloud, or a Team or Enterprise plan, each used by its owner. Anthropic's usage limits for Pro, Max, and Ultra assume ordinary, individual use, and its terms forbid sharing accounts or using several accounts to get around limits ([Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)). xDev AI asks before it moves steps between two or more Claude Code accounts."
         },
         "xdevAi.squad.codexModel": {
           "type": "string",

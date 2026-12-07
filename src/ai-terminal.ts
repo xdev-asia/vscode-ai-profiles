@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { extname, join } from 'node:path';
 import * as vscode from 'vscode';
 import { exportAccounts, importAccounts, readAccountFile, validPassphrase } from './account-transfer';
+import { transferTermsNote } from './terms';
 import { canCaptureClaudeQuota, claudeQuotaFile, type AccountUsage, type UsageWindow } from './account-usage';
 import { claudeLoginScript } from './claude-login';
 import {
@@ -371,7 +372,7 @@ export function registerAiTerminals(context: vscode.ExtensionContext, profiles: 
       const proceed = 'Continue';
       if (await vscode.window.showWarningMessage('The file holds these accounts’ sign-in tokens.', {
         modal: true,
-        detail: 'Anyone with the file and its passphrase can use the accounts. Signing in to the same account on two machines can sign one of them out when its token renews.'
+        detail: `Anyone with the file and its passphrase can use the accounts. Signing in to the same account on two machines can sign one of them out when its token renews.\n\n${transferTermsNote}`
       }, proceed) !== proceed) return;
       const passphrase = await askPassphrase('Export AI Accounts', 'A passphrase to encrypt the file (at least 8 characters). You need it to import.', true);
       if (passphrase === undefined) return;
@@ -405,7 +406,7 @@ export function registerAiTerminals(context: vscode.ExtensionContext, profiles: 
       const list = accounts.map(account => `${account.name} (${terminalProviders[account.provider].name})${account.signedIn ? '' : ' – sign in again'}`).join('\n');
       const add = 'Import';
       if (await vscode.window.showInformationMessage(`Import ${accounts.length} account${accounts.length === 1 ? '' : 's'}?`, {
-        modal: true, detail: `${list}\n\nEach one is added as a new account; a name already in use gets a number.`
+        modal: true, detail: `${list}\n\nEach one is added as a new account; a name already in use gets a number.\n\n${transferTermsNote}`
       }, add) !== add) return;
       try {
         const imported = await importAccounts(profiles, content, passphrase);
