@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.27.0 - 2026-12-07
+
+### Added
+
+- **`@xdev` in VS Code's Chat view.** Write to `@xdev` to ask Squad's Lead for work; its reply and the plan it proposes appear in the chat. The **Approve plan** button asks first, then makes the plan's tasks runs. Commands:
+  - `/status`: the SDLC stage, the pending plan, the Squad Board counts, and the steps waiting for an answer;
+  - `/start #12`, `/start owner/repo#12`, `/start <issue URL>`, or `/start <brief>`: starts an SDLC workflow;
+  - `/draft`: does the current stage's work with its role (a draft, Lead's plan, or the checks);
+  - `/report`: the SDLC report;
+  - `/board`: opens the Squad Board.
+
+  `@xdev` needs a chat extension that provides VS Code's Chat view, such as GitHub Copilot Chat. **xDev AI: Approve Squad Plan** also approves the pending plan from the Command Palette.
+
 ## 0.26.0 - 2026-12-07
 
 ### Added
