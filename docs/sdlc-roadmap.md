@@ -16,12 +16,13 @@ Goal: one change goes from an issue to a merged, released, measured change in on
 Code: `src/workflow.ts` (stages, traceability, report), `src/sdlc-check.ts` (checks, changelog), `SquadChat` workflow methods in `src/squad-chat.ts`.
 Tests: `test/sdlc-workflow.test.cjs`, `e2e/suite-sdlc.cjs` (`node e2e/run.cjs sdlc`).
 
-## Phase 2: Issue tracker in and out
+## Phase 2: Issue tracker in and out (0.26.0, GitHub and GitLab done)
 
-- Start a workflow from an issue: GitHub (`gh`), GitLab (`glab` or push options), Jira (REST with a token in SecretStorage). The brief comes from the issue title and body. Acceptance criteria become `REQ-n`.
-- Write back: a link to the workflow on the issue, the MR link at Release, and an option to close the issue on merge.
-- MCP: `xdev_workflow_start` takes `issue: "<url>"`.
-- Data: `Workflow.issue = { provider, id, url }`.
+- Done: start from a GitHub (`gh`) or GitLab (`glab`) issue by URL, `owner/repo#n`, or `#n` for origin. The brief comes from the title, labels, and body. The task list or acceptance criteria become the Requirements draft.
+- Done: write-back. A summary comment at Release, the MR link after Push & MR, and `Closes owner/repo#n` in the release commit. Settings turn each off.
+- Done: MCP `xdev_workflow_start` takes `issue`. Data: `Workflow.issue`, `Workflow.issueComments`.
+- Code: `src/sdlc-issues.ts`. Tests: `test/sdlc-issues.test.cjs`, and the fake `gh` in `e2e/suite-sdlc.cjs`.
+- Next: Jira (REST with an API token in SecretStorage, with transitions instead of closing references).
 
 ## Phase 3: CI and merge gates
 

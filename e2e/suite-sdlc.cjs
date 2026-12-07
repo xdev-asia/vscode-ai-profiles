@@ -42,9 +42,12 @@ exports.run = async () => {
         if (!done.approved) throw new Error(JSON.stringify(done));
         return done.workflow;
       };
-      const started = await call('xdev_workflow_start', { brief: 'Trial: ship a release note file' });
-      if (started.workflow.stage !== 'Requirements') throw new Error(`starts at ${started.workflow.stage}`);
-      await approve('REQ-1: The repository has a RELEASE.md file');
+      // The workflow starts from a GitHub issue; its task list is the Requirements draft.
+      const started = await call('xdev_workflow_start', { issue: 'https://github.com/acme/trial/issues/42' });
+      if (started.workflow.stage !== 'Requirements' || started.workflow.issue?.title !== 'Ship a release note file' || !started.workflow.hasDraft) {
+        throw new Error(`not started from the issue: ${JSON.stringify(started.workflow)}`);
+      }
+      await approve();
       const atPlan = await approve('Create RELEASE.md at the root. Verify with git.');
       if (atPlan.stage !== 'Plan' || atPlan.requirements !== 1) throw new Error(`not at Plan: ${JSON.stringify(atPlan)}`);
       const { plan } = await call('xdev_squad_submit_plan', {
@@ -71,10 +74,16 @@ exports.run = async () => {
       if (!changelog.includes('- RELEASE.md (REQ-1)')) throw new Error(`CHANGELOG.md: ${changelog}`);
       const log = execFileSync('git', ['log', '--format=%s', '-2'], { cwd: tree.worktree, encoding: 'utf8' });
       if (!/^Release notes: /.test(log)) throw new Error(`last commits: ${log}`);
+      const message = execFileSync('git', ['log', '--format=%B', '-1'], { cwd: tree.worktree, encoding: 'utf8' });
+      if (!message.includes('Closes acme/trial#42')) throw new Error(`the release commit does not close the issue: ${message}`);
+      const comments = await until(() => existsSync(process.env.XDEV_E2E_GH_LOG) && readFileSync(process.env.XDEV_E2E_GH_LOG, 'utf8').trim().split('\n').map(line => JSON.parse(line)), 10_000, 'The issue comment');
+      if (comments.length !== 1 || comments[0].number !== 42 || !/Release approved[\s\S]*Requirements: 1 of 1 covered[\s\S]*Checks: 2 of 2 passed/.test(comments[0].body)) {
+        throw new Error(`comments: ${JSON.stringify(comments)}`);
+      }
       if (!existsSync(join(tree.worktree, 'RELEASE.md'))) throw new Error('the worker did not create RELEASE.md');
       const { report } = await call('xdev_workflow_report');
       if (!/\| REQ-1: The repository has a RELEASE\.md file \| Implement \(done\) \| Done \|/.test(report)) throw new Error(report);
-      return `${tree.branch}: ${log.trim().split('\n').join(' ← ')}`;
+      return `${tree.branch}: ${log.trim().split('\n').join(' ← ')}; commented on acme/trial#42`;
     } finally {
       await session.close();
       await vscode.commands.executeCommand('notifications.clearAll');

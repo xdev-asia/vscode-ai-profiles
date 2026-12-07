@@ -823,6 +823,28 @@
           "maximum": 120,
           "markdownDescription": "How long one SDLC Verify command may run before it is stopped and counted as failed."
         },
+        "xdevAi.sdlc.issueComments": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Comment on the GitHub or GitLab issue a workflow started from: a summary when Release is approved, and the merge request link after **Push & MR**. Comments are written with the `gh` or `glab` sign-in on the workspace host."
+        },
+        "xdevAi.sdlc.closeIssueOnMerge": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Add `Closes owner/repo#N` to the release commit of a workflow started from an issue, so merging the branch into the default branch closes the issue."
+        },
+        "xdevAi.sdlc.githubCli": {
+          "type": "string",
+          "default": "gh",
+          "scope": "machine-overridable",
+          "markdownDescription": "The GitHub CLI used to read and comment on GitHub issues. Sign in with `gh auth login` on the workspace host."
+        },
+        "xdevAi.sdlc.gitlabCli": {
+          "type": "string",
+          "default": "glab",
+          "scope": "machine-overridable",
+          "markdownDescription": "The GitLab CLI used to read and comment on GitLab issues. Sign in with `glab auth login` on the workspace host."
+        },
         "xdevAi.squad.workerBudgetUsd": {
           "type": "number",
           "default": 1,

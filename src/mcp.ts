@@ -182,7 +182,8 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
       stage: stage?.name ?? null, role: stage?.role ?? null, kind: stage?.kind ?? null, hasDraft: Boolean(workflow.draft),
       stages: stagesOf(workflow).map(item => item.name),
       requirements: workflow.requirements?.length ?? 0, runs: workflow.runs ?? [], planPending: Boolean(workflow.planId),
-      checks: workflow.checks ? { passed: workflow.checks.filter(check => check.ok).length, total: workflow.checks.length } : null
+      checks: workflow.checks ? { passed: workflow.checks.filter(check => check.ok).length, total: workflow.checks.length } : null,
+      issue: workflow.issue ? { url: workflow.issue.url, title: workflow.issue.title } : null
     } : null, busy };
   };
   const workflowTool = (name: string, description: string, readOnly: boolean,
@@ -331,10 +332,11 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
 
   const workflowTools = [
     workflowTool('workflow_status', 'Get the ID and current step of the xDev SDLC workflow for this workspace.', true, {}, status),
-    workflowTool('workflow_start', 'Start an xDev workflow with a project brief at the user’s request. An existing workflow is preserved.', false, {
-      brief: { type: 'string', maxLength: workflowBriefLimit }
-    }, async ({ brief }) => {
-      await squad.startWorkflow(brief as string);
+    workflowTool('workflow_start', 'Start an xDev workflow at the user’s request, from a project brief, a GitHub or GitLab issue, or both. An issue’s title and body become the brief and its task list or acceptance criteria the first Requirements draft; at Release the issue gets a summary comment and the release commit closes it on merge. An existing workflow is preserved.', false, {
+      brief: { type: 'string', maxLength: workflowBriefLimit },
+      issue: { type: 'string', maxLength: 500, description: 'An issue URL, owner/repo#number, or #number for the workspace’s origin remote.' }
+    }, async ({ brief, issue }) => {
+      await squad.startWorkflow(brief, issue);
       return status();
     }),
     workflowTool('workflow_stage_context', 'Read the current stage instructions, project brief, approved results, and enabled workspace skills.', true,

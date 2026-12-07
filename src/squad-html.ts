@@ -133,13 +133,16 @@ export function squadPage({ cspSource, nonce, script, chatScript, workspaceScrip
       `<li data-stage="${stage.name}" data-role="${stage.role}" data-kind="${stage.kind}"><strong>${stage.name}</strong><small>${stage.role}</small></li>`
     ).join('')}</ol>
     <form id="workflow-start" class="detail" hidden>
-      <label>Project brief <textarea id="workflow-brief" maxlength="${workflowBriefLimit}" rows="4" required
-        placeholder="What should ship? Include scope and acceptance criteria."></textarea></label>
+      <label>Issue <small class="subtle">optional</small> <input id="workflow-issue" type="text" maxlength="500"
+        placeholder="GitHub or GitLab issue URL, owner/repo#12, or #12"></label>
+      <label>Project brief <textarea id="workflow-brief" maxlength="${workflowBriefLimit}" rows="4"
+        placeholder="What should ship? Include scope and acceptance criteria. Optional with an issue."></textarea></label>
       <button type="submit" class="primary">Start workflow</button>
     </form>
     <section id="workflow-current" class="detail" hidden>
       <div class="workspace-heading"><h2 id="workflow-title"></h2><button type="button" id="workflow-reset">Reset workflow</button></div>
       <p id="workflow-instruction" class="subtle"></p>
+      <p id="workflow-issue-link" class="subtle" hidden></p>
       <details><summary>Project brief</summary><p id="workflow-project" class="preserve-lines"></p></details>
       <div class="actions" id="workflow-actions">
         <button type="button" id="workflow-draft" class="primary">Draft with AI</button>

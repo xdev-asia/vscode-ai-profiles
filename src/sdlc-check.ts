@@ -75,3 +75,29 @@ export async function writeChangelog(folder: string, entry: string): Promise<voi
   });
   await writeFile(file, insertChangelog(existing, entry), 'utf8');
 }
+
+/**
+ * Runs a CLI such as gh or glab without a shell, with optional standard input, and resolves with its output.
+ * A missing CLI is reported by name so the user knows what to install or set.
+ */
+export function execCli(command: string, args: readonly string[], options: { cwd?: string; input?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv } = {}): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { cwd: options.cwd, env: options.env ?? process.env, stdio: ['pipe', 'pipe', 'pipe'], shell: false });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => child.kill(), options.timeoutMs ?? 30_000);
+    child.stdout.on('data', (chunk: Buffer) => { if (stdout.length < outputCap * 4) stdout += chunk.toString('utf8'); });
+    child.stderr.on('data', (chunk: Buffer) => { if (stderr.length < outputCap) stderr += chunk.toString('utf8'); });
+    child.on('error', (error: NodeJS.ErrnoException) => {
+      clearTimeout(timer);
+      reject(error.code === 'ENOENT' ? new Error(`${command} was not found.`) : error);
+    });
+    child.on('close', code => {
+      clearTimeout(timer);
+      if (code === 0) resolve(stdout);
+      else reject(new Error(checkOutput(stderr || stdout).split('\n').filter(Boolean).slice(-3).join(' ') || `${command} exited with ${code ?? 'a signal'}.`));
+    });
+    child.stdin.on('error', () => undefined);
+    child.stdin.end(options.input ?? '');
+  });
+}

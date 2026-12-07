@@ -27,7 +27,8 @@ import { codexWindowsSandboxes, runWorker, sessionIdPattern } from './squad-code
 import { launch, terminalArguments, validCommand, workerSummary, type WorkerSettings } from './squad-worker';
 import { git, validBranch, Worktrees, type MergeRequestMode } from './squad-worktree';
 import { mergeSkills, readSyncFolder, syncProfileSkills, writeSyncFolder } from './skill-sync';
-import { runCheck, writeChangelog } from './sdlc-check';
+import { execCli, runCheck, writeChangelog } from './sdlc-check';
+import { commentIssue, fetchIssue, parseIssueRef, type IssueClis, type IssueRef } from './sdlc-issues';
 
 const viewId = 'xdevAi.squad';
 type SquadTab = 'workflow' | 'customizations' | 'memory' | 'project' | 'mcp';
@@ -188,6 +189,28 @@ function verifyCommandsFor(repo?: string): string[] {
   const configured = vscode.workspace.getConfiguration('xdevAi.sdlc').get<unknown[]>('verifyCommands', []).filter(validCommand);
   const commands = configured.length ? configured : commandsFor(repo).filter(command => /\b(test|lint|build|check|typecheck|tsc|vet)\b/i.test(command));
   return [...new Set(commands.filter(command => command !== '*'))].slice(0, 12);
+}
+
+function issueClis(): IssueClis {
+  const config = vscode.workspace.getConfiguration('xdevAi.sdlc');
+  return { github: config.get<string>('githubCli', 'gh').trim() || 'gh', gitlab: config.get<string>('gitlabCli', 'glab').trim() || 'glab' };
+}
+
+/** Runs gh or glab in the workspace folder, and says how to fix a missing CLI or a missing sign-in. */
+function issueExec(provider: IssueRef['provider']) {
+  return async (command: string, args: readonly string[], input?: string) => {
+    if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace to read or comment on issues.');
+    try {
+      return await execCli(command, args, { cwd: workspaceFolder(), input, timeoutMs: 30_000 });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const cli = provider === 'github' ? 'GitHub CLI (gh)' : 'GitLab CLI (glab)';
+      const setting = provider === 'github' ? 'xdevAi.sdlc.githubCli' : 'xdevAi.sdlc.gitlabCli';
+      if (/was not found/.test(message)) throw new Error(`${message} Install the ${cli} on the workspace host, or set ${setting} to its path.`);
+      if (/auth|login|401|403|token/i.test(message)) throw new Error(`${message} Sign in with "${command} auth login".`);
+      throw new Error(message);
+    }
+  };
 }
 
 function checkTimeoutMs(): number {
@@ -351,6 +374,17 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
         return runCheck(cwd, command, signal, checkTimeoutMs(), env ? { ...process.env, ...env } : process.env);
       },
       writeChangelog,
+      issue: async reference => {
+        const folder = workspaceFolder();
+        const remote = folder ? await git(['remote', 'get-url', 'origin'], folder).catch(() => undefined) : undefined;
+        const ref = parseIssueRef(reference, remote);
+        return fetchIssue(ref, issueExec(ref.provider), issueClis());
+      },
+      commentIssue: (issue, body) => commentIssue(issue, body, issueExec(issue.provider), issueClis()),
+      issueSettings: () => {
+        const config = vscode.workspace.getConfiguration('xdevAi.sdlc');
+        return { comments: config.get<boolean>('issueComments', true), closeOnMerge: config.get<boolean>('closeIssueOnMerge', true) };
+      },
       quota: async profile => {
         // Codex: the rate-limit windows the account status last read. Claude Code: the newest sample of its status line.
         if (profile.provider !== 'claude') return highestUse(usage?.usage(terminalProfileId(profile)));
@@ -1081,7 +1115,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     const squad = this.teamChat;
     const { id, step } = message;
     switch (message.action) {
-      case 'start': return squad.startWorkflow(message.brief);
+      case 'start': return squad.startWorkflow(message.brief, message.issue);
       case 'approve': return squad.approveStage(id, step, message.output);
       case 'override': {
         const checks = squad.snapshot().workflow?.checks ?? [];

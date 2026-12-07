@@ -38,6 +38,12 @@ for (const key of Object.keys(process.env)) if (/^(VSCODE_|ELECTRON_|CLAUDE|ANTH
   const fake = join(__dirname, 'fake-claude.cjs');
   writeFileSync(claude, windows ? `@echo off\r\nnode "${fake}" %*\r\n` : `#!/bin/sh\nexec node "${fake}" "$@"\n`);
   if (!windows) chmodSync(claude, 0o755);
+  // Stands in for the GitHub CLI (fake-gh.cjs) in the SDLC suite: it serves one issue and logs the comments.
+  const gh = join(work, windows ? 'gh.cmd' : 'gh');
+  const fakeGh = join(__dirname, 'fake-gh.cjs');
+  writeFileSync(gh, windows ? `@echo off\r\nnode "${fakeGh}" %*\r\n` : `#!/bin/sh\nexec node "${fakeGh}" "$@"\n`);
+  if (!windows) chmodSync(gh, 0o755);
+  const ghLog = join(work, 'gh-comments.jsonl');
 
   const holder = busy ? createServer().listen(0, '127.0.0.1') : undefined;
   if (holder) await new Promise(resolve => holder.once('listening', resolve));
@@ -46,7 +52,7 @@ for (const key of Object.keys(process.env)) if (/^(VSCODE_|ELECTRON_|CLAUDE|ANTH
     ...(busy ? { 'xdevAi.mcp.port': busyPort, 'xdevAi.mcp.autoStart': true } : {}),
     ...(sdlc ? {
       'xdevAi.mcp.autoStart': true, 'xdevAi.mcp.accountControl': 'read', 'xdevAi.mcp.squadControl': 'run', 'xdevAi.mcp.confirmIn': 'client',
-      'xdevAi.sdlc.verifyCommands': ['git --version', 'git status --short']
+      'xdevAi.sdlc.verifyCommands': ['git --version', 'git status --short'], 'xdevAi.sdlc.githubCli': gh
     } : {}),
     'xdevAi.claudeExecutable': claude,
     'security.workspace.trust.enabled': false, 'telemetry.telemetryLevel': 'off', 'update.mode': 'none',
@@ -70,7 +76,8 @@ for (const key of Object.keys(process.env)) if (/^(VSCODE_|ELECTRON_|CLAUDE|ANTH
       ],
       extensionTestsEnv: {
         XDEV_E2E_ROOT: root, XDEV_E2E_ACCOUNT: terminalProfileId(profile),
-        ...(busy ? { XDEV_E2E_BUSY_PORT: String(busyPort) } : {})
+        ...(busy ? { XDEV_E2E_BUSY_PORT: String(busyPort) } : {}),
+        ...(sdlc ? { XDEV_E2E_GH_LOG: ghLog } : {})
       }
     });
   } catch (error) {

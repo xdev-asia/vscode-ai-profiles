@@ -105,6 +105,10 @@ function mountSquadWorkspace(vscode) {
     byId('workflow-title').textContent = stage ? `${stage.name} · ${stage.role}` : 'Workflow complete';
     byId('workflow-instruction').textContent = stage?.instruction ?? (workflow ? 'All stages are approved. Open the report for traceability, then push the branch under Chat → Worker runs.' : '');
     byId('workflow-project').textContent = workflow?.brief ?? '';
+    const issue = workflow?.issue;
+    const failedComment = workflow?.issueComments?.filter(item => item.error).at(-1);
+    byId('workflow-issue-link').hidden = !issue;
+    byId('workflow-issue-link').textContent = issue ? `Issue ${issue.repo}#${issue.number} · ${issue.title}${failedComment ? ` · last comment failed: ${failedComment.error}` : workflow.issueComments?.length ? ` · ${workflow.issueComments.length} comment${workflow.issueComments.length === 1 ? '' : 's'} written` : ''}` : '';
     byId('workflow-actions').hidden = !stage;
     byId('workflow-approve').hidden = !stage || (kind === 'plan' && Boolean(workflow?.planId));
     byId('workflow-reset').disabled = busy || Boolean(pending);
@@ -515,13 +519,19 @@ function mountSquadWorkspace(vscode) {
       byId('memory-submit').textContent = 'Add';
       memoryId = undefined;
     }
-    if (!error && action === 'start') byId('workflow-brief').value = '';
+    if (!error && action === 'start') byId('workflow-brief').value = byId('workflow-issue').value = '';
     render(state);
   }
 
   byId('workflow-start').addEventListener('submit', event => {
     event.preventDefault();
-    stepAction('start', { brief: byId('workflow-brief').value });
+    const issue = byId('workflow-issue').value.trim();
+    const brief = byId('workflow-brief').value;
+    if (!issue && !brief.trim()) {
+      byId('workflow-notice').textContent = 'Enter a project brief or an issue.';
+      return;
+    }
+    stepAction('start', { brief, ...(issue ? { issue } : {}) });
   });
   for (const action of ['copy', 'reset', 'stop']) {
     byId(`workflow-${action}`).addEventListener('click', () => stepAction(action));

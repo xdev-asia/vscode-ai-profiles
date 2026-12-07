@@ -18,8 +18,9 @@ import {
 } from './squad-worker';
 import type { FileChange, PushResult, RunWorktree, Worktrees } from './squad-worktree';
 import { terminalProfileId, terminalProviders, type TerminalProfile, type TerminalProvider } from './terminal-profiles';
+import { closingReference, issueBrief, requirementsDraft, type Issue, type IssueRef } from './sdlc-issues';
 import {
-  parseRequirements, stagesOf, verifyReport, workflowBriefLimit, workflowOutputLimit, workflowReport, workflowStage, workflowText,
+  parseRequirements, releaseComment, stagesOf, verifyReport, workflowBriefLimit, workflowOutputLimit, workflowReport, workflowStage, workflowText,
   type StageKind, type TraceRun, type VerifyCheck, type Workflow, type WorkflowStage
 } from './workflow';
 
@@ -358,6 +359,12 @@ export interface WorkerHost {
   check?(cwd: string, command: string, signal: AbortSignal): Promise<{ code: number | null; output: string; ms: number }>;
   /** Adds an approved changelog entry to CHANGELOG.md in a folder. */
   writeChangelog?(folder: string, entry: string): Promise<void>;
+  /** Reads a GitHub or GitLab issue from a URL, "owner/repo#12", or "#12" for the workspace's origin. */
+  issue?(reference: string): Promise<Issue>;
+  /** Writes a comment on an issue. */
+  commentIssue?(issue: IssueRef, body: string): Promise<void>;
+  /** How the workflow writes back to its issue; both on unless the user turns them off. */
+  issueSettings?(): { comments: boolean; closeOnMerge: boolean };
 }
 
 /**
@@ -1963,8 +1970,8 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
   }
 
   /** Records a push of one repository's branch, with the merge request link the remote returned. */
-  recordPush(id: string, repo: string, result: PushResult): Promise<void> {
-    return this.updateRun(id, (saved, state) => {
+  async recordPush(id: string, repo: string, result: PushResult): Promise<void> {
+    await this.updateRun(id, (saved, state) => {
       const tree = saved.trees?.find(candidate => candidate.target === repo);
       if (!tree) throw new Error('This run has no such repository.');
       tree.pushed = { ...result, time: Date.now() };
@@ -1973,6 +1980,12 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         text: `Pushed ${tree.branch}${(saved.trees?.length ?? 0) > 1 ? ` (${repoName(repo)})` : ''} to ${result.remote}${result.mergeRequest ? `, merge request into ${result.target}` : ''}${result.url ? `: ${result.url}` : '.'}`
       });
     });
+    // The issue of a workflow that this run builds learns where its change is reviewed.
+    const workflow = this.read().workflow;
+    if (result.url && workflow?.issue && workflow.runs?.includes(id)) {
+      const branch = this.run(id)?.trees?.find(candidate => candidate.target === repo)?.branch;
+      await this.commentOnIssue(workflow.id, 'mergeRequest', `**xDev SDLC** · ${result.mergeRequest ? 'Merge request' : 'Branch pushed'}${branch ? ` for \`${branch}\`` : ''}: ${result.url}`);
+    }
   }
 
   recordDeploy(id: string, repo: string, deploy: { from: string; to?: string; url?: string }): Promise<void> {
@@ -2071,13 +2084,37 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     });
   }
 
-  startWorkflow(input: unknown): Promise<void> {
+  /**
+   * Starts a workflow from a brief, an issue, or both. An issue's title, link, and body become the brief, and its
+   * task list or acceptance criteria become the first Requirements draft.
+   */
+  async startWorkflow(input: unknown, issueInput?: unknown): Promise<void> {
     this.requireIdle();
-    const brief = workflowText(input, workflowBriefLimit, 'a project brief');
-    return this.write(state => {
+    const reference = typeof issueInput === 'string' ? issueInput.trim() : '';
+    const own = typeof input === 'string' ? input.trim() : '';
+    if (!reference) {
+      const brief = workflowText(input, workflowBriefLimit, 'a project brief');
+      return this.write(state => {
+        if (state.workflow) throw new Error('A workflow is already open in this workspace.');
+        state.workflow = { id: randomUUID(), brief, approved: [], version: 2, time: Date.now() };
+        state.entries.push({ author: 'Squad', text: `SDLC workflow started · ${shorten(brief, 120)}` });
+      });
+    }
+    if (own.length > workflowBriefLimit) throw new Error(`Enter a project brief up to ${workflowBriefLimit.toLocaleString('en')} characters.`);
+    if (this.read().workflow) throw new Error('A workflow is already open in this workspace.');
+    if (!this.host?.issue) throw new Error('Issues can be read only in a VS Code window with a workspace folder.');
+    const issue = await this.host.issue(reference);
+    const fromIssue = issueBrief(issue, workflowBriefLimit - (own ? own.length + 2 : 0));
+    const brief = (own ? `${own}\n\n${fromIssue}` : fromIssue).slice(0, workflowBriefLimit);
+    const draft = requirementsDraft(issue);
+    const { provider, host, repo, number, url, title } = issue;
+    await this.write(state => {
       if (state.workflow) throw new Error('A workflow is already open in this workspace.');
-      state.workflow = { id: randomUUID(), brief, approved: [], version: 2, time: Date.now() };
-      state.entries.push({ author: 'Squad', text: `SDLC workflow started · ${shorten(brief, 120)}` });
+      state.workflow = {
+        id: randomUUID(), brief, approved: [], version: 2, time: Date.now(),
+        issue: { provider, host, repo, number, url, title }, ...(draft ? { draft } : {})
+      };
+      state.entries.push({ author: 'Squad', text: `SDLC workflow started from ${repo}#${number}${issue.state !== 'open' && issue.state !== 'opened' ? ` (${issue.state})` : ''} · ${shorten(title, 120)}` });
     });
   }
 
@@ -2130,7 +2167,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         for (const tree of record.trees ?? []) {
           try {
             await this.host.writeChangelog(tree.path, output);
-            const result = await this.host.worktrees.commit(tree, `Release notes: ${runName(record)}`);
+            const result = await this.host.worktrees.commit(tree, releaseMessage(runName(record), current.workflow.issue, this.host.issueSettings?.().closeOnMerge ?? true));
             commits.set(record.id, [...(commits.get(record.id) ?? []), { target: tree.target, ...result }]);
             released.push({ repo: tree.target, ...(result.commit ? { commit: result.commit } : {}) });
           } catch (error) {
@@ -2159,11 +2196,36 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       completeStage(state, workflow, output, options.by ?? 'human', failing);
       if (released?.length) {
         const done = released.filter(item => item.commit).length;
+        if (done && workflow.issue && (this.host?.issueSettings?.().closeOnMerge ?? true)) {
+          state.entries.push({ author: 'Squad', text: `The release commit says "${closingReference(workflow.issue)}": merging the branch closes the issue.` });
+        }
         state.entries.push({
           author: 'Squad', text: `Release notes committed to CHANGELOG.md in ${done} of ${released.length} worktree${released.length === 1 ? '' : 's'}.${released.some(item => item.error) ? ` Not committed: ${released.filter(item => item.error).map(item => `${repoName(item.repo)}: ${item.error}`).join('; ')}.` : ''} Use Push & MR on the run to open the merge request.`
         });
       }
     });
+    if (current.stage.kind === 'release') {
+      const workflow = this.read().workflow;
+      if (workflow?.id === current.workflow.id) await this.commentOnIssue(workflow.id, 'release', releaseComment(workflow, this.traceRuns(workflow)));
+    }
+  }
+
+  /** Comments on the workflow's issue, when it has one and comments are on. A failure is recorded, not thrown. */
+  private async commentOnIssue(workflowId: string, kind: 'release' | 'mergeRequest', body: string): Promise<void> {
+    const workflow = this.read().workflow;
+    if (!workflow?.issue || workflow.id !== workflowId || !this.host?.commentIssue || !(this.host.issueSettings?.().comments ?? true)) return;
+    let error: string | undefined;
+    try {
+      await this.host.commentIssue(workflow.issue, body);
+    } catch (failure) {
+      error = failure instanceof Error ? failure.message.slice(0, 300) : 'Could not comment on the issue.';
+    }
+    await this.write(state => {
+      if (state.workflow?.id !== workflowId) return;
+      state.workflow.issueComments = [...(state.workflow.issueComments ?? []), { time: Date.now(), kind, ...(error ? { error } : {}) }].slice(-20);
+      const name = `${state.workflow.issue!.repo}#${state.workflow.issue!.number}`;
+      state.entries.push({ author: 'Squad', text: error ? `Could not comment on ${name}: ${error}` : `Commented on ${name}${kind === 'mergeRequest' ? ' with the merge request' : ' with the release summary'}.` });
+    }).catch(() => undefined);
   }
 
   resetWorkflow(id: unknown): Promise<void> {
@@ -2754,6 +2816,12 @@ function releaseDraft(workflow: Workflow, runs: readonly TraceRun[]): string {
     ...(changes.length ? changes : [`- ${shorten(workflow.brief.replace(/\s+/g, ' '), 300)}`]),
     ...(requirements.length ? ['', '### Requirements covered', '', ...requirements] : [])
   ].join('\n').slice(0, workflowOutputLimit);
+}
+
+/** The release commit's message, with a reference that closes the workflow's issue when the branch is merged. Git keeps 200 characters. */
+function releaseMessage(title: string, issue: IssueRef | undefined, close: boolean): string {
+  const reference = issue && close ? `\n\n${closingReference(issue)}` : '';
+  return `Release notes: ${shorten(title, Math.max(20, 200 - 15 - reference.length))}${reference}`;
 }
 
 function stageHint(kind: StageKind): string {

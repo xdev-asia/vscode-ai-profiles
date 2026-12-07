@@ -1,4 +1,5 @@
 import type { Role } from './squad';
+import type { IssueRef } from './sdlc-issues';
 
 /**
  * What a stage produces and how it completes:
@@ -93,6 +94,10 @@ export interface Workflow {
   log?: StageRecord[];
   /** Commits the Release stage made, per repository. */
   released?: { repo: string; commit?: string; error?: string }[];
+  /** The GitHub or GitLab issue the workflow started from. */
+  issue?: IssueRef & { title: string };
+  /** Comments written back to the issue, newest last. */
+  issueComments?: { time: number; kind: 'release' | 'mergeRequest'; error?: string }[];
 }
 
 export function stagesOf(workflow: Pick<Workflow, 'version'> | undefined): readonly WorkflowStage[] {
@@ -187,6 +192,7 @@ export function workflowReport(workflow: Workflow, runs: readonly TraceRun[], no
     '# SDLC report',
     '',
     `Generated ${new Date(now).toISOString()} · workflow ${workflow.id}`,
+    ...(workflow.issue ? ['', `Issue: [${workflow.issue.repo}#${workflow.issue.number}](${workflow.issue.url}) · ${workflow.issue.title}`] : []),
     '',
     '## Brief',
     '',
@@ -230,6 +236,25 @@ export function workflowReport(workflow: Workflow, runs: readonly TraceRun[], no
     lines.push('', `## ${stages[index]?.name ?? `Stage ${index + 1}`} result`, '', result);
   }
   return `${lines.join('\n')}\n`;
+}
+
+/** The comment written back to the issue when Release is approved. */
+export function releaseComment(workflow: Workflow, runs: readonly TraceRun[]): string {
+  const requirements = workflow.requirements ?? [];
+  const steps = runs.flatMap(run => run.steps);
+  const covered = requirements.filter(requirement => steps.some(step => step.status === 'done' && mentionedRequirements(`${step.brief}\n${step.summary ?? ''}`, [requirement]).length));
+  const checks = workflow.checks ?? [];
+  const branches = runs.flatMap(run => run.branches);
+  const override = workflow.log?.some(record => record?.override);
+  return [
+    '**xDev SDLC · Release approved**',
+    '',
+    ...branches.map(branch => `- Branch \`${branch.branch}\`${branch.repo !== '.' ? ` (${branch.repo})` : ''}${branch.commit ? ` · ${branch.commit.slice(0, 10)}` : ''}${branch.mergeRequest ? ` · ${branch.mergeRequest}` : ''}`),
+    ...(requirements.length ? [`- Requirements: ${covered.length} of ${requirements.length} covered by finished tasks${covered.length < requirements.length ? ` (open: ${requirements.filter(item => !covered.includes(item)).map(item => item.id).join(', ')})` : ''}`] : []),
+    ...(checks.length ? [`- Checks: ${checks.filter(check => check.ok).length} of ${checks.length} passed${override ? ' · approved with failing checks' : ''}`] : override ? ['- Verify approved without passing checks'] : []),
+    '',
+    'The branch is pushed with Push & MR in xDev AI; merging it closes this issue.'
+  ].join('\n');
 }
 
 function cell(text: string): string {

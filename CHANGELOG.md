@@ -12,7 +12,13 @@
 - **Requirement traceability.** Requirements written as `REQ-1: …` are read when Requirements is approved. Lead starts each task brief with the ids it covers. **Open report** (**xDev AI: Open SDLC Report**) shows a requirement → task → status matrix with the stages, approvals, branches, commits, checks, and release commits.
 - **Claude Code and Codex accounts draft stages.** A CLI account on a stage's role drafts Requirements, Design, or Release with read-only access to the repository. Before, drafting needed an API profile. Release can also be drafted from the run results without any account.
 - **MCP:** `xdev_workflow_advance` does the current stage's work, and `xdev_workflow_report` returns the report. `xdev_squad_submit_plan` takes `"workflow": true` to make a plan the workflow's Plan stage. `xdev_workflow_status` also returns the stage kind, the linked runs, the requirement count, and the check results.
-- Settings `xdevAi.sdlc.verifyCommands` and `xdevAi.sdlc.checkTimeoutMinutes`.
+- **Start a workflow from a GitHub or GitLab issue.** Enter an issue URL, `owner/repo#12`, or `#12` in **Workflow**, or pass `issue` to `xdev_workflow_start`. The issue's title and body become the brief, and its task list or acceptance criteria become the first Requirements draft. At Release:
+  - the release commit carries `Closes owner/repo#N`, so merging the branch closes the issue;
+  - the issue gets a summary comment (branch, requirement coverage, checks);
+  - after Push & MR, the issue gets the merge request link.
+
+  Issues are read and commented through `gh` or `glab` with their own sign-in.
+- Settings `xdevAi.sdlc.verifyCommands`, `xdevAi.sdlc.checkTimeoutMinutes`, `xdevAi.sdlc.issueComments`, `xdevAi.sdlc.closeIssueOnMerge`, `xdevAi.sdlc.githubCli`, and `xdevAi.sdlc.gitlabCli`.
 
 ### Changed
 
