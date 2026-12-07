@@ -89,7 +89,7 @@ test('an MCP client leads Squad: it hands tasks to accounts, runs the steps, and
   const names = () => xdevMcpTools(chat, accounts, list, host).map(tool => tool.name).filter(name => name.startsWith('xdev_squad'));
   assert.deepEqual(names(), []);
   squadLevel = 'read';
-  assert.deepEqual(names(), ['xdev_squad_status', 'xdev_squad_run', 'xdev_squad_wait', 'xdev_squad_session']);
+  assert.deepEqual(names(), ['xdev_squad_status', 'xdev_squad_run', 'xdev_squad_team_requests', 'xdev_squad_wait', 'xdev_squad_session']);
   squadLevel = 'run';
   const call = caller(xdevMcpTools(chat, accounts, list, host));
 
@@ -406,4 +406,36 @@ test('merge, push, and deploy ask the user every time, in the client or in VS Co
     { done: true, summary: 'Push done', links: ['https://gitlab.example/mr/1'] });
   assert.deepEqual(applied.at(-1), ['Push', { target: 'main', title: 'feat: ship' }]);
   assert.deepEqual(dialogs, ['Push xdev/squad/1?', 'Push xdev/squad/1?']);
+});
+
+test('teammates\' requests are listed, and answering one asks the user first', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t, { window: { showWarningMessage: async () => { throw new Error('No VS Code dialog is expected.'); } } });
+  const { chat, accounts, profiles } = await squadWith();
+  const host = {
+    level: () => 'read', squadLevel: () => 'run', confirmIn: () => 'client',
+    confirm: async () => { throw new Error('No VS Code dialog is expected.'); },
+    notify: (_request, settled) => new Promise(resolve => void settled.then(() => resolve(undefined)))
+  };
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
+  assert.deepEqual(await call('squad_team_requests'), { shared: false, requests: [], note: 'The team board is not shared in this window (xdevAi.squad.team.enabled).' });
+  await assert.rejects(call('squad_team_answer', { requestId: 'x', apply: true }), /not shared/);
+
+  const answered = [];
+  let waiting = [{ id: 'kim-1', kind: 'approvePlan', from: 'Kim', summary: 'Kim approves your plan (1 task): Health check', at: 1000 }];
+  chat.teamRequests = {
+    waiting: () => waiting,
+    answer: async (id, choice) => { answered.push([id, choice]); waiting = []; return { result: choice === 'apply' ? 'applied' : 'declined' }; }
+  };
+  const listed = await call('squad_team_requests');
+  assert.equal(listed.requests[0].summary, 'Kim approves your plan (1 task): Health check');
+  assert.equal(listed.requests[0].at, '1970-01-01T00:00:01.000Z');
+  await assert.rejects(call('squad_team_answer', { requestId: 'nope', apply: true }), /No such request/);
+
+  const asked = await call('squad_team_answer', { requestId: 'kim-1', apply: true });
+  assert.equal(asked.needsConfirmation, true);
+  assert.equal(asked.title, 'Apply Kim\'s request?');
+  assert.match(asked.detail, /Kim approves your plan[\s\S]*runs on this machine now/);
+  assert.deepEqual(answered, [], 'nothing runs before the user says yes');
+  assert.deepEqual(await call('confirm', { confirmId: asked.confirmId, approve: true }), { summary: 'Kim\'s request: applied.', links: [] });
+  assert.deepEqual(answered, [['kim-1', 'apply']]);
 });

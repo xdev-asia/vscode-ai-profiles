@@ -164,6 +164,8 @@ Each request is checked against the owner's current board. By default the owner 
 - `apply`: run the request without asking.
 - `ignore`: leave teammates' requests unanswered.
 
+With `ask`, a waiting request can also be answered away from VS Code. An MCP client with Squad `run` lists the waiting requests with `xdev_squad_team_requests` and answers one with `xdev_squad_team_answer`. Applying or declining always asks you first, in the client or in VS Code. A request answered there is no longer asked about in VS Code. A request the teammate withdraws, or one that no longer fits the board, stops waiting.
+
 Requests and their results are written to the audit log.
 
 | Setting | Default | |
@@ -443,8 +445,8 @@ A connected client can act as the Squad lead: it plans the work, hands each task
 | Level | Tools |
 | --- | --- |
 | `off` (default) | No Squad tools. |
-| `read` | `xdev_squad_status` (the running step with its live activity, pending plan, role accounts, and every kept run with its status), `xdev_squad_run` (steps, results, AI reviews, branch, worktree, session ids, and diffs with `changes`), `xdev_squad_wait`, `xdev_squad_session` (the transcript of a worker session), `xdev_artifacts_list`, `xdev_artifact_read`. |
-| `run` | Also `xdev_squad_submit_plan`, `xdev_squad_approve_plan`, `xdev_squad_discard_plan`, `xdev_squad_run_step`, `xdev_squad_answer` (answers the question of a blocked step in its session), `xdev_squad_skip_step`, `xdev_squad_request_changes`, `xdev_squad_combine`, `xdev_squad_resolve`, `xdev_squad_finish_run`, `xdev_squad_merge`, `xdev_squad_push`, `xdev_squad_deploy`, `xdev_squad_stop`, `xdev_squad_ask` (a message to Squad's own Lead or a role), and `xdev_artifact_save`. |
+| `read` | `xdev_squad_status` (the running step with its live activity, pending plan, role accounts, and every kept run with its status), `xdev_squad_run` (steps, results, AI reviews, branch, worktree, session ids, and diffs with `changes`), `xdev_squad_wait`, `xdev_squad_session` (the transcript of a worker session), `xdev_squad_team_requests` (teammates' requests waiting for you), `xdev_artifacts_list`, `xdev_artifact_read`. |
+| `run` | Also `xdev_squad_submit_plan`, `xdev_squad_approve_plan`, `xdev_squad_discard_plan`, `xdev_squad_run_step`, `xdev_squad_answer` (answers the question of a blocked step in its session), `xdev_squad_skip_step`, `xdev_squad_request_changes`, `xdev_squad_combine`, `xdev_squad_resolve`, `xdev_squad_finish_run`, `xdev_squad_merge`, `xdev_squad_push`, `xdev_squad_deploy`, `xdev_squad_team_answer`, `xdev_squad_stop`, `xdev_squad_ask` (a message to Squad's own Lead or a role), and `xdev_artifact_save`. |
 
 A plan has one to eight tasks. Each task names a role (Implement, Review, Tests), a brief, and optionally an `account` id from `xdev_accounts_list`; without one the task uses the account pool or the role's account. A task for a Claude Code account may also name a `model`, so the lead matches cost to difficulty: `haiku` for simple mechanical work, `sonnet` for most coding, `opus` for the hardest tasks. Without it the task uses the model configured for its role (`xdevAi.squad.workerModels`). The plan and each step show the chosen model. Tasks run in the order given, one at a time, and a role may appear more than once. The plan and every step also show in **xDev Squad → Chat**, where you can take over at any point: **Worker runs** lists each run with the state of its steps and a live feed of the step that is running, and **Resume … session** opens a finished headless step as an interactive Claude Code session under its account.
 
@@ -488,7 +490,7 @@ Then a dialog lists the MCP settings that change: **Squad tools** `run`, **Confi
 claude --remote-control "SDLC · <folder>" --permission-mode manual --append-system-prompt "<reviewer instructions>" "<first message>"
 ```
 
-The instructions tell the lead to ask you, with a short summary, before every approval: plans, stage results, answers, finishing a run, merging, pushing, deploying, account pools, and every `xdev_confirm`. It may approve only after your yes to that exact request, and it never asks for bypass mode. Its first message reads the Squad board and summarizes what waits for you.
+The instructions tell the lead to ask you, with a short summary, before every approval: plans, stage results, answers, finishing a run, merging, pushing, deploying, teammates' requests, account pools, and every `xdev_confirm`. It may approve only after your yes to that exact request, and it never asks for bypass mode. Its first message reads the Squad board and summarizes what waits for you.
 
 Before you leave VS Code, answer the first prompts in the terminal (trust the folder, use the `xdev_ai` server). Waiting confirmations also show in the VS Code status bar. The start is written to the audit log.
 

@@ -567,6 +567,12 @@ export interface SquadDelivery {
   deploy(runId: string): Promise<DeliveryPlan | string>;
 }
 
+/** Teammates' requests on the shared board that wait for this member's answer. */
+export interface SquadTeamRequests {
+  waiting(): { id: string; kind: string; from: string; summary: string; at: number }[];
+  answer(id: string, choice: 'apply' | 'decline'): Promise<{ result: string; note?: string }>;
+}
+
 export class SquadChat {
   /** Work in flight in this window: at most one chat request (key '') and one step per run (key: the run id). */
   private readonly working = new Map<string, ActiveRun>();
@@ -588,6 +594,8 @@ export class SquadChat {
   readonly memory: SquadMemory;
   /** Set by the Squad view in a window that can merge, push, and deploy. */
   delivery?: SquadDelivery;
+  /** Set by the Squad view while the team board is shared. */
+  teamRequests?: SquadTeamRequests;
 
   constructor(
     private readonly storage: Memento,

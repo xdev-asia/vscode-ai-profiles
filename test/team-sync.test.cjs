@@ -147,3 +147,49 @@ test('only changes are published, and a reload keeps the handled list', async (t
   await again.sync();
   assert.equal(git(remote, 'rev-list', '--count', 'xdev-squad'), '2', 'a new window does not republish the same board');
 });
+
+test('a waiting request can be answered from MCP; the VS Code question answered later does nothing', async (t) => {
+  const { root, remote } = setup(t);
+  let answerInVsCode = [];
+  const alex = member(root, remote, 'alex', alexState(), { choice: () => new Promise(resolve => answerInVsCode.push(resolve)) });
+  const kim = member(root, remote, 'kim', { runs: [], busyRuns: [] });
+  await alex.sync.sync();
+  await kim.sync.sync();
+  const plan = kim.sync.view().columns.find(column => column.id === 'backlog').cards[0];
+  await kim.sync.request({ card: plan.id });
+  await kim.sync.request({ card: kim.sync.view().columns.find(column => column.id === 'blocked').cards[0].id, answer: '8080' });
+  assert.deepEqual(alex.sync.waiting(), []);
+  await alex.sync.sync();
+  const waiting = alex.sync.waiting();
+  assert.deepEqual(waiting.map(item => [item.kind, item.from]), [['approvePlan', 'kim'], ['answer', 'kim']]);
+  assert.match(waiting[0].summary, /kim approves your plan/);
+
+  assert.deepEqual(await alex.sync.answer(waiting[0].id, 'apply'), { result: 'applied' });
+  assert.deepEqual(alex.applied.map(action => action.kind), ['approvePlan']);
+  assert.deepEqual(alex.sync.waiting().map(item => item.kind), ['answer']);
+  await assert.rejects(alex.sync.answer(waiting[0].id, 'apply'), /not waiting any more/);
+  assert.deepEqual(await alex.sync.answer(waiting[1].id, 'decline'), { result: 'declined' });
+
+  // The questions shown in VS Code are answered afterwards: nothing more happens.
+  for (const resolve of answerInVsCode) resolve('apply');
+  await new Promise(resolve => setTimeout(resolve, 50));
+  await alex.sync.sync();
+  assert.deepEqual(alex.applied.map(action => action.kind), ['approvePlan']);
+  assert.deepEqual(alex.sync.waiting(), []);
+  await kim.sync.sync();
+  assert.deepEqual(kim.sync.docOf(alex.id).handled.map(item => item.result), ['applied', 'declined']);
+});
+
+test('a request the teammate withdraws, or one that goes stale, stops waiting', async (t) => {
+  const { root, remote } = setup(t);
+  const alex = member(root, remote, 'alex', alexState(), { choice: () => new Promise(() => undefined) });
+  const kim = member(root, remote, 'kim', { runs: [], busyRuns: [] });
+  await alex.sync.sync();
+  await kim.sync.sync();
+  await kim.sync.request({ card: kim.sync.view().columns.find(column => column.id === 'backlog').cards[0].id });
+  await alex.sync.sync();
+  assert.equal(alex.sync.waiting().length, 1);
+  alex.state.plan = undefined;
+  await alex.sync.sync();
+  assert.deepEqual(alex.sync.waiting(), [], 'stale');
+});

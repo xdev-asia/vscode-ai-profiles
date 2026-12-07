@@ -216,6 +216,59 @@ exports.run = async () => {
     }
   });
 
+  await step('a teammate\'s request waits for the owner, who answers it remotely through MCP after a yes', async () => {
+    const root = process.env.XDEV_E2E_ROOT;
+    const { TeamBranch, gitIn } = require(join(root, 'dist', 'team-git.js'));
+    const { TeamSync } = require(join(root, 'dist', 'team-sync.js'));
+    const { memberId } = require(join(root, 'dist', 'team-board.js'));
+    const remote = process.env.XDEV_E2E_REMOTE;
+    // The owner is away from VS Code: the question there is never answered.
+    const { showInformationMessage } = vscode.window;
+    let shownInVsCode = 0;
+    vscode.window.showInformationMessage = (message, ...rest) => {
+      if (/^Squad team: /.test(message)) { shownInVsCode++; return new Promise(() => undefined); }
+      return showInformationMessage.call(vscode.window, message, ...rest);
+    };
+    const { client: session, call } = await client();
+    try {
+      const config = vscode.workspace.getConfiguration('xdevAi.squad.team');
+      await config.update('enabled', true, vscode.ConfigurationTarget.Global);
+      const { plan } = await call('xdev_squad_submit_plan', { request: 'Remote team trial', summary: 'One task', tasks: [{ role: 'Implement', brief: 'Create REMOTE.md.', account }] });
+      const kimDir = join(process.env.XDEV_E2E_WORK, 'kim-remote');
+      execFileSync('git', ['clone', '-q', remote, kimDir]);
+      execFileSync('git', ['config', 'user.email', 'kim@example.invalid'], { cwd: kimDir });
+      execFileSync('git', ['config', 'user.name', 'Kim'], { cwd: kimDir });
+      const noop = () => undefined;
+      const kim = new TeamSync(new TeamBranch(gitIn(kimDir), join(process.env.XDEV_E2E_WORK, 'kim-remote.index')), {
+        member: async () => ({ id: memberId('kim@example.invalid'), name: 'Kim' }), source: () => ({ runs: [], busyRuns: [] }),
+        approvals: () => 'ask', ask: async () => undefined, apply: async () => undefined, changed: noop, record: noop
+      }, 10);
+      const card = await until(async () => {
+        await kim.sync();
+        return kim.view().columns.find(column => column.id === 'backlog').cards.find(item => item.request === 'approvePlan' && item.id.includes(plan.id));
+      }, 40_000, 'The plan on Kim\'s board');
+      await kim.request({ card: card.id });
+
+      const waiting = await until(async () => (await call('xdev_squad_team_requests')).requests.find(item => item.from === 'Kim'), 60_000, 'Kim\'s request reaching the owner');
+      if (!/Kim approves your plan \(1 task\)/.test(waiting.summary)) throw new Error(JSON.stringify(waiting));
+      const asked = await call('xdev_squad_team_answer', { requestId: waiting.id, apply: true });
+      if (!asked.needsConfirmation || (await call('xdev_squad_status')).pendingPlan?.id !== plan.id) throw new Error('applied before the yes');
+      const done = await call('xdev_confirm', { confirmId: asked.confirmId, approve: true });
+      if (done.summary !== 'Kim\'s request: applied.') throw new Error(JSON.stringify(done));
+      if ((await call('xdev_squad_status')).pendingPlan) throw new Error('the plan is still pending');
+      if ((await call('xdev_squad_team_requests')).requests.length) throw new Error('the request still waits');
+      const handled = await until(async () => {
+        await kim.sync();
+        return kim.docOf(memberId('e2e@example.invalid'))?.handled.find(item => item.id === waiting.id);
+      }, 40_000, 'The result on Kim\'s board');
+      return `${handled.result}; asked in VS Code ${shownInVsCode} time(s), answered remotely`;
+    } finally {
+      vscode.window.showInformationMessage = showInformationMessage;
+      await vscode.workspace.getConfiguration('xdevAi.squad.team').update('enabled', undefined, vscode.ConfigurationTarget.Global);
+      await session.close();
+    }
+  });
+
   terminal?.dispose();
   finish();
 };
