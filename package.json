@@ -2,7 +2,7 @@
   "name": "xdev-ai",
   "displayName": "xDev AI: SDLC Platform",
   "description": "Go from an issue to a released change with AI agents: requirements, plan, build on git worktrees, verify, and release, with approval at each step. Also manages Claude Code, Codex, and Gemini CLI accounts.",
-  "version": "0.30.0",
+  "version": "0.30.1",
   "publisher": "xdev-asia",
   "icon": "media/icon.png",
   "private": true,

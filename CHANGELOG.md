@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.30.1 - 2026-12-07
+
+### Changed
+
+- The end-to-end tests now cover the shared Squad Board in a VS Code window. The test shares the board on a branch, a teammate approves the plan from another clone, and the owner applies the approval after accepting it. The test also checks that the working tree is not touched. There is no change for users.
+
 ## 0.30.0 - 2026-12-07
 
 ### Added
