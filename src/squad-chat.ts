@@ -549,6 +549,24 @@ function repoName(target: string): string {
   return target === '.' ? 'workspace' : target;
 }
 
+/** A merge, push, or deploy worked out and shown to the user before it is made. */
+export interface DeliveryPlan {
+  title: string;
+  detail: string;
+  /** The button that makes the change. */
+  label: string;
+  /** Makes the change and returns what happened, in one line, with links. */
+  apply(): Promise<{ summary: string; links: string[] }>;
+}
+
+/** Merging, pushing, and deploying a run, set by the Squad view so that MCP clients can ask for them too. */
+export interface SquadDelivery {
+  merge(runId: string): Promise<DeliveryPlan>;
+  push(runId: string, options: { target?: string; title?: string }): Promise<DeliveryPlan>;
+  /** A string when there is nothing to deploy. */
+  deploy(runId: string): Promise<DeliveryPlan | string>;
+}
+
 export class SquadChat {
   /** Work in flight in this window: at most one chat request (key '') and one step per run (key: the run id). */
   private readonly working = new Map<string, ActiveRun>();
@@ -568,6 +586,8 @@ export class SquadChat {
   private readonly limited = new Map<string, number>();
   readonly customizations: SquadCustomizations;
   readonly memory: SquadMemory;
+  /** Set by the Squad view in a window that can merge, push, and deploy. */
+  delivery?: SquadDelivery;
 
   constructor(
     private readonly storage: Memento,
