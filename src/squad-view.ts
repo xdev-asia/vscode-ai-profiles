@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join, relative } from 'node:path';
 import * as vscode from 'vscode';
@@ -22,6 +22,10 @@ import { FileMemento, workspaceKey } from './squad-state';
 import { registerSquadTools } from './squad-tools';
 import { squadPage } from './squad-html';
 import { registerXdevParticipant } from './xdev-participant';
+import type { AuditLog } from './audit';
+import { memberId, type TeamAction } from './team-board';
+import { gitIn, TeamBranch } from './team-git';
+import { TeamSync, type TeammateApprovals } from './team-sync';
 import { findCard, kanbanBoard, kanbanMove, kanbanPage, remainingSteps, type KanbanColumn } from './kanban';
 import { memoryTextLimit } from './squad-memory';
 import { exploreCode, findRepositories, hasCodegraph } from './squad-codegraph';
@@ -233,9 +237,10 @@ function workspaceIdentity(): string | undefined {
 
 export function registerSquad(
   context: vscode.ExtensionContext, accounts: Accounts, profiles: TerminalProfiles, onProfilesChanged: vscode.Event<void>,
-  usage?: Pick<UsageStatus, 'usage'>
+  usage?: Pick<UsageStatus, 'usage'>, audit?: AuditLog
 ): SquadChat {
   const view = new SquadView(context, accounts, profiles, usage);
+  view.audit = audit;
   context.subscriptions.push(
     view,
     vscode.window.registerWebviewViewProvider(viewId, view),
@@ -258,8 +263,10 @@ export function registerSquad(
       }
     }),
     vscode.workspace.onDidChangeConfiguration(event => {
+      if (event.affectsConfiguration('xdevAi.squad.team')) void view.configureTeam();
       if (event.affectsConfiguration('xdevAi.squad')) void view.refresh();
     }),
+    vscode.workspace.onDidGrantWorkspaceTrust(() => void view.configureTeam()),
     context.secrets.onDidChange(({ key }) => {
       if (key === accountStorageKey) void view.refresh();
     }),
@@ -270,6 +277,7 @@ export function registerSquad(
   );
   view.registerChatTools();
   registerXdevParticipant(context, view.teamChat);
+  void view.configureTeam();
   return view.teamChat;
 }
 
@@ -311,6 +319,11 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
   private readonly errors = new Map<Role, string>();
   private view?: vscode.WebviewView;
   private board?: vscode.WebviewPanel;
+  audit?: AuditLog;
+  private team?: TeamSync;
+  private teamConfig = '';
+  private teamTimer?: ReturnType<typeof setInterval>;
+  private teamConsentAsked = false;
   private requestedTab?: SquadTab;
   private chatTools: string[] = [];
   private ready = false;
@@ -877,6 +890,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     this.stateWatch?.dispose();
     this.view = undefined;
     this.board?.dispose();
+    this.stopTeam();
     this.teamChat.cancel();
     for (const controller of this.running.values()) controller.abort();
   }
@@ -896,10 +910,17 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     panel.webview.onDidReceiveMessage(async message => {
       if (message?.type === 'ready') return this.postBoard();
       if (message?.type === 'open') return this.open('chat');
-      if (message?.type !== 'move') return;
+      if (message?.type === 'teamSettings') return vscode.commands.executeCommand('workbench.action.openSettings', 'xdevAi.squad.team');
+      if (!['move', 'teamRequest', 'teamStage', 'teamSync'].includes(message?.type)) return;
       let reply: { error?: string; text?: string };
       try {
-        reply = { text: await this.moveCard(message.id, message.to) };
+        if (message.type === 'teamSync') {
+          if (!this.team) throw new Error('Turn on xdevAi.squad.team.enabled to share the board.');
+          await this.team.sync();
+          reply = { text: 'Team board synced.' };
+        } else if (message.type === 'teamRequest') reply = { text: await this.requestFromTeamCard(message.id) };
+        else if (message.type === 'teamStage') reply = { text: await this.approveTeamStage(message.member) };
+        else reply = { text: await this.moveCard(message.id, message.to) };
       } catch (error) {
         reply = { error: error instanceof Error ? error.message : 'Could not move the task.' };
       }
@@ -937,8 +958,148 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     const snapshot = this.teamChat.snapshot();
     void this.board.webview.postMessage({
       type: 'board',
-      board: kanbanBoard({ runs: snapshot.runs, plan: snapshot.plan, busyRuns: snapshot.busyRuns, workflow: snapshot.workflow })
+      board: kanbanBoard({ runs: snapshot.runs, plan: snapshot.plan, busyRuns: snapshot.busyRuns, workflow: snapshot.workflow }),
+      team: this.team?.view()
     });
+  }
+
+  /** Starts, restarts, or stops the shared team board from the xdevAi.squad.team settings. */
+  async configureTeam(): Promise<void> {
+    const config = vscode.workspace.getConfiguration('xdevAi.squad.team');
+    const folder = workspaceFolder();
+    const enabled = config.get<boolean>('enabled', false) && Boolean(folder) && vscode.workspace.isTrusted;
+    const remote = config.get<string>('remote', 'origin') || 'origin';
+    const branch = config.get<string>('branch', 'xdev-squad') || 'xdev-squad';
+    const seconds = Math.max(15, Number(config.get<number>('syncSeconds', 60)) || 60);
+    const signature = enabled ? JSON.stringify([folder, remote, branch, seconds]) : '';
+    if (signature === this.teamConfig) return;
+    this.stopTeam();
+    this.teamConfig = signature;
+    if (!enabled || !folder) {
+      this.teamConsentAsked = false;
+      this.postBoard();
+      return;
+    }
+    const runGit = gitIn(folder);
+    let store: TeamBranch;
+    let url: string;
+    try {
+      store = new TeamBranch(runGit, join(this.context.globalStorageUri.fsPath, 'team', `${workspaceKey(folder)}.index`), remote, branch);
+      url = (await runGit(['remote', 'get-url', remote])).trim().replace(/\/\/[^/@]+@/, '//');
+    } catch (error) {
+      this.teamConfig = '';
+      void vscode.window.showWarningMessage(`The Squad team board needs a git remote "${remote}" in this folder: ${error instanceof Error ? error.message : error}`);
+      return;
+    }
+    const consentKey = 'xdevAi.squad.team.consent';
+    if (this.context.workspaceState.get<string>(consentKey) !== `${url}#${branch}`) {
+      if (this.teamConsentAsked) {
+        this.teamConfig = '';
+        return;
+      }
+      this.teamConsentAsked = true;
+      const share = 'Share the board';
+      const choice = await vscode.window.showWarningMessage(`Share your Squad board on branch "${branch}" of ${url}?`, {
+        modal: true,
+        detail: 'Everyone who can read this repository sees your run titles, the first line of each task, questions from workers, '
+          + 'and the draft of the workflow stage waiting for approval. Prompts, transcripts, diffs, and accounts stay on this machine. '
+          + 'Everyone who can push can ask you to approve or answer; you are asked first unless xdevAi.squad.team.teammateApprovals is "apply".'
+      }, share);
+      if (choice !== share) {
+        this.teamConfig = '';
+        return;
+      }
+      await this.context.workspaceState.update(consentKey, `${url}#${branch}`);
+      if (JSON.stringify([folder, remote, branch, seconds]) !== this.teamConfig) return;
+    }
+    mkdirSync(join(this.context.globalStorageUri.fsPath, 'team'), { recursive: true, mode: 0o700 });
+    const team = this.team = new TeamSync(store, {
+      member: async () => {
+        const email = (await runGit(['config', 'user.email']).catch(() => '')).trim();
+        if (!email) throw new Error('Set git user.email in this repository to share the Squad board.');
+        return { id: memberId(email), name: (await runGit(['config', 'user.name']).catch(() => '')).trim() || 'Teammate' };
+      },
+      source: () => {
+        const snapshot = this.teamChat.snapshot();
+        return { runs: snapshot.runs, plan: snapshot.plan, busyRuns: snapshot.busyRuns, workflow: snapshot.workflow };
+      },
+      approvals: () => {
+        const mode = vscode.workspace.getConfiguration('xdevAi.squad.team').get<string>('teammateApprovals');
+        return (['ask', 'apply', 'ignore'] as const).find(value => value === mode) ?? 'ask' satisfies TeammateApprovals;
+      },
+      ask: async (_action, summary) => {
+        const apply = 'Apply';
+        const decline = 'Decline';
+        const choice = await vscode.window.showInformationMessage(`Squad team: ${summary}`, apply, decline);
+        return choice === apply ? 'apply' : choice === decline ? 'decline' : undefined;
+      },
+      apply: action => this.applyTeamAction(action),
+      changed: () => this.postBoard(),
+      record: (action, ok, details, error) => void this.audit?.record('team', action, ok, details, error)
+    });
+    const tick = () => void team.sync().catch(() => undefined);
+    tick();
+    this.teamTimer = setInterval(tick, seconds * 1000);
+    this.teamTimer.unref?.();
+  }
+
+  private stopTeam(): void {
+    clearInterval(this.teamTimer);
+    this.team?.dispose();
+    this.team = undefined;
+  }
+
+  /** Runs a teammate's request that the owner accepted. Checked against the current state by TeamSync first. */
+  private async applyTeamAction(action: TeamAction): Promise<void> {
+    if (action.kind === 'approvePlan') {
+      await (await this.teamChat.approve(action.planId, undefined, approval().approver)).finished;
+      return;
+    }
+    if (action.kind === 'approveStage') {
+      const draft = this.teamChat.snapshot().workflow?.draft;
+      if (!draft) throw new Error('The stage has no draft.');
+      await this.teamChat.approveStage(action.workflowId, action.step, draft, undefined, { by: `team: ${action.by.name}` });
+      return;
+    }
+    const started = await this.teamChat.runStep(action.runId, undefined, undefined, action.answer);
+    void started.finished.catch(error => void vscode.window.showErrorMessage(error instanceof Error ? error.message : 'The step failed.'));
+  }
+
+  /** A teammate's card moved to Running, or its button pressed: asks for the answer or a confirmation, then sends the request. */
+  private async requestFromTeamCard(id: unknown): Promise<string> {
+    const card = this.team?.view().columns.flatMap(column => column.cards).find(item => item.id === id);
+    if (!this.team || !card) throw new Error('This task has changed. The board is up to date now.');
+    if (card.request === 'answer') {
+      const answer = await vscode.window.showInputBox({
+        title: `${card.owner}'s ${card.role} asks`, prompt: card.question, ignoreFocusOut: true,
+        validateInput: value => value.length > 2_000 ? 'At most 2,000 characters.' : undefined
+      });
+      if (!answer?.trim()) return 'No answer sent.';
+      return this.team.request({ card: card.id, answer });
+    }
+    if (card.request === 'approvePlan') {
+      const tasks = this.team.docOf(card.member)?.plan?.tasks.map(task => `${task.role}: ${task.brief}`).join('\n') ?? '';
+      const approve = 'Approve plan';
+      if (await vscode.window.showWarningMessage(`Approve ${card.owner}'s plan?`, {
+        modal: true, detail: `${tasks}\n\nThe tasks start on ${card.owner}'s machine once they accept your approval.`
+      }, approve) !== approve) return '';
+      return this.team.request({ card: card.id });
+    }
+    throw new Error(`Only ${card.owner} can move this task.`);
+  }
+
+  /** Shows a teammate's stage draft beside the board and sends the approval after a confirmation. */
+  private async approveTeamStage(member: unknown): Promise<string> {
+    const doc = typeof member === 'string' ? this.team?.docOf(member) : undefined;
+    const workflow = doc?.workflow;
+    if (!this.team || !doc || !workflow?.stage || !workflow.draft) throw new Error('This workflow has no draft waiting for approval.');
+    const document = await vscode.workspace.openTextDocument({ language: 'markdown', content: `# ${doc.member.name}: ${workflow.stage}\n\n${workflow.draft}\n` });
+    await vscode.window.showTextDocument(document, { preview: true, viewColumn: vscode.ViewColumn.Beside });
+    const approve = `Approve ${workflow.stage}`;
+    if (await vscode.window.showWarningMessage(`Approve ${workflow.stage} of ${doc.member.name}'s workflow?`, {
+      modal: true, detail: `You approve the draft shown beside the board. If ${doc.member.name} changes it before accepting, the approval is not used.`
+    }, approve) !== approve) return '';
+    return this.team.request({ member: doc.member.id });
   }
 
   /** Runs the Squad action a move on the board stands for, after checking it against the current state. */
@@ -978,6 +1139,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
   }
 
   async refresh(): Promise<void> {
+    this.team?.publishSoon();
     this.postBoard();
     const view = this.view;
     if (!view?.visible) return;

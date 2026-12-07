@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Squad Team Board</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE: engineering design note, exact and calm.
+   IDEA: a datasheet for one new subsystem: what moves where, over which wire.
+   PICTURE: two machines either side of one git branch, new parts in cobalt.
+   COLOUR and TYPE: cobalt strip, white, black, pale cobalt zones; Space Grotesk 600 + Inter.
+   LAYOUT: title strip, main figure, sequence figure, then tables sharing one grid. */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0a0d18);--ink:light-dark(#0b0d12,#e7eaf3);--mut:light-dark(#4a5263,#9aa3b8);--zone:light-dark(#eef2ff,#121a33);--line:light-dark(#d5dbea,#26304d);--co:light-dark(#1240e0,#7d9bff);--strip:#1240e0}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2{font-family:"Space Grotesk",Inter,sans-serif;font-weight:600;line-height:1.05;text-wrap:balance;margin:0}
+h1{font-size:clamp(32px,4.4vw,48px)}h2{font-size:22px;margin-bottom:10px}
+.strip{background:var(--strip);color:#fff;padding:clamp(24px,3.5vw,44px) max(5vw,16px)}
+.strip p{max-width:68ch;margin:12px 0 0;color:#dfe6ff}
+.band{padding:clamp(24px,3.5vw,48px) max(5vw,16px);max-width:1240px;margin:0 auto}
+figure{margin:0;background:var(--zone);border-radius:6px;padding:16px}
+figure svg{display:block;width:100%;height:auto}
+figcaption{font-size:14px;color:var(--mut);margin-top:10px;max-width:80ch}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:28px}
+table{border-collapse:collapse;width:100%;font-size:14px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;overflow-wrap:anywhere;background:var(--zone);padding:1px 4px;border-radius:3px}
+.new{color:var(--co);font-weight:600}
+ol,ul{padding-left:20px;margin:0}li{margin:4px 0}
+.note{font-size:14px;color:var(--mut)}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;font-weight:600}.stack td:empty{display:none}}
+</style><script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script></head>
+<body>
+<header class="strip">
+  <h1>Squad Team Board: bảng dùng chung qua một git branch, không cần server</h1>
+  <p>Mỗi người publish bảng của mình vào branch <code style="background:#0d2fa8;color:#fff">xdev-squad</code> của repo. Đồng nghiệp xem và gửi yêu cầu duyệt. Bước chạy vẫn chạy trên máy của người sở hữu run, sau khi người đó đồng ý. Đây là thiết kế đề xuất cho xDev AI 0.28.0.</p>
+</header>
+
+<section class="band">
+<figure>
+<svg viewBox="0 0 1060 470" role="img" aria-label="Máy A publish bảng của mình vào branch xdev-squad; máy B fetch, đọc bảng của A, rồi ghi yêu cầu duyệt vào actions/A; máy A fetch, hỏi owner và chạy trên máy A.">
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+<marker id="ac" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" style="fill:var(--co)"/></marker>
+</defs>
+<g font-family="Inter,sans-serif" font-size="13" fill="currentColor">
+<rect x="10" y="10" width="300" height="450" rx="6" fill="none" stroke="currentColor" stroke-opacity=".5"/>
+<text x="26" y="36" font-weight="600" font-size="15">Máy A · owner của run</text>
+<rect x="40" y="58" width="250" height="56" rx="4" fill="none" stroke="currentColor"/>
+<text x="165" y="82" text-anchor="middle" font-weight="600">SquadChat</text>
+<text x="165" y="100" text-anchor="middle" font-size="12">squad-state/&lt;key&gt;.json (local)</text>
+<rect x="40" y="160" width="250" height="56" rx="4" style="fill:var(--co);fill-opacity:.1;stroke:var(--co)" stroke-width="2"/>
+<text x="165" y="184" text-anchor="middle" font-weight="600" style="fill:var(--co)">TeamSync</text>
+<text x="165" y="202" text-anchor="middle" font-size="12">git plumbing, index tạm</text>
+<rect x="40" y="262" width="250" height="56" rx="4" fill="none" stroke="currentColor"/>
+<text x="165" y="286" text-anchor="middle" font-weight="600">Squad Board</text>
+<text x="165" y="304" text-anchor="middle" font-size="12">của tôi + <tspan style="fill:var(--co)">Team</tspan></text>
+<rect x="40" y="364" width="250" height="56" rx="4" fill="none" stroke="currentColor"/>
+<text x="165" y="388" text-anchor="middle" font-weight="600">Worktree + worker</text>
+<text x="165" y="406" text-anchor="middle" font-size="12">Claude Code / Codex, account của A</text>
+<line x1="140" y1="114" x2="140" y2="158" stroke="currentColor" marker-end="url(#a)"/>
+<text x="132" y="141" text-anchor="end" font-size="12">snapshot</text>
+<line x1="190" y1="158" x2="190" y2="116" style="stroke:var(--co)" stroke-width="2" marker-end="url(#ac)"/>
+<text x="198" y="141" font-size="12" style="fill:var(--co)">lệnh duyệt</text>
+<line x1="165" y1="216" x2="165" y2="260" stroke="currentColor" marker-end="url(#a)"/>
+<text x="175" y="242" font-size="12">bảng của team</text>
+<path d="M60 114 V136 H24 V392 H38" fill="none" stroke="currentColor" marker-end="url(#a)"/>
+<text x="40" y="444" font-size="12">chạy trên máy A</text>
+<rect x="410" y="70" width="240" height="330" rx="6" style="fill:var(--co);fill-opacity:.1;stroke:var(--co)" stroke-width="2"/>
+<text x="530" y="98" text-anchor="middle" font-weight="600" font-size="15" style="fill:var(--co)">origin · xdev-squad</text>
+<text x="530" y="116" text-anchor="middle" font-size="12">orphan branch, chỉ dữ liệu</text>
+<rect x="430" y="136" width="200" height="40" rx="3" style="fill:var(--bg)" stroke="currentColor"/>
+<text x="530" y="161" text-anchor="middle">members/A.json</text>
+<rect x="430" y="190" width="200" height="40" rx="3" style="fill:var(--bg)" stroke="currentColor"/>
+<text x="530" y="215" text-anchor="middle">members/B.json</text>
+<rect x="430" y="262" width="200" height="40" rx="3" style="fill:var(--bg)" stroke="currentColor"/>
+<text x="530" y="287" text-anchor="middle">actions/A/&lt;id&gt;.json</text>
+<text x="530" y="330" text-anchor="middle" font-size="12">mỗi file chỉ một người ghi</text>
+<text x="530" y="347" text-anchor="middle" font-size="12">→ push không xung đột</text>
+<text x="530" y="364" text-anchor="middle" font-size="12">bị từ chối: fetch, ghi lại (≤ 3 lần)</text>
+<rect x="750" y="10" width="300" height="450" rx="6" fill="none" stroke="currentColor" stroke-opacity=".5"/>
+<text x="766" y="36" font-weight="600" font-size="15">Máy B · đồng nghiệp</text>
+<rect x="770" y="160" width="250" height="56" rx="4" style="fill:var(--co);fill-opacity:.1;stroke:var(--co)" stroke-width="2"/>
+<text x="895" y="184" text-anchor="middle" font-weight="600" style="fill:var(--co)">TeamSync</text>
+<text x="895" y="202" text-anchor="middle" font-size="12">fetch mỗi 60 giây</text>
+<rect x="770" y="262" width="250" height="56" rx="4" fill="none" stroke="currentColor"/>
+<text x="895" y="286" text-anchor="middle" font-weight="600">Squad Board · Team</text>
+<text x="895" y="304" text-anchor="middle" font-size="12">thẻ của A: chỉ duyệt, trả lời</text>
+<line x1="895" y1="260" x2="895" y2="218" stroke="currentColor" marker-end="url(#a)"/>
+<text x="905" y="244" font-size="12">kéo thẻ = yêu cầu</text>
+<line x1="290" y1="174" x2="428" y2="156" style="stroke:var(--co)" stroke-width="2" marker-end="url(#ac)"/>
+<text x="318" y="128" font-size="12" style="fill:var(--co)">① push bảng</text>
+<text x="318" y="143" font-size="12" style="fill:var(--co)">5s sau thay đổi</text>
+<line x1="632" y1="156" x2="768" y2="174" stroke="currentColor" marker-end="url(#a)"/>
+<text x="658" y="128" font-size="12">② fetch,</text>
+<text x="658" y="143" font-size="12">đọc bảng A</text>
+<line x1="768" y1="202" x2="632" y2="280" style="stroke:var(--co)" stroke-width="2" marker-end="url(#ac)"/>
+<text x="700" y="278" font-size="12" style="fill:var(--co)">③ push</text>
+<text x="700" y="293" font-size="12" style="fill:var(--co)">yêu cầu</text>
+<line x1="428" y1="286" x2="292" y2="202" stroke="currentColor" marker-end="url(#a)"/>
+<text x="318" y="290" font-size="12">④ fetch,</text>
+<text x="318" y="305" font-size="12">hỏi owner A</text>
+</g>
+</svg>
+<figcaption>Phần mới tô màu xanh. Bảng chỉ đi qua git. Bước chạy (worktree, worker, account) không bao giờ rời máy A: đồng nghiệp chỉ gửi yêu cầu, còn máy A kiểm tra lại với trạng thái hiện tại rồi mới hỏi owner.</figcaption>
+</figure>
+</section>
+
+<section class="band grid">
+<div>
+<h2>Luồng duyệt plan từ máy B</h2>
+<ol>
+<li>B kéo thẻ plan của A sang <b>Running</b>. Board ghi <code>actions/A/&lt;id&gt;.json</code> gồm <code>{kind:"approvePlan", planId, by:B}</code>, rồi push.</li>
+<li>TeamSync của A fetch (60 giây một lần, hoặc khi mở board) và thấy yêu cầu chưa xử lý.</li>
+<li>A kiểm tra yêu cầu: plan còn chờ không, id có khớp không. Nếu không khớp thì đánh dấu <i>stale</i>.</li>
+<li>Theo <code>xdevAi.squad.team.teammateApprovals</code>: <b>ask</b> (mặc định) thì hiện thông báo "B duyệt plan … · Áp dụng / Từ chối"; <b>apply</b> thì chạy luôn.</li>
+<li>A gọi <code>approve(planId, by:"B")</code>, ghi audit log, rồi đưa id vào <code>handled</code> trong <code>members/A.json</code>.</li>
+<li>B thấy kết quả ở lần fetch sau: thẻ sang Running, yêu cầu ghi là đã áp dụng hoặc bị từ chối.</li>
+</ol>
+</div>
+<div>
+<h2>Yêu cầu đồng nghiệp gửi được</h2>
+<table class="stack">
+<thead><tr><th>Thao tác trên board của B</th><th>Action</th><th>A thực hiện</th></tr></thead>
+<tbody>
+<tr><td>Kéo plan của A sang Running</td><td><code>approvePlan</code></td><td><code>approve(planId)</code></td></tr>
+<tr><td>Nút "Duyệt &lt;stage&gt;" trên workflow của A</td><td><code>approveStage</code></td><td><code>approveStage(id, step, draft)</code>, chỉ khi draft không đổi</td></tr>
+<tr><td>Kéo thẻ blocked có câu hỏi sang Running</td><td><code>answer</code></td><td><code>runStep(runId, , , text)</code></td></tr>
+<tr><td>Mọi thao tác khác</td><td>—</td><td>Không gửi được: chỉ xem</td></tr>
+</tbody></table>
+</div>
+</section>
+
+<section class="band grid">
+<div>
+<h2>Dữ liệu trên branch</h2>
+<table class="stack">
+<thead><tr><th>File</th><th>Người ghi</th><th>Nội dung</th></tr></thead>
+<tbody>
+<tr><td><code>members/&lt;id&gt;.json</code></td><td>Chính member đó</td><td>Tên hiển thị, thời điểm cập nhật, workflow (stage, issue, có draft không), plan chờ duyệt, các run (role, dòng đầu của brief, trạng thái, câu hỏi), <code>handled</code></td></tr>
+<tr><td><code>actions/&lt;owner&gt;/&lt;id&gt;.json</code></td><td>Đồng nghiệp</td><td>kind, id đích, người gửi, thời điểm, câu trả lời (tối đa 2.000 ký tự)</td></tr>
+</tbody></table>
+<p class="note"><code>&lt;id&gt;</code> = 12 ký tự hex của sha256 email git, nên email không bị đưa lên repo. Không publish prompt, transcript, diff, tên profile hay account.</p>
+</div>
+<div>
+<h2>Cài đặt</h2>
+<table class="stack">
+<thead><tr><th>Setting</th><th>Mặc định</th></tr></thead>
+<tbody>
+<tr><td><code>xdevAi.squad.team.enabled</code></td><td>false: phải bật thì mới publish</td></tr>
+<tr><td><code>xdevAi.squad.team.remote</code> · <code>.branch</code></td><td>origin · xdev-squad</td></tr>
+<tr><td><code>xdevAi.squad.team.syncSeconds</code></td><td>60 (tối thiểu 15)</td></tr>
+<tr><td><code>xdevAi.squad.team.teammateApprovals</code></td><td>ask · apply · ignore</td></tr>
+</tbody></table>
+</div>
+</section>
+
+<section class="band">
+<h2>GitHub, GitLab hay git server riêng: cùng một cách</h2>
+<table class="stack">
+<thead><tr><th>Yêu cầu</th><th>GitLab</th><th>GitHub</th></tr></thead>
+<tbody>
+<tr><td>Đọc, ghi branch</td><td><code>git fetch</code> và <code>git push</code> qua SSH hoặc HTTPS, dùng credential sẵn có trên máy</td><td>Giống GitLab</td></tr>
+<tr><td>Quyền</td><td>Reporter chỉ xem được. Developer gửi được yêu cầu và publish được bảng của mình</td><td>Read chỉ xem được. Write làm được cả hai</td></tr>
+<tr><td>Bảo vệ branch</td><td><code>xdev-squad</code> không được trùng rule protected branch chặn Developer, ví dụ wildcard <code>*</code></td><td>Branch protection hoặc ruleset khớp <code>xdev-squad</code> phải cho member push</td></tr>
+<tr><td>Pipeline</td><td>Commit có <code>[skip ci]</code> nên không chạy pipeline</td><td>Giống GitLab, với Actions</td></tr>
+<tr><td>Push rules (Premium)</td><td><span class="new">[Unverified]</span> Rule ký commit hoặc regex message vẫn áp dụng cho commit này. Commit đứng tên <code>git user.name</code> và <code>user.email</code> của chính member</td><td>Ruleset yêu cầu ký commit cũng áp dụng</td></tr>
+</tbody></table>
+<p class="note">Không cần API, token riêng hay server. Muốn realtime hoặc dashboard web cho cả team thì sau này có thể thêm service đọc branch này, ví dụ trên xDev cloud.</p>
+</section>
+
+<section class="band grid">
+<div>
+<h2>An toàn</h2>
+<ul>
+<li>Nội dung từ đồng nghiệp là dữ liệu không tin cậy: kiểm tra schema, cắt độ dài, bỏ file lỗi, hiển thị bằng <code>textContent</code>.</li>
+<li>Câu trả lời của đồng nghiệp sẽ đi vào prompt của worker. Vì vậy mặc định <b>ask</b>: owner phải đọc câu trả lời trước.</li>
+<li>Quyền đọc và ghi branch chính là quyền trên repo. Ai push được vào repo thì gửi được yêu cầu. <span class="new">[Inference]</span> Với repo public, cả bảng sẽ lộ ra ngoài. Cần cảnh báo khi bật tính năng.</li>
+<li>Không chạm working tree của người dùng: dùng index tạm, <code>commit-tree</code> và push thẳng vào ref.</li>
+</ul>
+</div>
+<div>
+<h2>Test trong lúc phát triển</h2>
+<ul>
+<li><code>test/team-board.test.cjs</code>: tạo snapshot, kiểm tra dữ liệu không tin cậy, gộp bảng team, kiểm tra action stale.</li>
+<li><code>test/team-git.test.cjs</code>: git thật, với một bare repo và hai clone: publish, đọc chéo, ghi action đồng thời, retry khi bị từ chối push, working tree không bị đụng.</li>
+<li>e2e <code>suite-sdlc</code>: bật team, kiểm tra branch có <code>members/</code>.</li>
+<li>Mỗi bước: <code>npm test</code>, xong chạy <code>npm run test:host</code>.</li>
+</ul>
+</div>
+</section>
+</body>
+</html>

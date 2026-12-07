@@ -124,6 +124,43 @@ Run **xDev AI: Open Squad Board**, or click the board button on the Squad view. 
 
 Columns that a task cannot move to are not drop targets, and the board says why. Stopping, skipping, and finishing ask first. **Open in Squad** shows the run in **Chat → Worker runs**.
 
+### Share the Squad Board with your team
+
+Set `xdevAi.squad.team.enabled` to `true`. The first time, xDev AI asks before it shares anything. Each member's board is then kept on the branch `xdev-squad` of the repository's `origin` remote. No server is needed: the branch works on any git host the members can push to, such as GitHub, GitLab, or a self-hosted server.
+
+- **What is shared:** run titles, the first line of each task, step status, workers' questions, the pending plan, and the draft of the SDLC stage waiting for approval.
+- **What is not shared:** prompts, transcripts, diffs, profiles, and accounts.
+- **How members are identified:** by a hash of their git email.
+
+The **Team** section of the Squad Board shows teammates' tasks in the same columns. On a teammate's board you can do three things:
+
+| On a teammate's board | What runs on their machine |
+| --- | --- |
+| Move a planned task to **Running** (**Approve plan**) | Approves their plan |
+| Move a blocked step to **Running** (**Answer…**) | Continues the step with your answer |
+| **Review and approve &lt;stage&gt;…** | Approves the stage draft you read, if it has not changed since |
+
+Each request is checked against the owner's current board. By default the owner is asked before it runs. To change this, set `xdevAi.squad.team.teammateApprovals`:
+
+- `ask` (default): ask the owner before running a teammate's request.
+- `apply`: run the request without asking.
+- `ignore`: leave teammates' requests unanswered.
+
+Requests and their results are written to the audit log.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `xdevAi.squad.team.remote` | `origin` | The remote that holds the branch |
+| `xdevAi.squad.team.branch` | `xdev-squad` | Data files only, with their own history; commits say `[skip ci]` |
+| `xdevAi.squad.team.syncSeconds` | `60` | How often teammates' boards are fetched; your own changes are published about 5 seconds after they happen |
+
+The branch must accept pushes from members:
+
+- **GitLab:** a member needs the Developer role, and `xdev-squad` must not match a protected-branch rule that blocks Developers. Push rules such as signed commits or a commit message pattern also apply to these commits.
+- **GitHub:** a branch protection rule or ruleset that matches `xdev-squad` must allow members to push.
+
+xDev AI never touches your working tree, index, or current branch when it reads or writes the team branch.
+
 ### Run an AI SDLC workflow
 
 ![The Workflow tab at the Verify stage: two checks passed, ready to approve](docs/images/sdlc-workflow.png)

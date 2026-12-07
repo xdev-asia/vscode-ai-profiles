@@ -62,7 +62,7 @@ export type KanbanAction =
 
 const short = (text: string, length: number) => text.length > length ? `${text.slice(0, length - 1)}…` : text;
 
-function stepColumn(run: RunRecord, status: StepStatus, current: boolean, busy: boolean): KanbanColumn {
+export function stepColumn(run: RunRecord, status: StepStatus, current: boolean, busy: boolean): KanbanColumn {
   if (run.status !== 'active') return 'done';
   if (status === 'running' || status === 'terminal' || (busy && current)) return 'running';
   if (status === 'blocked' || status === 'failed') return 'blocked';
@@ -180,6 +180,22 @@ export function kanbanPage({ cspSource, nonce, script, style }: { cspSource: str
       <ol class="cards" data-cards="${id}"></ol>
     </section>`).join('')}
   </main>
+  <section id="team" class="team" aria-labelledby="team-title">
+    <header class="top team-head">
+      <h1 id="team-title">Team</h1>
+      <p id="team-status" class="subtle" role="status" aria-live="polite"></p>
+      <button id="team-sync" class="link" type="button" hidden>Sync now</button>
+      <button id="team-settings" class="link" type="button">Team settings</button>
+    </header>
+    <p id="team-off" class="subtle">Share this board with your team through a branch of this repository: turn on <code>xdevAi.squad.team.enabled</code>. Teammates see your tasks and can approve your plan or a stage, or answer a question; each request runs on your machine after you accept it.</p>
+    <ul id="team-members" class="members"></ul>
+    <div id="team-board" class="board team-board" hidden>${kanbanColumns.map(({ id, title }) => `
+      <section class="column" data-team-column="${id}" aria-label="Team: ${title}">
+        <h2>${title} <span class="count" data-team-count="${id}">0</span></h2>
+        <ol class="cards" data-team-cards="${id}"></ol>
+      </section>`).join('')}
+    </div>
+  </section>
   <script nonce="${nonce}" src="${script}"></script>
 </body>
 </html>`;

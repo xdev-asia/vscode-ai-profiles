@@ -1,7 +1,7 @@
 import { appendFile, mkdir, rename, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
-export type AuditSource = 'mcp' | 'user';
+export type AuditSource = 'mcp' | 'user' | 'team';
 
 export interface AuditEntry {
   at: string;

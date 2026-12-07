@@ -2,7 +2,7 @@
   "name": "xdev-ai",
   "displayName": "xDev AI: SDLC Platform",
   "description": "Go from an issue to a released change with AI agents: requirements, plan, build on git worktrees, verify, and release, with approval at each step. Also manages Claude Code, Codex, and Gemini CLI accounts.",
-  "version": "0.27.0",
+  "version": "0.28.0",
   "publisher": "xdev-asia",
   "icon": "media/icon.png",
   "private": true,
@@ -731,6 +731,38 @@
           "default": 128000,
           "minimum": 1000,
           "markdownDescription": "Input token limit that xDev AI reports to the built-in chat for every API profile it lists as a model. Lower it when a profile's model has a smaller context window."
+        },
+        "xdevAi.squad.team.enabled": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Share this workspace's Squad board with your team on a branch of its git repository (`#xdevAi.squad.team.branch#`). Teammates see your tasks and can ask you to approve your plan or a workflow stage, or to answer a worker's question. Works with any git host you can push to, such as GitHub or GitLab. Prompts, transcripts, diffs, and accounts are not shared."
+        },
+        "xdevAi.squad.team.remote": {
+          "type": "string",
+          "default": "origin",
+          "description": "The git remote that holds the team branch."
+        },
+        "xdevAi.squad.team.branch": {
+          "type": "string",
+          "default": "xdev-squad",
+          "markdownDescription": "The branch that holds the team board. It has its own history with data files only; its commits say `[skip ci]`. The branch must not be protected against pushes from team members."
+        },
+        "xdevAi.squad.team.syncSeconds": {
+          "type": "number",
+          "default": 60,
+          "minimum": 15,
+          "description": "How often the team board is fetched, in seconds. Your own changes are published a few seconds after they happen."
+        },
+        "xdevAi.squad.team.teammateApprovals": {
+          "type": "string",
+          "enum": ["ask", "apply", "ignore"],
+          "enumDescriptions": [
+            "Ask before running a teammate's approval or answer on this machine.",
+            "Run a teammate's approval or answer without asking, once it still fits your board.",
+            "Leave teammates' requests unanswered."
+          ],
+          "default": "ask",
+          "description": "What to do when a teammate approves your plan or a stage, or answers a question on your board."
         },
         "xdevAi.squad.approver": {
           "type": "string",
