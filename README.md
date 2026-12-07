@@ -2,6 +2,8 @@
 
 An AI SDLC platform in VS Code. It takes a change from a GitHub or GitLab issue to a released branch: **Requirements → Design → Plan → Build → Verify → Release**. Claude Code and Codex agents build on git worktrees, quality-gate commands verify the result, and you approve each stage. A report traces each requirement to its tasks, commits, and checks. See [Run an AI SDLC workflow](#run-an-ai-sdlc-workflow).
 
+![The Squad Board: tasks of an SDLC workflow in Backlog, Running, Blocked, Review, and Done](docs/images/squad-board.png)
+
 It also manages Claude Code, Codex, and Gemini CLI accounts, chats with AI providers, and coordinates tasks across API profiles. The extension ID (`xdev-asia.xdev-ai`), commands, and `xdevAi.*` settings are unchanged.
 
 ## Installation
@@ -92,7 +94,39 @@ Both interfaces use the same workspace profiles, pending plan, and Squad context
 
 VS Code manages the chat session's agent harness and model picker. To change the native harness, start a new chat and choose a session target. xDev terminal profiles open in their own terminals. Use the API profiles assigned under **Roles** for xDev Squad tool calls in a Copilot session. [VS Code agent harnesses](https://code.visualstudio.com/docs/agents/run/agent-harnesses)
 
+### Ask Squad with @xdev in the Chat view
+
+In VS Code's **Chat** view, write to `@xdev`. A message goes to Squad's Lead; its reply and the plan it proposes appear in the chat with **Approve plan** and **Open Squad Board** buttons. **Approve plan** asks first, then makes the plan's tasks runs; no step starts until you run it.
+
+| Command | What it does |
+| --- | --- |
+| `/status` | The SDLC stage, the pending plan, the Squad Board counts, and steps waiting for an answer |
+| `/start #12`, `/start owner/repo#12`, `/start <issue URL>`, `/start <brief>` | Starts an SDLC workflow |
+| `/draft` | Does the current stage's work with its role: a draft, Lead's plan, or the checks |
+| `/report` | The SDLC report |
+| `/board` | Opens the Squad Board |
+
+`@xdev` needs an extension that provides VS Code's Chat view, such as GitHub Copilot Chat. **xDev AI: Approve Squad Plan** approves the pending plan from the Command Palette too.
+
+### Move tasks on the Squad Board
+
+Run **xDev AI: Open Squad Board**, or click the board button on the Squad view. The board shows the tasks of the plan waiting for approval and the steps of every run in **Backlog → Running → Blocked → Review → Done**. Drag a task to another column, or use its move link:
+
+| Move | Squad action |
+| --- | --- |
+| A planned task to **Running** | Approves the plan; its tasks become runs |
+| A run's next step to **Running** | Starts the step |
+| A blocked step to **Running** | Asks for the answer and continues the worker's session |
+| A failed step to **Running** | Runs it again |
+| A working step to **Backlog** | Stops it |
+| A run's next step to **Done** | Skips it |
+| A reviewed step to **Done** | Finishes the run and commits its worktree; remaining steps are skipped |
+
+Columns that a task cannot move to are not drop targets, and the board says why. Stopping, skipping, and finishing ask first. **Open in Squad** shows the run in **Chat → Worker runs**.
+
 ### Run an AI SDLC workflow
+
+![The Workflow tab at the Verify stage: two checks passed, ready to approve](docs/images/sdlc-workflow.png)
 
 A workflow takes one change from requirements to a release commit: **Requirements → Design → Plan → Build → Verify → Release**. Plan, Build, Verify, and Release do real work in Squad: a Squad plan, worker runs on a git worktree, check commands, and a commit of the release notes. They do not stop at text.
 

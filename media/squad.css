@@ -65,9 +65,10 @@ h2 { font-size: 14px; font-weight: 600; }
 .workspace-list, .workflow-stages { list-style: none; margin: 0; padding: 0; }
 .workspace-list li { padding-block: 6px; border-block-end: 1px solid var(--border); }
 .workspace-list:empty { display: none; }
-.workflow-stages { display: grid; grid-template-columns: repeat(auto-fit, minmax(76px, 1fr)); gap: 6px; }
-.workflow-stages li { display: grid; gap: 2px; padding: 6px 8px; border: 1px solid var(--border); border-block-start: 3px solid var(--border); border-radius: 4px; }
+.workflow-stages { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: 6px; }
+.workflow-stages li { display: grid; gap: 2px; min-width: 0; padding: 6px 8px; border: 1px solid var(--border); border-block-start: 3px solid var(--border); border-radius: 4px; }
 .workflow-stages small { color: var(--muted); }
+.workflow-stages li > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .workflow-stages li[aria-current="step"] { border-block-start-color: var(--accent); }
 .workflow-stages li.approved { border-block-start-color: var(--vscode-testing-iconPassed, var(--accent)); }
 .preserve-lines { white-space: pre-wrap; overflow-wrap: anywhere; margin-block-start: 6px; }
