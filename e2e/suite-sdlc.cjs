@@ -108,6 +108,77 @@ exports.run = async () => {
     return tab.label;
   });
 
+  await step('the Squad Board is shared on the team branch, and a teammate\'s approval runs here after the owner accepts it', async () => {
+    const root = process.env.XDEV_E2E_ROOT;
+    const { TeamBranch, gitIn } = require(join(root, 'dist', 'team-git.js'));
+    const { TeamSync } = require(join(root, 'dist', 'team-sync.js'));
+    const { memberId } = require(join(root, 'dist', 'team-board.js'));
+    const folder = vscode.workspace.workspaceFolders[0].uri.fsPath;
+    const remote = process.env.XDEV_E2E_REMOTE;
+    const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+    const before = git(folder, 'status', '--porcelain');
+    // The owner's answers to the two questions sharing asks: consent to share, and accepting the teammate's request.
+    const asked = [];
+    const { showWarningMessage, showInformationMessage } = vscode.window;
+    vscode.window.showWarningMessage = (message, ...rest) => {
+      if (/^Share your Squad board/.test(message)) { asked.push(message); return Promise.resolve('Share the board'); }
+      return showWarningMessage.call(vscode.window, message, ...rest);
+    };
+    vscode.window.showInformationMessage = (message, ...rest) => {
+      if (/^Squad team: /.test(message)) { asked.push(message); return Promise.resolve('Apply'); }
+      return showInformationMessage.call(vscode.window, message, ...rest);
+    };
+    const { client: session, call } = await client();
+    try {
+      const config = vscode.workspace.getConfiguration('xdevAi.squad.team');
+      await config.update('syncSeconds', 15, vscode.ConfigurationTarget.Global);
+      await config.update('enabled', true, vscode.ConfigurationTarget.Global);
+      const owner = memberId('e2e@example.invalid');
+      await until(() => { try { return git(remote, 'ls-tree', '--name-only', '-r', 'xdev-squad', 'members/'); } catch { return ''; } }, 30_000, 'The owner\'s board on the branch');
+      if (!asked.some(message => /^Share your Squad board on branch "xdev-squad"/.test(message))) throw new Error(`not asked before sharing: ${JSON.stringify(asked)}`);
+
+      // The owner has a plan waiting; it reaches the branch with the next publish.
+      const { plan } = await call('xdev_squad_submit_plan', { request: 'Team trial', summary: 'One task', tasks: [{ role: 'Implement', brief: 'Create TEAM.md.', account }] });
+
+      // A teammate on another clone of the same remote.
+      const kimDir = join(process.env.XDEV_E2E_WORK, 'kim');
+      execFileSync('git', ['clone', '-q', remote, kimDir]);
+      const noop = () => undefined;
+      const kim = new TeamSync(new TeamBranch(gitIn(kimDir), join(process.env.XDEV_E2E_WORK, 'kim.index')), {
+        member: async () => ({ id: memberId('kim@example.invalid'), name: 'Kim' }), source: () => ({ runs: [], busyRuns: [] }),
+        approvals: () => 'ask', ask: async () => undefined, apply: async () => undefined, changed: noop, record: noop
+      }, 10);
+      execFileSync('git', ['config', 'user.email', 'kim@example.invalid'], { cwd: kimDir });
+      execFileSync('git', ['config', 'user.name', 'Kim'], { cwd: kimDir });
+      const card = await until(async () => {
+        await kim.sync();
+        return kim.view().columns.find(column => column.id === 'backlog').cards.find(item => item.request === 'approvePlan' && item.id.includes(plan.id));
+      }, 40_000, 'The owner\'s plan on Kim\'s board');
+      const ownerView = kim.view().members.find(member => member.id === owner);
+      if (ownerView?.name !== 'xDev e2e' || ownerView.workflow?.stage !== null) throw new Error(`owner: ${JSON.stringify(ownerView)}`);
+      await kim.request({ card: card.id });
+
+      // The owner's next sync asks, the stubbed answer applies it, and the plan becomes a run on the owner's machine.
+      await until(async () => !(await call('xdev_squad_status')).pendingPlan, 60_000, 'The owner applying Kim\'s approval');
+      if (!asked.some(message => /^Squad team: Kim approves your plan \(1 task\)/.test(message))) throw new Error(`not asked about the request: ${JSON.stringify(asked)}`);
+      const handled = await until(async () => {
+        await kim.sync();
+        return kim.docOf(owner)?.handled.find(item => item.result === 'applied');
+      }, 40_000, 'The result on Kim\'s board');
+      if (kim.view().members[0].requested !== 0) throw new Error('the request is still waiting');
+      if (git(remote, 'ls-tree', '-r', '--name-only', 'xdev-squad', 'actions/')) throw new Error('the request file was not removed');
+      const after = git(folder, 'status', '--porcelain');
+      if (after !== before) throw new Error(`the working tree changed:\n${before}\n→\n${after}`);
+      if (git(folder, 'branch', '--show-current') !== 'main') throw new Error('the checkout moved off main');
+      return `${git(remote, 'rev-list', '--count', 'xdev-squad')} commits on xdev-squad; Kim's approval ${handled.result}`;
+    } finally {
+      vscode.window.showWarningMessage = showWarningMessage;
+      vscode.window.showInformationMessage = showInformationMessage;
+      await vscode.workspace.getConfiguration('xdevAi.squad.team').update('enabled', undefined, vscode.ConfigurationTarget.Global);
+      await session.close();
+    }
+  });
+
   terminal?.dispose();
   finish();
 };

@@ -29,7 +29,16 @@ for (const key of Object.keys(process.env)) if (/^(VSCODE_|ELECTRON_|CLAUDE|ANTH
   writeFileSync(join(folder, 'README.md'), '# Trial\n');
   writeFileSync(join(folder, '.mcp.json'), JSON.stringify({ mcpServers: { docs: { type: 'http', url: 'https://mcp.example.com/mcp' } } }, null, 2));
   git('add', '.');
-  git('-c', 'user.name=xDev e2e', '-c', 'user.email=e2e@example.invalid', 'commit', '-m', 'Initial commit');
+  git('config', 'user.name', 'xDev e2e');
+  git('config', 'user.email', 'e2e@example.invalid');
+  git('commit', '-m', 'Initial commit');
+  // The SDLC suite shares its Squad Board with a teammate through a branch of this remote.
+  const remote = join(work, 'remote.git');
+  if (sdlc) {
+    execFileSync('git', ['init', '--bare', '-b', 'main', remote], { stdio: 'ignore' });
+    git('remote', 'add', 'origin', remote);
+    git('push', '-q', 'origin', 'main');
+  }
 
   // Stands in for Claude Code (fake-claude.cjs), so the suite needs no AI account: terminals open, and headless
   // steps create the file their task names.
@@ -77,7 +86,7 @@ for (const key of Object.keys(process.env)) if (/^(VSCODE_|ELECTRON_|CLAUDE|ANTH
       extensionTestsEnv: {
         XDEV_E2E_ROOT: root, XDEV_E2E_ACCOUNT: terminalProfileId(profile),
         ...(busy ? { XDEV_E2E_BUSY_PORT: String(busyPort) } : {}),
-        ...(sdlc ? { XDEV_E2E_GH_LOG: ghLog } : {})
+        ...(sdlc ? { XDEV_E2E_GH_LOG: ghLog, XDEV_E2E_REMOTE: remote, XDEV_E2E_WORK: work } : {})
       }
     });
   } catch (error) {
