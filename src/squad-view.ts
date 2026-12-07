@@ -1032,7 +1032,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
 
   /**
    * Asks once per combination of settings and accounts before Squad moves worker steps between two or more Claude
-   * Code accounts, as Anthropic's terms limit pooling and sharing. "Turn off" puts both settings back to their defaults.
+   * Code or Codex accounts, as Anthropic's and OpenAI's terms limit pooling and sharing. "Turn off" puts both settings back to their defaults.
    */
   async checkPoolTerms(): Promise<void> {
     if (this.poolTermsAsking) return;
