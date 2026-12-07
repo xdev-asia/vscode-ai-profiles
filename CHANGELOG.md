@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.28.0 - 2026-12-07
+
+### Added
+
+- **A Squad Board shared with your team, without a server.** Turn on `xdevAi.squad.team.enabled`. Each member's board is kept on the `xdev-squad` branch of the repository and shown in the **Team** section of the Squad Board. It works on any git host, including GitHub, GitLab, and self-hosted servers.
+  - **Teammates can:** approve your plan, approve an SDLC stage draft they have read, or answer a worker's question.
+  - **Each request:** is checked against your current board and runs on your machine. You are asked first, depending on `xdevAi.squad.team.teammateApprovals`. Requests and their results are written to the audit log.
+  - **Not shared:** prompts, transcripts, diffs, and accounts.
+
 ## 0.27.0 - 2026-12-07
 
 ### Added

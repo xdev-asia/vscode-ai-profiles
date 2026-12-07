@@ -21,7 +21,9 @@ test('a rejected Copilot tool registration leaves Squad commands available', asy
       onDidChangeWindowState() { return disposable; }
     },
     workspace: {
-      onDidChangeConfiguration() { return disposable; }
+      onDidChangeConfiguration() { return disposable; },
+      onDidGrantWorkspaceTrust() { return disposable; },
+      getConfiguration() { return { get: (_key, fallback) => fallback, inspect: () => undefined }; }
     },
     lm: {
       registerTool(name) {

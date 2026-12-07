@@ -128,3 +128,51 @@ test('the board page shows the cards, and a drop or a move button asks the exten
   assert.equal($('#status').textContent, 'This task has changed.');
   assert.ok($('#status').classList.contains('error'));
 });
+
+test('the Team section explains how to turn it on, then shows teammates\' cards and sends only their requests', () => {
+  const { window, sent, post, $, $$ } = mount();
+  const { memberId, teamBoard, teamDoc } = require('../dist/team-board.js');
+  const empty = kanbanBoard({ busyRuns: [], runs: [] });
+  post({ type: 'board', board: empty });
+  assert.equal($('#team-off').hidden, false);
+  assert.equal($('#team-board').hidden, true);
+  $('#team-settings').click();
+  assert.deepEqual(sent.at(-1), { type: 'teamSettings' });
+
+  const alex = { id: memberId('alex@example.com'), name: 'Alex <b>' };
+  const doc = teamDoc({
+    busyRuns: [], plan: { id: 'p1', jobs: [{ role: 'Tests', brief: 'Write tests', profile: 'p' }] },
+    runs: [run('r1', [step('Implement', 'done'), step('Review', 'blocked', { question: 'Which port?' })])],
+    workflow: { id: 'w', brief: '', approved: ['req'], version: 2, draft: 'Design' }
+  }, alex, [], Date.now());
+  post({ type: 'board', board: empty, team: { ...teamBoard([doc], 'me'), me: 'Kim', synced: Date.now() } });
+  assert.equal($('#team-off').hidden, true);
+  assert.match($('#team-status').textContent, /You are Kim · synced just now/);
+  assert.match($('#team-members').textContent, /Alex <b> · updated just now · SDLC: Design/);
+  assert.equal($$('#team-members b').length, 0, 'names are text, not markup');
+  assert.equal($('[data-team-count="backlog"]').textContent, '1');
+  assert.match($('[data-team-cards="review"]').textContent, /Implement.*Alex <b>/);
+  assert.equal($('[data-team-cards="review"] button'), null, 'a teammate\'s finished step cannot be moved');
+
+  $('[data-team-cards="blocked"] button').click();
+  assert.deepEqual(sent.at(-1), { type: 'teamRequest', id: `team:${alex.id}:step:r1:1` });
+  $('[data-stage]').click();
+  assert.deepEqual(sent.at(-1), { type: 'teamStage', member: alex.id });
+
+  const transfer = new Map();
+  const start = new window.Event('dragstart', { bubbles: true });
+  start.dataTransfer = { setData: (type, value) => transfer.set(type, value), getData: type => transfer.get(type) ?? '' };
+  $('[data-team-cards="backlog"] .card').dispatchEvent(start);
+  const drop = new window.Event('drop', { bubbles: true, cancelable: true });
+  drop.dataTransfer = start.dataTransfer;
+  $('[data-team-column="running"] h2').dispatchEvent(drop);
+  assert.deepEqual(sent.at(-1), { type: 'teamRequest', id: `team:${alex.id}:plan:p1:0` });
+  const count = sent.length;
+  $('[data-column="running"] h2').dispatchEvent(drop);
+  assert.equal(sent.length, count, 'a teammate\'s card cannot land on my own board');
+
+  post({ type: 'board', board: empty, team: { ...teamBoard([], 'me'), error: 'Permission denied (publickey).' } });
+  assert.match($('#team-status').textContent, /Sync failed: Permission denied/);
+  $('#team-sync').click();
+  assert.deepEqual(sent.at(-1), { type: 'teamSync' });
+});
