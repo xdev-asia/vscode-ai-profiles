@@ -39,7 +39,27 @@ export class TeamSync {
   private synced?: number;
   private error?: string;
   private running: Promise<void> = Promise.resolve();
-  private asking = new Set<string>();
+  /** Requests the owner is being asked about, by id, so they can also be answered elsewhere (MCP). */
+  private asking = new Map<string, { action: TeamAction; summary: string }>();
+
+  /** Teammates' requests waiting for the owner's answer. */
+  waiting(): { id: string; kind: TeamAction['kind']; from: string; summary: string; at: number }[] {
+    return [...this.asking.values()].map(({ action, summary }) => ({ id: action.id, kind: action.kind, from: action.by.name, summary, at: action.at }));
+  }
+
+  /**
+   * Answers a waiting request from somewhere other than the question in VS Code, runs the sync that handles it, and
+   * returns what happened: applied, declined, stale, or failed. A later answer to the VS Code question is ignored.
+   */
+  async answer(id: string, choice: 'apply' | 'decline'): Promise<{ result: TeamResult; note?: string }> {
+    if (!this.asking.has(id)) throw new Error('This request is not waiting any more. List the requests again.');
+    this.asking.delete(id);
+    this.decided.set(id, choice);
+    await this.sync();
+    const handled = this.handled?.find(item => item.id === id);
+    if (!handled) throw new Error('The request was not handled. It may have been withdrawn; list the requests again.');
+    return { result: handled.result, ...(handled.note ? { note: handled.note } : {}) };
+  }
   private publishTimer?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly branch: TeamBranch, private readonly host: TeamSyncHost, private readonly publishDelayMs = 5_000) {}
@@ -142,6 +162,8 @@ export class TeamSync {
     if (mine) this.published ||= teamDocKey(mine);
     this.sent = actions.filter(action => action.by.id === this.me!.id);
     this.inbox = actions.filter(action => action.owner === this.me!.id);
+    // A request the teammate withdrew is not waiting any more.
+    for (const id of this.asking.keys()) if (!this.inbox.some(action => action.id === id)) this.asking.delete(id);
   }
 
   private inbox: TeamAction[] = [];
@@ -149,7 +171,10 @@ export class TeamSync {
   /** Handles requests to this member; returns the ones that are done with, so their files are removed. */
   private async handle(): Promise<TeamAction[]> {
     const mode = this.host.approvals();
-    if (mode === 'ignore') return [];
+    if (mode === 'ignore') {
+      this.asking.clear();
+      return [];
+    }
     const done: TeamAction[] = [];
     for (const action of pendingTeamActions(this.inbox, this.handled ?? [])) {
       const check = checkTeamAction(action, this.host.source());
@@ -162,10 +187,11 @@ export class TeamSync {
         const answer = mode === 'apply' ? 'apply' : this.decided.get(action.id);
         if (!answer) {
           if (!this.asking.has(action.id)) {
-            this.asking.add(action.id);
+            this.asking.set(action.id, { action, summary: check.summary });
             // Asked without holding up the sync; the choice is handled by the sync it starts.
             void this.host.ask(action, check.summary).then(choice => {
-              this.asking.delete(action.id);
+              // Answered elsewhere already, or no longer waiting.
+              if (!this.asking.delete(action.id)) return;
               if (choice) {
                 this.decided.set(action.id, choice);
                 void this.sync().catch(() => undefined);
@@ -177,6 +203,7 @@ export class TeamSync {
         ({ result, note } = await this.run(action, answer));
       }
       this.decided.delete(action.id);
+      this.asking.delete(action.id);
       this.handled = [...(this.handled ?? []), { id: action.id, result, at: Date.now(), ...(note ? { note: note.slice(0, 300) } : {}) }].slice(-100);
       this.host.record('team_request_handled', result === 'applied', { kind: action.kind, from: action.by.name, result, ...(note ? { note } : {}) });
       done.push(action);

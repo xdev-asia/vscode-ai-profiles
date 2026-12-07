@@ -639,6 +639,10 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
     if (!squad.delivery) throw new Error('Merging and pushing are not available in this window.');
     return squad.delivery;
   };
+  const teamRequests = () => {
+    if (!squad.teamRequests) throw new Error('The team board is not shared in this window. The user turns it on with xdevAi.squad.team.enabled.');
+    return squad.teamRequests;
+  };
   /** Merges, pushes, and deploys need the user's yes every time: in the client, or in a VS Code dialog. */
   const deliver = async (name: string, args: Record<string, unknown>, plan: DeliveryPlan | string, signal: AbortSignal) => {
     if (typeof plan === 'string') return { done: false, note: plan };
@@ -672,6 +676,14 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
       });
       return { ...runView(record), note: sharedTextNote, messages, files };
     }, ['runId']),
+    squadReadTool('squad_team_requests', 'List teammates\' requests on the shared Squad board that wait for the user: approving a plan or a stage, or answering a step. Answer each with xdev_squad_team_answer after asking the user.', {}, () => {
+      const requests = squad.teamRequests?.waiting() ?? [];
+      return {
+        shared: Boolean(squad.teamRequests),
+        requests: requests.map(item => ({ ...item, at: iso(item.at) })),
+        ...(squad.teamRequests ? {} : { note: 'The team board is not shared in this window (xdevAi.squad.team.enabled).' })
+      };
+    }),
     squadReadTool('squad_wait', 'Wait for Squad work to end, then return what Squad is doing. With runId: until that run’s step ends. Without: until one of the steps or requests in flight ends. Use after a tool returned finished false.', {
       seconds: { type: 'integer', minimum: 1, maximum: maxWaitSeconds }, runId: runArg.runId
     }, async ({ seconds, runId }, signal) => outcome(await settle(seconds, signal, maxWaitSeconds, runId), runId), []),
@@ -807,6 +819,23 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
     }), signal), ['runId']),
     squadRunTool('squad_deploy', 'Ask for a deploy of a pushed run: for each repository with a deploy target (xdevAi.squad.deployTargets), opens a GitLab merge request from → to and checks health. Merging that request, which starts the pipeline, stays with people in GitLab. Always asks the user first.', runArg,
       async ({ runId }, signal) => deliver('squad_deploy', { runId }, await delivery().deploy(findRun(runId).id), signal), ['runId']),
+    squadRunTool('squad_team_answer', 'Answer a teammate\'s request from xdev_squad_team_requests: apply runs it on this machine (approving a plan or a stage, or answering a step), decline tells the teammate no. Always asks the user first; never answer for them.', {
+      requestId: { type: 'string', maxLength: 80 },
+      apply: { type: 'boolean', description: 'true to apply the request, false to decline it.' }
+    }, async ({ requestId, apply }, signal) => {
+      const request = teamRequests().waiting().find(item => item.id === requestId);
+      if (!request) throw new Error('No such request is waiting. Call xdev_squad_team_requests.');
+      const choice = apply === true ? 'apply' : 'decline';
+      return deliver('squad_team_answer', { requestId, apply: choice === 'apply', from: request.from }, {
+        title: `${choice === 'apply' ? 'Apply' : 'Decline'} ${request.from}'s request?`,
+        detail: `${request.summary}\n\n${choice === 'apply' ? 'It runs on this machine now.' : `${request.from} sees that you declined.`}`,
+        label: choice === 'apply' ? 'Apply' : 'Decline',
+        apply: async () => {
+          const { result, note } = await teamRequests().answer(request.id, choice);
+          return { summary: `${request.from}'s request: ${result}${note ? ` (${note})` : ''}.`, links: [] };
+        }
+      }, signal);
+    }, ['requestId', 'apply']),
     squadRunTool('squad_stop', 'Stop Squad work that is running now: the step of one run when runId is given, otherwise every step and request.', runArg, ({ runId }) => {
       squad.cancel(typeof runId === 'string' && runId ? findRun(runId).id : undefined);
       return activity();

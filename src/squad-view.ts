@@ -1143,6 +1143,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       changed: () => this.postBoard(),
       record: (action, ok, details, error) => void this.audit?.record('team', action, ok, details, error)
     });
+    this.teamChat.teamRequests = { waiting: () => team.waiting(), answer: (id, choice) => team.answer(id, choice) };
     const tick = () => void team.sync().catch(() => undefined);
     tick();
     this.teamTimer = setInterval(tick, seconds * 1000);
@@ -1150,6 +1151,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
   }
 
   private stopTeam(): void {
+    this.teamChat.teamRequests = undefined;
     clearInterval(this.teamTimer);
     this.team?.dispose();
     this.team = undefined;

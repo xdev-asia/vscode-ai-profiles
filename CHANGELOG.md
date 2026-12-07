@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.34.0 - 2026-12-07
+
+### Added
+
+- **Answer teammates' requests through MCP.** With `xdevAi.squad.team.teammateApprovals` at `ask`, `xdev_squad_team_requests` lists the requests from teammates on the shared board that wait for you. `xdev_squad_team_answer` applies or declines one after you confirm, in the AI client or in VS Code. A request answered this way is not run again when the VS Code question is answered later. A request the teammate withdraws, or one that no longer fits the board, stops waiting.
+- **Remote SDLC review** tells the lead to ask before answering teammates' requests, and stops at permission rules that would allow `xdev_squad_team_answer` without asking.
+
 ## 0.33.0 - 2026-12-07
 
 ### Added
