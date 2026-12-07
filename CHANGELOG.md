@@ -22,6 +22,7 @@
 
 ### Changed
 
+- The extension is now shown as **xDev AI: SDLC Platform**, with a new description. The extension ID `xdev-asia.xdev-ai`, the commands, and the `xdevAi.*` settings are unchanged, so nothing needs to be installed or set up again.
 - A workflow started before this version keeps its five text stages until it is reset.
 
 ## 0.25.0 - 2026-11-29

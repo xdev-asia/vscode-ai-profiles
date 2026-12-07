@@ -1,7 +1,7 @@
 {
   "name": "xdev-ai",
-  "displayName": "xDev AI",
-  "description": "Manage AI accounts, open Claude Code, Codex, and Gemini terminals, and coordinate AI tasks in VS Code.",
+  "displayName": "xDev AI: SDLC Platform",
+  "description": "Go from an issue to a released change with AI agents: requirements, plan, build on git worktrees, verify, and release, with approval at each step. Also manages Claude Code, Codex, and Gemini CLI accounts.",
   "version": "0.26.0",
   "publisher": "xdev-asia",
   "icon": "media/icon.png",

@@ -1,6 +1,8 @@
-# xDev AI
+# xDev AI: SDLC Platform
 
-A VS Code extension for managing Claude Code, Codex, and Gemini CLI accounts, chatting with AI providers, and coordinating tasks across API profiles.
+An AI SDLC platform in VS Code. It takes a change from a GitHub or GitLab issue to a released branch: **Requirements → Design → Plan → Build → Verify → Release**. Claude Code and Codex agents build on git worktrees, quality-gate commands verify the result, and you approve each stage. A report traces each requirement to its tasks, commits, and checks. See [Run an AI SDLC workflow](#run-an-ai-sdlc-workflow).
+
+It also manages Claude Code, Codex, and Gemini CLI accounts, chats with AI providers, and coordinates tasks across API profiles. The extension ID (`xdev-asia.xdev-ai`), commands, and `xdevAi.*` settings are unchanged.
 
 ## Installation
 
