@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.31.0 - 2026-12-07
+
+### Changed
+
+- **The pool question now covers Codex accounts.** xDev AI asks before a pool or a switch at a usage limit moves worker steps between two or more Codex accounts, as it already does for Claude Code. Codex accounts are counted when they are named in `xdevAi.squad.poolAccounts`. With no names, they are also counted when a step switches at a usage limit. The question quotes OpenAI's Terms of Use on account sharing and on rate limits, and names the plans meant for this: OpenAI API keys, or ChatGPT Business or Enterprise.
+- **Account export and import also quote OpenAI's Terms of Use**, because exported files can hold Codex sign-ins.
+- **Docs.** The README section **Use AI accounts within their terms** and the descriptions of the pool settings now cover Codex.
+
 ## 0.30.1 - 2026-12-07
 
 ### Changed

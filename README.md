@@ -482,12 +482,13 @@ xDev AI starts the unmodified Claude Code and Codex CLIs with the account you si
 - [Consumer Terms](https://www.anthropic.com/legal/consumer-terms)
 - [Commercial Terms](https://www.anthropic.com/legal/commercial-terms)
 - [Usage Policy](https://www.anthropic.com/legal/aup)
+- For Codex: OpenAI's [Terms of Use](https://openai.com/policies/terms-of-use/) and [Usage Policies](https://openai.com/policies/usage-policies/)
 
 Here is how they bear on xDev AI. This is a summary, not legal advice:
 
-- **One person, their own account.** Sign in with your own account only. Anthropic's Consumer Terms say: "You may not share your Account login information, Anthropic API key, or Account credentials with anyone else."
+- **One person, their own account.** Sign in with your own account only. Anthropic's Consumer Terms say: "You may not share your Account login information, Anthropic API key, or Account credentials with anyone else." OpenAI's Terms of Use say: "You may not share your account credentials or make your account available to anyone else."
 - **Moving accounts between machines.** **Export AI Accounts** and **Import AI Accounts** are for moving your own accounts between your own machines. Do not give the file to anyone else.
-- **Pools and switching at a usage limit.** `xdevAi.squad.accountPool` and `xdevAi.squad.onUsageLimit: switch` move worker steps between accounts. Use them only with accounts allowed to be used this way: Claude Console API keys, Amazon Bedrock, Google Cloud, or a Team or Enterprise plan, each used by its owner. Anthropic says: "Advertised usage limits for Pro, Max, and Ultra plans assume ordinary, individual usage of Claude Code and the Agent SDK." Its Usage Policy forbids using several accounts to get around product limits. xDev AI asks before it moves steps between two or more Claude Code accounts.
+- **Pools and switching at a usage limit.** `xdevAi.squad.accountPool` and `xdevAi.squad.onUsageLimit: switch` move worker steps between accounts. Use them only with accounts allowed to be used this way: Claude Console API keys, Amazon Bedrock, Google Cloud, or a Team or Enterprise plan, each used by its owner. Anthropic says: "Advertised usage limits for Pro, Max, and Ultra plans assume ordinary, individual usage of Claude Code and the Agent SDK." Its Usage Policy forbids using several accounts to get around product limits. OpenAI's Terms of Use forbid you to "circumvent any rate limits or restrictions". For Codex, pool only OpenAI API keys or a ChatGPT Business or Enterprise plan. xDev AI asks before it moves steps between two or more Claude Code or Codex accounts.
 - **Teams, CI, and products.** For a team, automated runs, or a product, use API keys from the Claude Console or a supported cloud provider, or a Team or Enterprise plan. Anthropic says: "Developers building products or services… should use API key authentication through Claude Console or a supported cloud provider."
 
 ## Chat with AI providers
