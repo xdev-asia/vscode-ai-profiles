@@ -6,11 +6,25 @@
 // - a task with "Ask first" reports "blocked" with a question, and the answer creates ANSWER.md;
 // - a task with "No usage for ACCOUNT-FOLDER" ends as Claude Code does when that account has reached its usage
 //   limit; under any other account the rest of the task is done.
-// Without `-p` it is the interactive CLI: it prints a line and ends.
+// Without `-p` it is the interactive CLI: it prints a line and ends. With `--remote-control` it first writes its
+// arguments to .fake-claude-remote.json in its folder, so the suite can check what the session was started with.
+// `--help` prints the options xDev AI looks for.
 const { readFileSync, writeFileSync } = require('node:fs');
 const { basename, join } = require('node:path');
 
+if (process.argv.includes('--help')) {
+  console.log('Usage: claude [options] [command] [prompt]\n  --remote-control [name]  Start an interactive session with Remote Control enabled\n'
+    + '  --permission-mode <mode>  Permission mode to use for the session (choices: "acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan")');
+  process.exit(0);
+}
 if (!process.argv.includes('-p')) {
+  if (process.argv.includes('--remote-control')) {
+    writeFileSync(join(process.cwd(), '.fake-claude-remote.json'), JSON.stringify(process.argv.slice(2)));
+    // A Remote Control session stays open until its terminal closes.
+    console.log('stand-in for Claude Code with Remote Control');
+    setInterval(() => undefined, 60_000);
+    return;
+  }
   console.log('stand-in for Claude Code');
   process.exit(0);
 }

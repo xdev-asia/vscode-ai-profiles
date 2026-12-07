@@ -28,6 +28,18 @@ export interface TerminalAccounts {
    * cancels; throws when the action fails.
    */
   perform(action: 'open' | 'bypass' | 'signIn' | 'remove', id: string, confirmed?: boolean): Promise<boolean>;
+  /**
+   * Opens the account's CLI with extra arguments, in a terminal of its own name and folder, and returns it.
+   * Undefined when the CLI is missing (the user was told) or the account is gone.
+   */
+  launch(id: string, launch: TerminalLaunch): Promise<vscode.Terminal | undefined>;
+}
+
+/** Extra arguments, a terminal name, and the folder for a session another feature opens. */
+export interface TerminalLaunch {
+  args: string[];
+  name: string;
+  cwd: vscode.Uri;
 }
 type AccountTarget = TerminalAccountItem | string;
 type AccountTreeItem = TerminalAccountItem | UsageWindowItem;
@@ -188,7 +200,8 @@ export function registerAiTerminals(context: vscode.ExtensionContext, profiles: 
     target?: AccountTarget,
     token?: vscode.CancellationToken,
     provider?: TerminalProvider,
-    confirmed = false
+    confirmed = false,
+    extra?: TerminalLaunch
   ): Promise<{ options: vscode.TerminalOptions; provider: TerminalProvider; signIn: boolean } | undefined> {
     const bypass = action === 'bypass';
     if (bypass && !vscode.workspace.isTrusted) throw new Error('Trust this workspace before opening a bypass session.');
@@ -237,11 +250,12 @@ export function registerAiTerminals(context: vscode.ExtensionContext, profiles: 
     }
     const remote = Boolean(vscode.env.remoteName) || vscode.env.uiKind === vscode.UIKind.Web;
     const args = terminalArguments(provider, signIn ? 'signIn' : bypass ? 'bypass' : 'open', remote);
+    if (extra && signIn) throw new Error(`Sign in to “${profile.name}” first.`);
     const env = terminalProfileEnv(profile);
     // The address and token of xDev AI MCP, which a .mcp.json written by "Set up for this folder" refers to.
     Object.assign(env, await mcpControl()?.environment().catch(() => ({})));
     const document = vscode.window.activeTextEditor?.document.uri;
-    const folder = (document && vscode.workspace.getWorkspaceFolder(document)) ?? vscode.workspace.workspaceFolders?.[0];
+    const folder = extra ? { uri: extra.cwd } : (document && vscode.workspace.getWorkspaceFolder(document)) ?? vscode.workspace.workspaceFolders?.[0];
     if (provider === 'claude' && signIn) await unlink(join(profile.configDir, claudeQuotaFile)).catch(() => undefined);
     if (provider === 'claude' && vscode.workspace.isTrusted && await canCaptureClaudeQuota(profile.configDir, folder?.uri.fsPath ?? homedir())) {
       const settings = context.asAbsolutePath('media/claude-quota-settings.json');
@@ -249,6 +263,7 @@ export function registerAiTerminals(context: vscode.ExtensionContext, profiles: 
       if (!signIn) args.push('--settings', settings);
       if (signIn && process.platform !== 'win32') env.XDEV_AI_CLAUDE_QUOTA_SETTINGS = settings;
     }
+    if (extra) args.push(...extra.args);
     let shellPath = cli;
     let shellArgs = args;
     if (process.platform === 'win32' && extname(cli).toLowerCase() === '.cmd') {
@@ -267,7 +282,7 @@ export function registerAiTerminals(context: vscode.ExtensionContext, profiles: 
       provider,
       signIn,
       options: {
-        name: [name, signIn ? 'Sign in' : bypass ? 'Bypass' : '', profile.name].filter(Boolean).join(' · '),
+        name: extra?.name ?? [name, signIn ? 'Sign in' : bypass ? 'Bypass' : '', profile.name].filter(Boolean).join(' · '),
         shellPath,
         shellArgs,
         cwd: folder?.uri,
@@ -539,6 +554,13 @@ export function registerAiTerminals(context: vscode.ExtensionContext, profiles: 
     onDidChange: accountsChanged.event,
     usage: usageStatus,
     changed: () => accountsChanged.fire(),
-    perform: (action, id, confirmed) => perform(action, undefined, id, 'mcp', confirmed === true)
+    perform: (action, id, confirmed) => perform(action, undefined, id, 'mcp', confirmed === true),
+    async launch(id, launch) {
+      const terminal = await prepareTerminal('open', id, undefined, undefined, false, launch);
+      if (!terminal) return undefined;
+      const opened = vscode.window.createTerminal(terminal.options);
+      opened.show();
+      return opened;
+    }
   };
 }

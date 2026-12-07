@@ -6,6 +6,7 @@ import { registerAiTerminals } from './ai-terminal';
 import { ChatPanel } from './panel';
 import { registerChatModels } from './chat-model-provider';
 import { registerSquad } from './squad-view';
+import { registerRemoteReview } from './remote-review-command';
 import { registerXdevMcp } from './mcp';
 import { AuditLog } from './audit';
 import { chat, normalizeBaseUrl, providers, type ChatMessage, type ChatOptions, type Provider } from './core';
@@ -170,6 +171,7 @@ export function activate(context: vscode.ExtensionContext): XDevAI {
   const audit = new AuditLog(join(context.globalStorageUri.fsPath, 'audit', 'audit.jsonl'), auditOutput);
   const terminals = registerAiTerminals(context, profiles, audit);
   const squad = registerSquad(context, accounts, profiles, terminals.onDidChange, terminals.usage, audit);
+  registerRemoteReview(context, profiles, terminals, audit);
   const apiProfilesChanged = new vscode.EventEmitter<void>();
   const apiProfiles = vscode.window.createTreeView<ApiAccountItem>('xdevAi.apiAccounts', {
     treeDataProvider: {

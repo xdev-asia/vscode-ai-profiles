@@ -1,7 +1,7 @@
 // Runs inside the extension host of a real VS Code window and drives xDev AI the way a user and an AI client do.
 // The MCP token is read from the terminal environment and never printed.
 const vscode = require('vscode');
-const { existsSync, readFileSync, writeFileSync } = require('node:fs');
+const { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { connect, sleep, steps, until, within } = require('./steps.cjs');
 
@@ -32,7 +32,7 @@ exports.run = async () => {
 
   await step('the MCP commands are registered', async () => {
     const commands = await vscode.commands.getCommands(true);
-    const wanted = ['xdevAi.initMcp', 'xdevAi.squad.mcp', 'xdevAi.manageMcp', 'xdevAi.rotateMcpToken', 'xdevAi.reviewMcpConfirmations'];
+    const wanted = ['xdevAi.initMcp', 'xdevAi.startRemoteReview', 'xdevAi.squad.mcp', 'xdevAi.manageMcp', 'xdevAi.rotateMcpToken', 'xdevAi.reviewMcpConfirmations'];
     const missing = wanted.filter(command => !commands.includes(command));
     if (missing.length) throw new Error(`missing ${missing.join(', ')}`);
   });
@@ -344,6 +344,82 @@ exports.run = async () => {
       return `${names.length} tools`;
     } finally {
       await session.close();
+    }
+  });
+
+  // Answers the remote review's dialogs as a reviewer would, and keeps what the command said.
+  const reviewDialogs = () => {
+    const { showQuickPick, showInformationMessage, showErrorMessage } = vscode.window;
+    const said = [];
+    vscode.window.showQuickPick = async items => (await items).find(item => item.label === 'e2e-worker');
+    vscode.window.showInformationMessage = async (message, ...rest) => {
+      said.push(message);
+      if (message.startsWith('Start a remote SDLC review')) return 'Start Review';
+      if (message.startsWith('A remote SDLC review is already open')) return 'Show Session';
+      return undefined;
+    };
+    vscode.window.showErrorMessage = async message => { said.push(`error: ${message}`); return undefined; };
+    return { said, restore: () => Object.assign(vscode.window, { showQuickPick, showInformationMessage, showErrorMessage }) };
+  };
+  const remoteArgs = join(folder, '.fake-claude-remote.json');
+  let review;
+
+  await step('the remote review refuses to start while a permission rule approves xDev AI requests without asking', async () => {
+    const local = join(folder, '.claude', 'settings.local.json');
+    mkdirSync(join(folder, '.claude'), { recursive: true });
+    writeFileSync(local, JSON.stringify({ permissions: { allow: ['Bash(npm test)', 'mcp__xdev_ai'] } }));
+    const dialogs = reviewDialogs();
+    try {
+      await within(Promise.resolve(vscode.commands.executeCommand('xdevAi.startRemoteReview')), 30_000, 'The command');
+      if (!dialogs.said.some(line => line.startsWith('error: Claude Code is set to approve xDev AI requests'))) throw new Error(`said: ${dialogs.said.join(' | ')}`);
+      if (existsSync(remoteArgs)) throw new Error('a session was started');
+      if (config().get('squadControl') !== 'read') throw new Error('settings changed');
+    } finally {
+      dialogs.restore();
+      rmSync(join(folder, '.claude'), { recursive: true, force: true });
+    }
+  });
+
+  await step('the remote review sets up MCP and opens Claude Code with Remote Control in the asking mode', async () => {
+    const dialogs = reviewDialogs();
+    try {
+      const opened = new Promise(resolve => {
+        const listener = vscode.window.onDidOpenTerminal(item => { listener.dispose(); resolve(item); });
+      });
+      await within(Promise.resolve(vscode.commands.executeCommand('xdevAi.startRemoteReview')), 30_000, 'The command');
+      if (dialogs.said.some(line => line.startsWith('error:'))) throw new Error(dialogs.said.join(' | '));
+      review = await within(opened, 20_000, 'Opening the terminal');
+      if (review.name !== 'Claude Code · SDLC · project') throw new Error(`terminal ${review.name}`);
+      const args = await until(() => existsSync(remoteArgs) && JSON.parse(readFileSync(remoteArgs, 'utf8')), 20_000, 'The CLI starting');
+      const after = (flag) => args[args.indexOf(flag) + 1];
+      if (after('--remote-control') !== 'SDLC · project') throw new Error(`--remote-control ${after('--remote-control')}`);
+      if (after('--permission-mode') !== 'manual') throw new Error(`--permission-mode ${after('--permission-mode')}`);
+      if (!/Never approve on the reviewer's behalf/.test(after('--append-system-prompt') ?? '')) throw new Error('the reviewer prompt did not arrive whole');
+      if (!/xdev_squad_status/.test(args.at(-1))) throw new Error(`first prompt ${args.at(-1)}`);
+      if (args.some(arg => /dangerously|bypass/i.test(arg) && arg.startsWith('--'))) throw new Error('a bypass flag was passed');
+      if (config().get('squadControl') !== 'run' || config().get('confirmIn') !== 'client') throw new Error(JSON.stringify(levels()));
+      if ((review.creationOptions.env ?? {}).XDEV_AI_MCP_URL !== url) throw new Error('the session does not get the MCP address');
+      if (!dialogs.said.some(line => line.startsWith('Remote SDLC review started'))) throw new Error(dialogs.said.join(' | '));
+      return `${args.length} arguments, squadControl run`;
+    } finally {
+      dialogs.restore();
+    }
+  });
+
+  await step('starting the review again offers the open session instead of a second one', async () => {
+    const dialogs = reviewDialogs();
+    let second = false;
+    const listener = vscode.window.onDidOpenTerminal(() => { second = true; });
+    try {
+      await within(Promise.resolve(vscode.commands.executeCommand('xdevAi.startRemoteReview')), 30_000, 'The command');
+      await sleep(1_000);
+      if (!dialogs.said.some(line => line.startsWith('A remote SDLC review is already open'))) throw new Error(dialogs.said.join(' | '));
+      if (second) throw new Error('a second terminal opened');
+    } finally {
+      listener.dispose();
+      dialogs.restore();
+      review?.dispose();
+      rmSync(remoteArgs, { force: true });
     }
   });
 
