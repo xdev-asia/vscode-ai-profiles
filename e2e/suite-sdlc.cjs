@@ -97,6 +97,17 @@ exports.run = async () => {
     return `${editor.document.lineCount} lines`;
   });
 
+  await step('the Squad board opens as an editor tab', async () => {
+    await vscode.commands.executeCommand('xdevAi.squad.board');
+    const tab = await until(() => vscode.window.tabGroups.all.flatMap(group => group.tabs)
+      .find(item => item.input instanceof vscode.TabInputWebview && item.label === 'Squad Board'), 10_000, 'The board tab');
+    // A second call shows the same board instead of opening another one.
+    await vscode.commands.executeCommand('xdevAi.squad.board');
+    const boards = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(item => item.label === 'Squad Board');
+    if (boards.length !== 1) throw new Error(`${boards.length} board tabs`);
+    return tab.label;
+  });
+
   terminal?.dispose();
   finish();
 };

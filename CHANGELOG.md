@@ -4,6 +4,13 @@
 
 ### Added
 
+- **Squad Board.** **xDev AI: Open Squad Board** (or the board button on the Squad view) opens the tasks of the plan waiting for approval and of every run in an editor tab, in **Backlog → Running → Blocked → Review → Done**. Dragging a task, or its move link, runs the matching Squad action:
+  - a planned task to **Running** approves the plan; a run's next step to **Running** starts it;
+  - a blocked step to **Running** asks for the answer and continues the worker's session; a failed step runs again;
+  - a working step to **Backlog** stops it; the next step to **Done** skips it; a reviewed step to **Done** finishes the run and commits it.
+
+  Other moves are refused with the reason. Stopping, skipping, and finishing ask first.
+
 - **The SDLC workflow does real work.** A new workflow runs **Requirements → Design → Plan → Build → Verify → Release**:
   - **Plan with Lead** asks Lead for a Squad plan built from the approved requirements and design. Approving that plan in Chat completes Plan and links its runs to the workflow.
   - **Build** completes when the linked runs finish and commit their branches.

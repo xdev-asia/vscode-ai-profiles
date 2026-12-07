@@ -21,6 +21,7 @@ import { folderSize, formatBytes, freeBytes, removeFolders, sessionFolder, sessi
 import { FileMemento, workspaceKey } from './squad-state';
 import { registerSquadTools } from './squad-tools';
 import { squadPage } from './squad-html';
+import { findCard, kanbanBoard, kanbanMove, kanbanPage, remainingSteps, type KanbanColumn } from './kanban';
 import { memoryTextLimit } from './squad-memory';
 import { exploreCode, findRepositories, hasCodegraph } from './squad-codegraph';
 import { codexWindowsSandboxes, runWorker, sessionIdPattern } from './squad-codex';
@@ -31,7 +32,7 @@ import { execCli, runCheck, writeChangelog } from './sdlc-check';
 import { commentIssue, fetchIssue, parseIssueRef, type IssueClis, type IssueRef } from './sdlc-issues';
 
 const viewId = 'xdevAi.squad';
-type SquadTab = 'workflow' | 'customizations' | 'memory' | 'project' | 'mcp';
+type SquadTab = 'chat' | 'workflow' | 'customizations' | 'memory' | 'project' | 'mcp';
 
 function squadSetting<T>(key: string, fallback: T): T {
   return vscode.workspace.getConfiguration('xdevAi.squad').get<T>(key) ?? fallback;
@@ -239,6 +240,7 @@ export function registerSquad(
     vscode.window.registerWebviewViewProvider(viewId, view),
     vscode.commands.registerCommand('xdevAi.squad.open', () => vscode.commands.executeCommand(`${viewId}.focus`)),
     vscode.commands.registerCommand('xdevAi.squad.workflow', () => view.open('workflow')),
+    vscode.commands.registerCommand('xdevAi.squad.board', () => view.openBoard()),
     vscode.commands.registerCommand('xdevAi.sdlc.report', () => view.openWorkflowReport()),
     vscode.commands.registerCommand('xdevAi.squad.customizations', () => view.open('customizations')),
     vscode.commands.registerCommand('xdevAi.squad.memory', () => view.open('memory')),
@@ -305,6 +307,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
   private readonly running = new Map<Role, AbortController>();
   private readonly errors = new Map<Role, string>();
   private view?: vscode.WebviewView;
+  private board?: vscode.WebviewPanel;
   private requestedTab?: SquadTab;
   private chatTools: string[] = [];
   private ready = false;
@@ -870,11 +873,88 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     clearInterval(this.pruneTimer);
     this.stateWatch?.dispose();
     this.view = undefined;
+    this.board?.dispose();
     this.teamChat.cancel();
     for (const controller of this.running.values()) controller.abort();
   }
 
+  /** Opens the Squad board: the tasks of the pending plan and of every run, in columns that dragging moves between. */
+  openBoard(): void {
+    if (this.board) {
+      this.board.reveal();
+      return;
+    }
+    const media = vscode.Uri.joinPath(this.context.extensionUri, 'media');
+    const panel = this.board = vscode.window.createWebviewPanel('xdevAi.squadBoard', 'Squad Board', vscode.ViewColumn.Active, {
+      enableScripts: true, localResourceRoots: [media], retainContextWhenHidden: true
+    });
+    const uri = (file: string) => panel.webview.asWebviewUri(vscode.Uri.joinPath(media, file)).toString();
+    panel.webview.html = kanbanPage({ cspSource: panel.webview.cspSource, nonce: randomBytes(16).toString('base64'), script: uri('kanban.js'), style: uri('kanban.css') });
+    panel.webview.onDidReceiveMessage(async message => {
+      if (message?.type === 'ready') return this.postBoard();
+      if (message?.type === 'open') return this.open('chat');
+      if (message?.type !== 'move') return;
+      let reply: { error?: string; text?: string };
+      try {
+        reply = { text: await this.moveCard(message.id, message.to) };
+      } catch (error) {
+        reply = { error: error instanceof Error ? error.message : 'Could not move the task.' };
+      }
+      this.postBoard();
+      void panel.webview.postMessage({ type: 'moved', ...reply });
+    });
+    panel.onDidDispose(() => {
+      if (this.board === panel) this.board = undefined;
+    });
+  }
+
+  private postBoard(): void {
+    if (!this.board) return;
+    const snapshot = this.teamChat.snapshot();
+    void this.board.webview.postMessage({
+      type: 'board',
+      board: kanbanBoard({ runs: snapshot.runs, plan: snapshot.plan, busyRuns: snapshot.busyRuns, workflow: snapshot.workflow })
+    });
+  }
+
+  /** Runs the Squad action a move on the board stands for, after checking it against the current state. */
+  private async moveCard(id: unknown, to: unknown): Promise<string> {
+    const snapshot = this.teamChat.snapshot();
+    const board = kanbanBoard({ runs: snapshot.runs, plan: snapshot.plan, busyRuns: snapshot.busyRuns, workflow: snapshot.workflow });
+    const card = findCard(board, id);
+    if (!card) throw new Error('This task has changed. The board is up to date now.');
+    const move = kanbanMove(card, to as KanbanColumn, remainingSteps(board, card.runId));
+    if ('error' in move) throw new Error(move.error);
+    const watch = (started: { finished: Promise<unknown> }) => void started.finished.catch(error =>
+      void vscode.window.showErrorMessage(error instanceof Error ? error.message : 'The step failed.'));
+    switch (move.action) {
+      case 'approvePlan':
+        watch(await this.teamChat.approve(move.planId, undefined, approval().approver));
+        return 'Plan approved: its tasks are runs now. Move a task to Running to start it.';
+      case 'runStep':
+        watch(await this.teamChat.runStep(move.runId));
+        return `${card.role} is working.`;
+      case 'answer': {
+        const answer = await vscode.window.showInputBox({ title: `${card.role} asks`, prompt: move.question, ignoreFocusOut: true });
+        if (!answer?.trim()) return 'No answer: the step stays blocked.';
+        watch(await this.teamChat.runStep(move.runId, undefined, undefined, answer));
+        return `${card.role} continues with your answer.`;
+      }
+      case 'skip':
+      case 'finish':
+      case 'stop': {
+        const label = { skip: 'Skip step', finish: 'Finish run', stop: 'Stop step' }[move.action];
+        if (await vscode.window.showWarningMessage(move.confirm, { modal: true }, label) !== label) return '';
+        if (move.action === 'skip') await this.teamChat.skipStep(move.runId);
+        else if (move.action === 'finish') await this.teamChat.finish(move.runId);
+        else this.teamChat.cancel(move.runId);
+        return { skip: 'Step skipped.', finish: 'Run finished and committed.', stop: 'Step stopped.' }[move.action];
+      }
+    }
+  }
+
   async refresh(): Promise<void> {
+    this.postBoard();
     const view = this.view;
     if (!view?.visible) return;
     const id = ++this.refreshId;

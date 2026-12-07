@@ -84,6 +84,12 @@
         "category": "xDev AI"
       },
       {
+        "command": "xdevAi.squad.board",
+        "title": "Open Squad Board",
+        "category": "xDev AI",
+        "icon": "$(project)"
+      },
+      {
         "command": "xdevAi.sdlc.report",
         "title": "Open SDLC Report",
         "category": "xDev AI"
@@ -315,6 +321,16 @@
           "command": "xdevAi.refreshUsage",
           "when": "view == xdevAi.claude.accounts",
           "group": "navigation@2"
+        },
+        {
+          "command": "xdevAi.squad.board",
+          "when": "view == xdevAi.squad",
+          "group": "navigation@2"
+        },
+        {
+          "command": "xdevAi.squad.board",
+          "when": "view == xdevAi.claude.accounts",
+          "group": "1_workspace@0"
         },
         {
           "command": "xdevAi.squad.cleanWorktrees",
