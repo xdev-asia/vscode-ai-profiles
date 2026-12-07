@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.30.0 - 2026-12-07
+
+### Added
+
+- **A question before Claude Code accounts are pooled.** `xdevAi.squad.accountPool` (`roundRobin` or `quota`) and `xdevAi.squad.onUsageLimit: switch` can move worker steps between two or more Claude Code accounts. Before that happens, xDev AI asks whether those accounts may be used this way. The question quotes Anthropic's terms, which limit Pro, Max, and Ultra usage to ordinary, individual use and forbid sharing accounts. **Turn off** puts both settings back to their defaults. **They are allowed** is remembered until the settings or the accounts change, and is written to the audit log.
+- **Uses AI accounts within their terms**, a new README section. It links to Anthropic's terms and says what they mean for xDev AI's accounts, pools, and account files.
+
+### Changed
+
+- **Export AI Accounts** and **Import AI Accounts** now say to move only your own accounts between your own machines, quoting Anthropic's Consumer Terms on sharing credentials.
+- The pool settings and the `xdev_squad_set_pool` MCP tool now say which accounts may be pooled.
+
 ## 0.29.0 - 2026-12-07
 
 ### Added

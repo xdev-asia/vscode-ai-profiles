@@ -506,7 +506,7 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
       const done = await remove(String(id));
       return done ? { done } : declined;
     }),
-    manageTool('squad_set_pool', 'Set how Squad workers choose accounts: role (each role’s own account), roundRobin, or quota (most quota left), and which Claude Code and Codex account ids are in the pool. An empty list uses every enabled Claude Code account; a Codex account is in the pool only when it is listed. With xdevAi.squad.onUsageLimit set to "switch", the same list names the accounts that take over a step whose account has no usage left.', false, {
+    manageTool('squad_set_pool', 'Set how Squad workers choose accounts: role (each role’s own account), roundRobin, or quota (most quota left), and which Claude Code and Codex account ids are in the pool. An empty list uses every enabled Claude Code account; a Codex account is in the pool only when it is listed. With xdevAi.squad.onUsageLimit set to "switch", the same list names the accounts that take over a step whose account has no usage left. Pool only accounts allowed to be used this way (API keys, Bedrock, Google Cloud, or a Team or Enterprise plan, each used by its owner): Anthropic\'s terms forbid sharing accounts or using several to get around usage limits, and the user is asked to confirm before steps move between Claude Code accounts.', false, {
       mode: { type: 'string', enum: [...poolModes] },
       accounts: { type: 'array', items: { type: 'string', maxLength: 200 }, maxItems: 50 }
     }, async ({ mode, accounts: ids }) => {

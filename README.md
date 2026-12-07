@@ -474,6 +474,22 @@ Keep permission prompts on in a client you use this way: a client that skips its
 
 The board keeps assignments, briefs, the latest API response per role, and the 30 most recent activity entries in local VS Code workspace state. Status changes and handoffs are manual.
 
+## Use AI accounts within their terms
+
+xDev AI starts the unmodified Claude Code and Codex CLIs with the account you signed in to. It does not read or send their sign-in tokens. You are responsible for using each account as its provider's terms allow. Read them in full:
+
+- [Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)
+- [Consumer Terms](https://www.anthropic.com/legal/consumer-terms)
+- [Commercial Terms](https://www.anthropic.com/legal/commercial-terms)
+- [Usage Policy](https://www.anthropic.com/legal/aup)
+
+Here is how they bear on xDev AI. This is a summary, not legal advice:
+
+- **One person, their own account.** Sign in with your own account only. Anthropic's Consumer Terms say: "You may not share your Account login information, Anthropic API key, or Account credentials with anyone else."
+- **Moving accounts between machines.** **Export AI Accounts** and **Import AI Accounts** are for moving your own accounts between your own machines. Do not give the file to anyone else.
+- **Pools and switching at a usage limit.** `xdevAi.squad.accountPool` and `xdevAi.squad.onUsageLimit: switch` move worker steps between accounts. Use them only with accounts allowed to be used this way: Claude Console API keys, Amazon Bedrock, Google Cloud, or a Team or Enterprise plan, each used by its owner. Anthropic says: "Advertised usage limits for Pro, Max, and Ultra plans assume ordinary, individual usage of Claude Code and the Agent SDK." Its Usage Policy forbids using several accounts to get around product limits. xDev AI asks before it moves steps between two or more Claude Code accounts.
+- **Teams, CI, and products.** For a team, automated runs, or a product, use API keys from the Claude Console or a supported cloud provider, or a Team or Enterprise plan. Anthropic says: "Developers building products or services… should use API key authentication through Claude Console or a supported cloud provider."
+
 ## Chat with AI providers
 
 1. Run **xDev AI: Open Chat** from the Command Palette.
