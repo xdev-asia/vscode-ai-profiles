@@ -130,7 +130,7 @@ export function squadPage({ cspSource, nonce, script, chatScript, workspaceScrip
   </main>
   <main id="workflow-panel" class="workspace-panel" hidden>
     <ol id="workflow-stages" class="workflow-stages" aria-label="SDLC stages">${workflowStages.map(stage =>
-      `<li data-stage="${stage.name}" data-role="${stage.role}" data-kind="${stage.kind}"><strong>${stage.name}</strong><small>${stage.role}</small></li>`
+      `<li data-stage="${stage.name}" data-role="${stage.role}" data-kind="${stage.kind}" title="${stage.name} · ${stage.role}"><strong>${stage.name}</strong><small>${stage.role}</small></li>`
     ).join('')}</ol>
     <form id="workflow-start" class="detail" hidden>
       <label>Issue <small class="subtle">optional</small> <input id="workflow-issue" type="text" maxlength="500"

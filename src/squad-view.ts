@@ -21,6 +21,7 @@ import { folderSize, formatBytes, freeBytes, removeFolders, sessionFolder, sessi
 import { FileMemento, workspaceKey } from './squad-state';
 import { registerSquadTools } from './squad-tools';
 import { squadPage } from './squad-html';
+import { registerXdevParticipant } from './xdev-participant';
 import { findCard, kanbanBoard, kanbanMove, kanbanPage, remainingSteps, type KanbanColumn } from './kanban';
 import { memoryTextLimit } from './squad-memory';
 import { exploreCode, findRepositories, hasCodegraph } from './squad-codegraph';
@@ -241,6 +242,7 @@ export function registerSquad(
     vscode.commands.registerCommand('xdevAi.squad.open', () => vscode.commands.executeCommand(`${viewId}.focus`)),
     vscode.commands.registerCommand('xdevAi.squad.workflow', () => view.open('workflow')),
     vscode.commands.registerCommand('xdevAi.squad.board', () => view.openBoard()),
+    vscode.commands.registerCommand('xdevAi.squad.approvePlan', (planId?: unknown) => view.approvePlan(planId)),
     vscode.commands.registerCommand('xdevAi.sdlc.report', () => view.openWorkflowReport()),
     vscode.commands.registerCommand('xdevAi.squad.customizations', () => view.open('customizations')),
     vscode.commands.registerCommand('xdevAi.squad.memory', () => view.open('memory')),
@@ -267,6 +269,7 @@ export function registerSquad(
     })
   );
   view.registerChatTools();
+  registerXdevParticipant(context, view.teamChat);
   return view.teamChat;
 }
 
@@ -906,6 +909,27 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     panel.onDidDispose(() => {
       if (this.board === panel) this.board = undefined;
     });
+  }
+
+  /** Approves the pending plan after the user confirms, as the Approve plan button in the @xdev chat asks. */
+  async approvePlan(planId: unknown): Promise<void> {
+    const plan = this.teamChat.pendingPlan();
+    if (!plan || (planId !== undefined && planId !== plan.id)) {
+      void vscode.window.showWarningMessage('This plan is no longer waiting for approval.');
+      return;
+    }
+    const approve = 'Approve plan';
+    const tasks = plan.jobs.map(job => `${job.role} · ${job.profile}: ${job.brief.length > 160 ? `${job.brief.slice(0, 159)}…` : job.brief}`).join('\n');
+    if (await vscode.window.showWarningMessage('Approve this Squad plan?', {
+      modal: true, detail: `Its tasks become runs; no step starts until you run it from the Squad Board or Chat.\n\n${tasks}`
+    }, approve) !== approve) return;
+    try {
+      await (await this.teamChat.approve(plan.id, undefined, approval().approver)).finished;
+      const open = 'Open Squad Board';
+      if (await vscode.window.showInformationMessage('Plan approved. Start its tasks on the Squad Board.', open) === open) this.openBoard();
+    } catch (error) {
+      void vscode.window.showErrorMessage(error instanceof Error ? error.message : 'Could not approve the plan.');
+    }
   }
 
   private postBoard(): void {

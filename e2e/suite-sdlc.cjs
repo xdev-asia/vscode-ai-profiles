@@ -18,7 +18,7 @@ exports.run = async () => {
   await step('the extension activates and its MCP server starts', async () => {
     await vscode.extensions.getExtension('xdev-asia.xdev-ai').activate();
     const commands = await vscode.commands.getCommands(true);
-    for (const wanted of ['xdevAi.squad.workflow', 'xdevAi.sdlc.report']) if (!commands.includes(wanted)) throw new Error(`${wanted} is not registered`);
+    for (const wanted of ['xdevAi.squad.workflow', 'xdevAi.sdlc.report', 'xdevAi.squad.board', 'xdevAi.squad.approvePlan']) if (!commands.includes(wanted)) throw new Error(`${wanted} is not registered`);
     const opened = new Promise(resolve => {
       const listener = vscode.window.onDidOpenTerminal(item => { listener.dispose(); resolve(item); });
     });

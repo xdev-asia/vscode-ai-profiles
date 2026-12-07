@@ -2,17 +2,17 @@
   "name": "xdev-ai",
   "displayName": "xDev AI: SDLC Platform",
   "description": "Go from an issue to a released change with AI agents: requirements, plan, build on git worktrees, verify, and release, with approval at each step. Also manages Claude Code, Codex, and Gemini CLI accounts.",
-  "version": "0.26.0",
+  "version": "0.27.0",
   "publisher": "xdev-asia",
   "icon": "media/icon.png",
   "private": true,
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/xdev-asia/vscode-ai-profiles.git"
+    "url": "https://github.com/xdev-asia/vscode-ai-sdlc.git"
   },
   "bugs": {
-    "url": "https://github.com/xdev-asia/vscode-ai-profiles/issues"
+    "url": "https://github.com/xdev-asia/vscode-ai-sdlc/issues"
   },
   "engines": {
     "vscode": "^1.104.0",
@@ -88,6 +88,11 @@
         "title": "Open Squad Board",
         "category": "xDev AI",
         "icon": "$(project)"
+      },
+      {
+        "command": "xdevAi.squad.approvePlan",
+        "title": "Approve Squad Plan",
+        "category": "xDev AI"
       },
       {
         "command": "xdevAi.sdlc.report",
@@ -520,6 +525,22 @@
       {
         "id": "xdevAi.mcp",
         "label": "xDev AI"
+      }
+    ],
+    "chatParticipants": [
+      {
+        "id": "xdev-ai.xdev",
+        "name": "xdev",
+        "fullName": "xDev Squad",
+        "description": "Ask Squad's Lead for work, or run the SDLC workflow",
+        "isSticky": true,
+        "commands": [
+          { "name": "status", "description": "Show the SDLC stage, the pending plan, and the Squad board" },
+          { "name": "start", "description": "Start an SDLC workflow from an issue (#12, owner/repo#12, URL) or a brief" },
+          { "name": "draft", "description": "Do the current SDLC stage's work with its role" },
+          { "name": "report", "description": "Show the SDLC report: requirements, tasks, checks, and approvals" },
+          { "name": "board", "description": "Open the Squad Board" }
+        ]
       }
     ],
     "languageModelChatProviders": [

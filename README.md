@@ -2,6 +2,8 @@
 
 An AI SDLC platform in VS Code. It takes a change from a GitHub or GitLab issue to a released branch: **Requirements → Design → Plan → Build → Verify → Release**. Claude Code and Codex agents build on git worktrees, quality-gate commands verify the result, and you approve each stage. A report traces each requirement to its tasks, commits, and checks. See [Run an AI SDLC workflow](#run-an-ai-sdlc-workflow).
 
+![The Squad Board: tasks of an SDLC workflow in Backlog, Running, Blocked, Review, and Done](docs/images/squad-board.png)
+
 It also manages Claude Code, Codex, and Gemini CLI accounts, chats with AI providers, and coordinates tasks across API profiles. The extension ID (`xdev-asia.xdev-ai`), commands, and `xdevAi.*` settings are unchanged.
 
 ## Installation
@@ -12,7 +14,7 @@ Use VS Code **1.95 or later**, or a code-server release that includes VS Code 1.
 - **VS Code Remote.** Open your remote workspace and install xDev AI under the remote host in the Extensions view.
 - **code-server.** Install from [Open VSX](https://open-vsx.org/extension/xdev-asia/xdev-ai) through the Extensions view or run `code-server --install-extension xdev-asia.xdev-ai` on the server.
 
-For manual installation, download the `.vsix` from [GitHub Releases](https://github.com/xdev-asia/vscode-ai-profiles/releases) and run **Extensions: Install from VSIX…** in your workspace. On code-server you can also run `code-server --install-extension <path-to-vsix>`.
+For manual installation, download the `.vsix` from [GitHub Releases](https://github.com/xdev-asia/vscode-ai-sdlc/releases) and run **Extensions: Install from VSIX…** in your workspace. On code-server you can also run `code-server --install-extension <path-to-vsix>`.
 
 See what's new under **Extensions → xDev AI → Changelog**, or read the [release history](CHANGELOG.md) on GitHub.
 
@@ -92,7 +94,39 @@ Both interfaces use the same workspace profiles, pending plan, and Squad context
 
 VS Code manages the chat session's agent harness and model picker. To change the native harness, start a new chat and choose a session target. xDev terminal profiles open in their own terminals. Use the API profiles assigned under **Roles** for xDev Squad tool calls in a Copilot session. [VS Code agent harnesses](https://code.visualstudio.com/docs/agents/run/agent-harnesses)
 
+### Ask Squad with @xdev in the Chat view
+
+In VS Code's **Chat** view, write to `@xdev`. A message goes to Squad's Lead; its reply and the plan it proposes appear in the chat with **Approve plan** and **Open Squad Board** buttons. **Approve plan** asks first, then makes the plan's tasks runs; no step starts until you run it.
+
+| Command | What it does |
+| --- | --- |
+| `/status` | The SDLC stage, the pending plan, the Squad Board counts, and steps waiting for an answer |
+| `/start #12`, `/start owner/repo#12`, `/start <issue URL>`, `/start <brief>` | Starts an SDLC workflow |
+| `/draft` | Does the current stage's work with its role: a draft, Lead's plan, or the checks |
+| `/report` | The SDLC report |
+| `/board` | Opens the Squad Board |
+
+`@xdev` needs an extension that provides VS Code's Chat view, such as GitHub Copilot Chat. **xDev AI: Approve Squad Plan** approves the pending plan from the Command Palette too.
+
+### Move tasks on the Squad Board
+
+Run **xDev AI: Open Squad Board**, or click the board button on the Squad view. The board shows the tasks of the plan waiting for approval and the steps of every run in **Backlog → Running → Blocked → Review → Done**. Drag a task to another column, or use its move link:
+
+| Move | Squad action |
+| --- | --- |
+| A planned task to **Running** | Approves the plan; its tasks become runs |
+| A run's next step to **Running** | Starts the step |
+| A blocked step to **Running** | Asks for the answer and continues the worker's session |
+| A failed step to **Running** | Runs it again |
+| A working step to **Backlog** | Stops it |
+| A run's next step to **Done** | Skips it |
+| A reviewed step to **Done** | Finishes the run and commits its worktree; remaining steps are skipped |
+
+Columns that a task cannot move to are not drop targets, and the board says why. Stopping, skipping, and finishing ask first. **Open in Squad** shows the run in **Chat → Worker runs**.
+
 ### Run an AI SDLC workflow
+
+![The Workflow tab at the Verify stage: two checks passed, ready to approve](docs/images/sdlc-workflow.png)
 
 A workflow takes one change from requirements to a release commit: **Requirements → Design → Plan → Build → Verify → Release**. Plan, Build, Verify, and Release do real work in Squad: a Squad plan, worker runs on a git worktree, check commands, and a commit of the release notes. They do not stop at text.
 
@@ -451,11 +485,11 @@ npm run package
 
 ## Release an extension version
 
-[GitHub Actions](https://github.com/xdev-asia/vscode-ai-profiles/actions/workflows/publish.yml) tests and packages every pull request and push to `main`. Add the version's notes to [CHANGELOG.md](CHANGELOG.md) under a heading such as `## 0.6.1 - 2026-11-19`. Push a version tag such as `v0.6.1` that matches `package.json`. The workflow uses that changelog entry for the GitHub Release, attaches the tested VSIX, and publishes the same VSIX to both registries.
+[GitHub Actions](https://github.com/xdev-asia/vscode-ai-sdlc/actions/workflows/publish.yml) tests and packages every pull request and push to `main`. Add the version's notes to [CHANGELOG.md](CHANGELOG.md) under a heading such as `## 0.6.1 - 2026-11-19`. Push a version tag such as `v0.6.1` that matches `package.json`. The workflow uses that changelog entry for the GitHub Release, attaches the tested VSIX, and publishes the same VSIX to both registries.
 
-- **VS Code Marketplace.** Create or select the `xdev-asia` publisher and add a Trusted Publishing policy in [Manage Publishers & Extensions](https://marketplace.visualstudio.com/manage). Set the repository owner to `xdev-asia`, repository to `vscode-ai-profiles`, and workflow to `publish.yml`. Leave the environment blank.
-- **Open VSX (code-server).** Declare the extension license in `package.json` and include the license file. Sign the [Open VSX Publisher Agreement](https://open-vsx.org/publisher-agreement-v1.1) and create the `xdev-asia` namespace. Publish the first VSIX through the [Open VSX upload page](https://open-vsx.org/publish), or save an Open VSX access token as `OVSX_PAT` in the [repository's Actions secrets](https://github.com/xdev-asia/vscode-ai-profiles/settings/secrets/actions) to publish from CI. After the first version is active, the [namespace owner](https://github.com/eclipse-openvsx/openvsx/wiki/Namespace-Access) can register the same owner, repository, and workflow for `xdev-asia.xdev-ai` under [Trusted Publishers](https://open-vsx.org/user-settings/trusted-publishers). Remove `OVSX_PAT` after registration to use short-lived credentials for subsequent releases. [Open VSX trusted publishing](https://github.com/eclipse-openvsx/openvsx/wiki/Trusted-Publishing)
+- **VS Code Marketplace.** Create or select the `xdev-asia` publisher and add a Trusted Publishing policy in [Manage Publishers & Extensions](https://marketplace.visualstudio.com/manage). Set the repository owner to `xdev-asia`, repository to `vscode-ai-sdlc`, and workflow to `publish.yml`. Leave the environment blank.
+- **Open VSX (code-server).** Declare the extension license in `package.json` and include the license file. Sign the [Open VSX Publisher Agreement](https://open-vsx.org/publisher-agreement-v1.1) and create the `xdev-asia` namespace. Publish the first VSIX through the [Open VSX upload page](https://open-vsx.org/publish), or save an Open VSX access token as `OVSX_PAT` in the [repository's Actions secrets](https://github.com/xdev-asia/vscode-ai-sdlc/settings/secrets/actions) to publish from CI. After the first version is active, the [namespace owner](https://github.com/eclipse-openvsx/openvsx/wiki/Namespace-Access) can register the same owner, repository, and workflow for `xdev-asia.xdev-ai` under [Trusted Publishers](https://open-vsx.org/user-settings/trusted-publishers). Remove `OVSX_PAT` after registration to use short-lived credentials for subsequent releases. [Open VSX trusted publishing](https://github.com/eclipse-openvsx/openvsx/wiki/Trusted-Publishing)
 
 ## License
 
-xDev AI is licensed under the [Apache License 2.0](https://github.com/xdev-asia/vscode-ai-profiles/blob/main/LICENSE).
+xDev AI is licensed under the [Apache License 2.0](https://github.com/xdev-asia/vscode-ai-sdlc/blob/main/LICENSE).
