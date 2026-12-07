@@ -15,7 +15,7 @@ import {
 } from './mcp-control';
 import type { McpConnection, McpTool } from './mcp-transport';
 import { artifactContentLimit, artifactDescriptionLimit, artifactKinds, artifactNameLimit, type SquadArtifact } from './squad-artifacts';
-import { approvers, chatPromptLimit, poolModes, workerCli, workerProviders, type LiveActivity, type PoolMode, type RunRecord, type RunStep, type SquadChat, type SquadChatEntry } from './squad-chat';
+import { approvers, chatPromptLimit, poolModes, workerCli, workerProviders, type LiveActivity, type PoolMode, type DeliveryPlan, type RunRecord, type RunStep, type SquadChat, type SquadChatEntry } from './squad-chat';
 import {
   maxNoteLength, maxTags, terminalProfileId, terminalProviderIds, type TerminalProfile, type TerminalProfiles, type TerminalProvider
 } from './terminal-profiles';
@@ -635,6 +635,21 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
       }
     }, required);
 
+  const delivery = () => {
+    if (!squad.delivery) throw new Error('Merging and pushing are not available in this window.');
+    return squad.delivery;
+  };
+  /** Merges, pushes, and deploys need the user's yes every time: in the client, or in a VS Code dialog. */
+  const deliver = async (name: string, args: Record<string, unknown>, plan: DeliveryPlan | string, signal: AbortSignal) => {
+    if (typeof plan === 'string') return { done: false, note: plan };
+    if (viaClient()) {
+      return defer(name, args, plan.title, plan.detail, plan.label, () => plan.apply(), () => {
+        if (squadLevel() !== 'run') throw new Error('Running Squad work was turned off while this waited.');
+      });
+    }
+    if (!await confirm(plan.title, plan.detail, plan.label, signal)) return declinedByUser;
+    return { done: true, ...await plan.apply() };
+  };
   const squadReadTools = [
     squadReadTool('squad_status', 'See xDev Squad: whether a worker is running and what it is doing, the pending plan, the account each role uses, the account pool mode, and every kept run with the status of its steps (active, done, or stopped).', {}, async () => {
       const snapshot = squad.snapshot();
@@ -777,10 +792,21 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
       await squad.resolveConflicts(findRun(runId).id, typeof sourceRunId === 'string' && sourceRunId ? findRun(sourceRunId).id : undefined, account);
       return { run: runView(findRun(runId)), note: 'Run the new Implement steps with xdev_squad_run_step, then the checks.' };
     }),
-    squadRunTool('squad_finish_run', 'End a run now: remaining steps are skipped and each worktree is committed to its local branch. Nothing is merged or pushed; the user does that in VS Code.', runArg, async ({ runId }) => {
+    squadRunTool('squad_finish_run', 'End a run now: remaining steps are skipped and each worktree is committed to its local branch. Nothing is merged or pushed; xdev_squad_merge, xdev_squad_push, and xdev_squad_deploy do that after the user confirms.', runArg, async ({ runId }) => {
       await squad.finish(runId);
-      return { run: runView(findRun(runId)), note: 'Committed locally. Merging, pushing, and deploying stay with the user in VS Code.' };
+      return { run: runView(findRun(runId)), note: 'Committed locally. Merge, push, or deploy with xdev_squad_merge, xdev_squad_push, or xdev_squad_deploy; each asks the user first.' };
     }),
+    squadRunTool('squad_merge', 'Merge a finished run\'s committed branches into the branch each repository\'s checkout is on, locally. Nothing is pushed. Always asks the user first.', runArg,
+      async ({ runId }, signal) => deliver('squad_merge', { runId }, await delivery().merge(findRun(runId).id), signal), ['runId']),
+    squadRunTool('squad_push', 'Push a finished run\'s branches and, on GitLab, open or update a merge request (on GitHub the remote may print a pull request link). Teammates see the branch. Always asks the user first.', {
+      ...runArg,
+      target: { type: 'string', maxLength: 200, description: 'Branch the merge request targets. Defaults to the project\'s configured target or the run\'s base branch.' },
+      title: { type: 'string', maxLength: 200, description: 'Merge request title, following the team\'s convention. Defaults to the run\'s name.' }
+    }, async ({ runId, target, title }, signal) => deliver('squad_push', { runId, target, title }, await delivery().push(findRun(runId).id, {
+      target: typeof target === 'string' && target.trim() ? target : undefined, title: typeof title === 'string' && title.trim() ? title : undefined
+    }), signal), ['runId']),
+    squadRunTool('squad_deploy', 'Ask for a deploy of a pushed run: for each repository with a deploy target (xdevAi.squad.deployTargets), opens a GitLab merge request from → to and checks health. Merging that request, which starts the pipeline, stays with people in GitLab. Always asks the user first.', runArg,
+      async ({ runId }, signal) => deliver('squad_deploy', { runId }, await delivery().deploy(findRun(runId).id), signal), ['runId']),
     squadRunTool('squad_stop', 'Stop Squad work that is running now: the step of one run when runId is given, otherwise every step and request.', runArg, ({ runId }) => {
       squad.cancel(typeof runId === 'string' && runId ? findRun(runId).id : undefined);
       return activity();

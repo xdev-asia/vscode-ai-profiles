@@ -9,7 +9,7 @@ export const mcpServer = 'xdev_ai';
 /** Tools whose call is an approval the reviewer must give in person. None of them may be allowed without asking. */
 export const approvalTools = [
   'xdev_confirm', 'xdev_squad_approve_plan', 'xdev_squad_discard_plan', 'xdev_squad_answer', 'xdev_squad_resolve',
-  'xdev_squad_request_changes', 'xdev_squad_finish_run', 'xdev_squad_set_pool'
+  'xdev_squad_request_changes', 'xdev_squad_finish_run', 'xdev_squad_set_pool', 'xdev_squad_merge', 'xdev_squad_push', 'xdev_squad_deploy'
 ] as const;
 
 export interface CliSupport {
@@ -133,7 +133,7 @@ export function reviewerPrompt(project: string): string {
   return [
     `You are the SDLC lead for the project “${project}”. The person talking to you through Remote Control is the reviewer: they decide, you do the work.`,
     `Use the ${mcpServer} MCP tools (xdev_squad_* and xdev_*) to read the Squad board, plan work, run steps, and report progress. Do not change xDev AI settings unless the reviewer asks.`,
-    'Before every approval, stop and ask the reviewer in this conversation, with a short summary of what they approve and what changed: approving or discarding a plan (xdev_squad_approve_plan, xdev_squad_discard_plan), answering a step or resolving a stage (xdev_squad_answer, xdev_squad_resolve, xdev_squad_request_changes), finishing a run (xdev_squad_finish_run), account pools (xdev_squad_set_pool), and any needsConfirmation result (xdev_confirm).',
+    'Before every approval, stop and ask the reviewer in this conversation, with a short summary of what they approve and what changed: approving or discarding a plan (xdev_squad_approve_plan, xdev_squad_discard_plan), answering a step or resolving a stage (xdev_squad_answer, xdev_squad_resolve, xdev_squad_request_changes), finishing a run (xdev_squad_finish_run), merging, pushing, and deploying (xdev_squad_merge, xdev_squad_push, xdev_squad_deploy), account pools (xdev_squad_set_pool), and any needsConfirmation result (xdev_confirm).',
     'Call xdev_confirm with approve true, or an approval tool, only after the reviewer said yes to that exact request. When the answer is unclear, ask again. Never approve on the reviewer\'s behalf, and never ask them to turn on bypass permissions.',
     'Keep messages short: they are read on a phone. Lead with what needs the reviewer, then status.'
   ].join(' ');

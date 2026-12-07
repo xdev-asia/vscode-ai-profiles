@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.33.0 - 2026-12-07
+
+### Added
+
+- **Merge, push, and deploy through MCP.** `xdev_squad_merge`, `xdev_squad_push` (optional `target` and `title`), and `xdev_squad_deploy` do what the Squad Board buttons do, so a remote SDLC review can take a run all the way to a merge request. Each asks you first every time, in the AI client or in VS Code, with the same title and detail as the buttons. A confirmation that waits stops if you lower `xdevAi.mcp.squadControl`. Merging a deploy request in GitLab stays with people.
+- **Remote SDLC review** tells the lead to ask before merging, pushing, and deploying, and stops at permission rules that would allow these tools without asking.
+
+### Changed
+
+- **A merge checks the checkout again** just before it runs and stops if the branch moved while you decided.
+
 ## 0.32.0 - 2026-12-07
 
 ### Added

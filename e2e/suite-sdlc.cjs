@@ -13,6 +13,7 @@ exports.run = async () => {
   let token;
   let url;
   let terminal;
+  let releaseRun;
   const client = () => until(() => connect(url, token).catch(() => undefined), 15_000, 'Connecting to the MCP server');
 
   await step('the extension activates and its MCP server starts', async () => {
@@ -69,6 +70,7 @@ exports.run = async () => {
       await approve();
       const done = await approve('## 0.1.0\n\n### Added\n\n- RELEASE.md (REQ-1)');
       if (done.stage !== null) throw new Error(`not complete: ${JSON.stringify(done)}`);
+      releaseRun = run.id;
       const tree = run.repositories[0];
       const changelog = readFileSync(join(tree.worktree, 'CHANGELOG.md'), 'utf8');
       if (!changelog.includes('- RELEASE.md (REQ-1)')) throw new Error(`CHANGELOG.md: ${changelog}`);
@@ -175,6 +177,41 @@ exports.run = async () => {
       vscode.window.showWarningMessage = showWarningMessage;
       vscode.window.showInformationMessage = showInformationMessage;
       await vscode.workspace.getConfiguration('xdevAi.squad.team').update('enabled', undefined, vscode.ConfigurationTarget.Global);
+      await session.close();
+    }
+  });
+
+  await step('a remote reviewer merges and pushes the release run through MCP, and nothing happens before each yes', async () => {
+    const folder = vscode.workspace.workspaceFolders[0].uri.fsPath;
+    const remote = process.env.XDEV_E2E_REMOTE;
+    const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+    const { client: session, call } = await client();
+    try {
+      let run = await call('xdev_squad_run', { runId: releaseRun });
+      if (run.status === 'active') ({ run } = await call('xdev_squad_finish_run', { runId: releaseRun }));
+      const branch = run.repositories[0].branch;
+      const head = git(folder, 'rev-parse', 'HEAD');
+      const merge = await call('xdev_squad_merge', { runId: releaseRun });
+      if (!merge.needsConfirmation || !/^Merge .* into main\?$/.test(merge.title)) throw new Error(JSON.stringify(merge));
+      if (git(folder, 'rev-parse', 'HEAD') !== head) throw new Error('merged before the yes');
+      const merged = await call('xdev_confirm', { confirmId: merge.confirmId, approve: true });
+      if (!/^Merged /.test(merged.summary)) throw new Error(JSON.stringify(merged));
+      if (!existsSync(join(folder, 'RELEASE.md'))) throw new Error('RELEASE.md is not on main');
+
+      const push = await call('xdev_squad_push', { runId: releaseRun, target: 'main', title: 'feat: add RELEASE.md' });
+      if (!push.needsConfirmation || !push.detail.includes('Title: feat: add RELEASE.md')) throw new Error(JSON.stringify(push));
+      const declined = await call('xdev_confirm', { confirmId: push.confirmId, approve: false });
+      if (declined.done !== false) throw new Error(JSON.stringify(declined));
+      if (git(remote, 'branch', '--list', branch)) throw new Error('pushed after a no');
+      const again = await call('xdev_squad_push', { runId: releaseRun, target: 'main', title: 'feat: add RELEASE.md' });
+      const pushed = await call('xdev_confirm', { confirmId: again.confirmId, approve: true });
+      if (!/^Pushed /.test(pushed.summary)) throw new Error(JSON.stringify(pushed));
+      if (!git(remote, 'branch', '--list', branch)) throw new Error(`${branch} is not on the remote`);
+
+      const deploy = await call('xdev_squad_deploy', { runId: releaseRun }).then(result => JSON.stringify(result), error => String(error.message ?? error));
+      if (!/deploy target/.test(deploy)) throw new Error(`deploy without a target: ${deploy}`);
+      return `${branch} merged into main and pushed`;
+    } finally {
       await session.close();
     }
   });

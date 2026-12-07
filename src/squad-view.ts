@@ -9,7 +9,7 @@ import {
 } from './terminal-profiles';
 import { chat, providers } from './core';
 import { isRole, noteLimit, readTask, roles, SquadStore, type Role } from './squad';
-import { approvalSettings, disposableRun, limitActions, poolModes, runName, settledAt, SquadChat, type RunTree, type SquadOptions, type WorkerHost } from './squad-chat';
+import { approvalSettings, disposableRun, limitActions, poolModes, runName, settledAt, SquadChat, type DeliveryPlan, type RunRecord, type RunTree, type SquadDelivery, type SquadOptions, type WorkerHost } from './squad-chat';
 import { readClaudeQuota } from './account-usage';
 import { highestUse, type UsageStatus } from './usage-status';
 import { allEnvFiles, envFilesFor, loadEnv } from './squad-env';
@@ -278,6 +278,7 @@ export function registerSquad(
       if (focused) void view.refresh();
     })
   );
+  view.teamChat.delivery = view.delivery;
   view.registerChatTools();
   registerXdevParticipant(context, view.teamChat);
   void view.configureTeam();
@@ -1689,29 +1690,63 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     await vscode.window.showTextDocument(document, { preview: true });
   }
 
-  /** Merges every committed repository of the run into the branch its checkout is on, locally, after one confirmation. */
+  /** Shows a delivery plan in a VS Code dialog and makes the change after the user's yes. */
+  private async confirmDelivery(plan: DeliveryPlan | string, open: string): Promise<void> {
+    if (typeof plan === 'string') {
+      void vscode.window.showInformationMessage(plan);
+      return;
+    }
+    if (await vscode.window.showWarningMessage(plan.title, { modal: true, detail: plan.detail }, plan.label) !== plan.label) return;
+    const { summary, links } = await plan.apply();
+    if (!links.length) {
+      void vscode.window.showInformationMessage(summary);
+      return;
+    }
+    const label = links.length > 1 ? `${open}s` : open;
+    if (await vscode.window.showInformationMessage(summary, label) === label) {
+      for (const link of links) await vscode.env.openExternal(vscode.Uri.parse(link));
+    }
+  }
+
+  /** Merging, pushing, and deploying for MCP clients: the same plans the buttons show. */
+  readonly delivery: SquadDelivery = {
+    merge: runId => this.mergePlan(runId),
+    push: (runId, options) => this.pushPlan(runId, options),
+    deploy: runId => this.deployPlan(runId)
+  };
+
   private async mergeRun(id: unknown): Promise<void> {
+    await this.confirmDelivery(await this.mergePlan(id), 'Open');
+  }
+
+  /** Merges every committed repository of the run into the branch its checkout is on, locally. */
+  private async mergePlan(id: unknown): Promise<DeliveryPlan> {
     const run = this.requireRun(id);
     const trees = (run.trees ?? []).filter(tree => tree.commit && !tree.merged);
     if (!trees.length) throw new Error('This run has no committed changes to merge.');
     const targets = await Promise.all(trees.map(async tree => ({ tree, into: (await git(['rev-parse', '--abbrev-ref', 'HEAD'], tree.repo)).trim() })));
-    const merge = 'Merge';
     const multiple = trees.length > 1;
-    if (await vscode.window.showWarningMessage(multiple ? `Merge ${trees[0].branch} in ${trees.length} repositories?` : `Merge ${trees[0].branch} into ${targets[0].into}?`, {
-      modal: true,
-      detail: `${targets.map(({ tree, into }) => `${multiple ? `${tree.target}: into ${into} · ` : ''}${tree.files ?? 0} changed files`).join('\n')}\nNothing is pushed. Commit or stash local changes first.${multiple ? '' : `\n\n${trees[0].stat ?? ''}`}`
-    }, merge) !== merge) return;
-    const merged: string[] = [];
-    for (const { tree, into } of targets) {
-      try {
-        await git(['merge', '--no-ff', '--no-edit', tree.branch], tree.repo);
-      } catch (error) {
-        throw new Error(`${multiple ? `${tree.target}: ` : ''}${error instanceof Error ? error.message : 'Merge failed.'}${merged.length ? ` Already merged: ${merged.join(', ')}.` : ''}`);
+    return {
+      title: multiple ? `Merge ${trees[0].branch} in ${trees.length} repositories?` : `Merge ${trees[0].branch} into ${targets[0].into}?`,
+      detail: `${targets.map(({ tree, into }) => `${multiple ? `${tree.target}: into ${into} · ` : ''}${tree.files ?? 0} changed files`).join('\n')}\nNothing is pushed. Commit or stash local changes first.${multiple ? '' : `\n\n${trees[0].stat ?? ''}`}`,
+      label: 'Merge',
+      apply: async () => {
+        const merged: string[] = [];
+        for (const { tree, into } of targets) {
+          // The checkout may have moved while the user read the dialog.
+          const now = (await git(['rev-parse', '--abbrev-ref', 'HEAD'], tree.repo)).trim();
+          if (now !== into) throw new Error(`${multiple ? `${tree.target}: ` : ''}the checkout moved from ${into} to ${now}. Nothing more was merged.${merged.length ? ` Already merged: ${merged.join(', ')}.` : ''}`);
+          try {
+            await git(['merge', '--no-ff', '--no-edit', tree.branch], tree.repo);
+          } catch (error) {
+            throw new Error(`${multiple ? `${tree.target}: ` : ''}${error instanceof Error ? error.message : 'Merge failed.'}${merged.length ? ` Already merged: ${merged.join(', ')}.` : ''}`);
+          }
+          await this.teamChat.recordMerge(run.id, tree.target, into);
+          merged.push(multiple ? tree.target : into);
+        }
+        return { summary: `Merged ${trees[0].branch}${multiple ? ` in ${merged.join(', ')}` : ` into ${merged[0]}`}. Remove the run when you no longer need its worktree.`, links: [] };
       }
-      await this.teamChat.recordMerge(run.id, tree.target, into);
-      merged.push(multiple ? tree.target : into);
-    }
-    void vscode.window.showInformationMessage(`Merged ${trees[0].branch}${multiple ? ` in ${merged.join(', ')}` : ` into ${merged[0]}`}. Remove the run when you no longer need its worktree.`);
+    };
   }
 
   /**
@@ -1720,6 +1755,24 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
    */
   private async pushRun(id: unknown): Promise<void> {
     const run = this.requireRun(id);
+    const preview = await this.pushTargets(run);
+    // One target branch for all repositories keeps the dialogs short; when they differ, each keeps its own (shown before pushing).
+    const target = preview.differ ? undefined : await vscode.window.showInputBox({
+      title: preview.mergeRequests ? 'Target branch for the merge request' : 'Branch the pull request should target',
+      value: preview.plans[0].target, prompt: preview.plans.length > 1 ? `Used for ${preview.plans.map(plan => plan.tree.target).join(', ')}.` : undefined,
+      validateInput: value => validBranch(value.trim()) ? undefined : 'Enter a branch name.'
+    });
+    if (!preview.differ && !target) return;
+    const title = await vscode.window.showInputBox({
+      title: preview.mergeRequests ? 'Merge request title' : 'Title', value: runName(run),
+      prompt: 'Teammates see this title. Follow your team\'s convention, for example "test(api): add date parser tests".',
+      validateInput: value => value.trim() ? undefined : 'Enter a title.'
+    });
+    if (!title) return;
+    await this.confirmDelivery(await this.pushPlan(run.id, { target, title }), 'Open merge request');
+  }
+
+  private async pushTargets(run: RunRecord) {
     if (run.status === 'active') throw new Error('Finish the run before pushing it.');
     const trees = (run.trees ?? []).filter(tree => tree.commit);
     if (!trees.length) throw new Error('This run has no committed changes to push.');
@@ -1732,44 +1785,35 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       const shared = configured && (await this.worktrees.hasRemoteBranch(tree.repo, remote.name, configured)) ? configured : undefined;
       return { tree, remote, target: own || shared || tree.source || await this.worktrees.defaultTarget(tree, remote.name) };
     }));
-    const multiple = plans.length > 1;
     const mergeRequests = plans.some(plan => mode === 'gitlab' || (mode === 'auto' && plan.remote.host === 'gitlab'));
-    const differ = new Set(plans.map(plan => plan.target)).size > 1;
-    // One target branch for all repositories keeps the dialogs short; when they differ, each keeps its own (shown before pushing).
-    const asked = differ ? plans[0].target : await vscode.window.showInputBox({
-      title: mergeRequests ? 'Target branch for the merge request' : 'Branch the pull request should target',
-      value: plans[0].target, prompt: multiple ? `Used for ${plans.map(plan => plan.tree.target).join(', ')}.` : undefined,
-      validateInput: value => validBranch(value.trim()) ? undefined : 'Enter a branch name.'
-    });
-    if (!asked) return;
-    if (!differ) for (const plan of plans) plan.target = asked.trim();
-    const target = asked;
-    const title = await vscode.window.showInputBox({
-      title: mergeRequests ? 'Merge request title' : 'Title', value: runName(run),
-      prompt: 'Teammates see this title. Follow your team\'s convention, for example "test(api): add date parser tests".',
-      validateInput: value => value.trim() ? undefined : 'Enter a title.'
-    });
-    if (!title) return;
+    return { mode, plans, mergeRequests, differ: new Set(plans.map(plan => plan.target)).size > 1 };
+  }
+
+  private async pushPlan(id: unknown, options: { target?: string; title?: string }): Promise<DeliveryPlan> {
+    const run = this.requireRun(id);
+    const { mode, plans, mergeRequests, differ } = await this.pushTargets(run);
+    const target = options.target?.trim();
+    if (target !== undefined && !validBranch(target)) throw new Error('The target is not a valid branch name.');
+    if (target && differ) throw new Error('The repositories of this run target different branches; leave the target out.');
+    if (target) for (const plan of plans) plan.target = target;
+    const title = (options.title ?? runName(run)).replace(/\s+/g, ' ').trim().slice(0, 200);
+    if (!title) throw new Error('Give the merge request a title.');
+    const multiple = plans.length > 1;
     const ahead = await Promise.all(plans.map(plan => this.worktrees.ahead(plan.tree, plan.remote.name, plan.target)));
-    const push = mergeRequests ? 'Push and open merge request' : 'Push';
-    const lines = plans.map((plan, index) => `${multiple ? `${plan.tree.target}: ` : ''}${plan.tree.branch} → ${plan.remote.name} (${plan.remote.url})${differ ? ` · into ${plan.target}` : ''}${ahead[index] !== undefined ? ` · ${ahead[index]} commit${ahead[index] === 1 ? '' : 's'} not on ${plan.target}` : ''}`);
-    if (await vscode.window.showWarningMessage(`Push ${plans[0].tree.branch}${multiple ? ` in ${plans.length} repositories` : ''}?`, {
-      modal: true,
-      detail: `${lines.join('\n')}\n${mergeRequests ? `GitLab opens a merge request into ${differ ? 'each repository\'s target' : target.trim()} (or updates the open one).` : 'The remote may print a link to open a pull request.'} Teammates can see the branch once it is pushed.`
-    }, push) !== push) return;
-    for (const plan of plans) {
-      const result = await this.worktrees.push(plan.tree, { target: plan.target, title: title.trim(), mode });
-      await this.teamChat.recordPush(run.id, plan.tree.target, result);
-    }
-    const links = this.teamChat.run(run.id)?.trees?.flatMap(tree => tree.pushed?.url ? [tree.pushed.url] : []) ?? [];
-    if (links.length) {
-      const open = links.length > 1 ? 'Open merge requests' : 'Open merge request';
-      if (await vscode.window.showInformationMessage(`Pushed ${plans[0].tree.branch}.`, open) === open) {
-        for (const link of links) await vscode.env.openExternal(vscode.Uri.parse(link));
+    const lines = plans.map((plan, index) => `${multiple ? `${plan.tree.target}: ` : ''}${plan.tree.branch} → ${plan.remote.name} (${plan.remote.url}) · into ${plan.target}${ahead[index] !== undefined ? ` · ${ahead[index]} commit${ahead[index] === 1 ? '' : 's'} not on ${plan.target}` : ''}`);
+    return {
+      title: `Push ${plans[0].tree.branch}${multiple ? ` in ${plans.length} repositories` : ''}?`,
+      detail: `${lines.join('\n')}\nTitle: ${title}\n${mergeRequests ? `GitLab opens a merge request into ${differ ? 'each repository\'s target' : plans[0].target} (or updates the open one).` : 'The remote may print a link to open a pull request.'} Teammates can see the branch once it is pushed.`,
+      label: mergeRequests ? 'Push and open merge request' : 'Push',
+      apply: async () => {
+        for (const plan of plans) {
+          const result = await this.worktrees.push(plan.tree, { target: plan.target, title, mode });
+          await this.teamChat.recordPush(run.id, plan.tree.target, result);
+        }
+        const links = this.teamChat.run(run.id)?.trees?.flatMap(tree => tree.pushed?.url ? [tree.pushed.url] : []) ?? [];
+        return { summary: `Pushed ${plans[0].tree.branch}.`, links };
       }
-    } else {
-      void vscode.window.showInformationMessage(`Pushed ${plans[0].tree.branch}.`);
-    }
+    };
   }
 
   /**
@@ -1777,14 +1821,17 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
    * shows what would be deployed, and after you confirm opens a GitLab merge request from → to. Merging stays with you.
    */
   private async deployRun(id: unknown): Promise<void> {
+    await this.confirmDelivery(await this.deployPlan(id), 'Open merge request');
+  }
+
+  private async deployPlan(id: unknown): Promise<DeliveryPlan | string> {
     const run = this.requireRun(id);
     const items = (run.trees ?? []).flatMap(tree => {
       const target = deployFor(tree.target);
       return target && tree.pushed ? [{ tree, target }] : [];
     });
     if (!items.length) throw new Error('Push the run first, and set a deploy target for its repository in xdevAi.squad.deployTargets.');
-    const plans = [];
-    for (const { tree, target } of items) {
+    const check = async ({ tree, target }: (typeof items)[number]) => {
       const remote = await this.worktrees.remote(tree);
       const fetched = await this.worktrees.fetchBranch(tree.repo, remote.name, target.from);
       if (!fetched) throw new Error(`${remote.name}/${target.from} was not found for ${tree.target}.`);
@@ -1793,43 +1840,44 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       }
       const merged = tree.commit ? await this.worktrees.contains(tree.repo, remote.name, target.from, tree.commit) : false;
       const behind = target.to ? await this.worktrees.behind(tree.repo, remote.name, target.from, target.to) : undefined;
-      plans.push({ tree, target, remote, merged, behind });
-    }
+      return { tree, target, remote, merged, behind };
+    };
+    const plans: Awaited<ReturnType<typeof check>>[] = [];
+    // One repository at a time, so the fetches do not compete.
+    for (const item of items) plans.push(await check(item));
     const multiple = plans.length > 1;
     const lines = plans.map(plan => `${multiple || plan.tree.target !== '.' ? `${plan.tree.target}: ` : ''}${plan.target.to
       ? `${plan.remote.name}/${plan.target.from} → ${plan.target.to} · ${plan.behind === undefined ? 'unknown number of' : plan.behind} commit${plan.behind === 1 ? '' : 's'} to deploy`
       : `deploys when ${plan.target.from} changes; only the health check runs`}${plan.merged ? '' : `\n  This run's commit is not on ${plan.target.from} yet: its merge request is not merged (or was squashed).`}`);
     const requests = plans.filter(plan => plan.target.to && plan.behind !== 0);
     if (!requests.length && !plans.some(plan => plan.target.health || (!plan.target.to && plan.merged))) {
-      void vscode.window.showInformationMessage(`Nothing to deploy yet. ${lines.join(' ').replace(/\s+/g, ' ')}`);
-      return;
+      return `Nothing to deploy yet. ${lines.join(' ').replace(/\s+/g, ' ')}`;
     }
-    const confirm = requests.length ? (requests.length > 1 ? 'Open deploy merge requests' : 'Open deploy merge request') : 'Check health';
-    if (await vscode.window.showWarningMessage(requests.length ? 'Ask for a deploy?' : 'Nothing to merge for a deploy.', {
-      modal: true,
-      detail: `${lines.join('\n')}\n${requests.length ? 'GitLab opens a merge request for each; merging it starts the deploy pipeline. Teammates can see it.' : ''}`
-    }, confirm) !== confirm) return;
-    const mode = squadSetting<MergeRequestMode>('mergeRequests', 'auto');
-    for (const plan of plans) {
-      if (plan.target.to && plan.behind !== 0) {
-        const result = await this.worktrees.deploy(plan.tree.repo, {
-          from: plan.target.from, to: plan.target.to, branch: `xdev/deploy/${run.id.slice(0, 8)}`,
-          title: `Deploy ${plan.target.from} → ${plan.target.to}: ${runName(run)}`, mode
-        });
-        await this.teamChat.recordDeploy(run.id, plan.tree.target, { from: plan.target.from, to: plan.target.to, url: result.url });
-      } else if (!plan.target.to && plan.merged) {
-        // Merging into `from` is the deploy; until the run's merge request is merged there is nothing to record.
-        await this.teamChat.recordDeploy(run.id, plan.tree.target, { from: plan.target.from });
+    return {
+      title: requests.length ? 'Ask for a deploy?' : 'Nothing to merge for a deploy.',
+      detail: `${lines.join('\n')}\n${requests.length ? 'GitLab opens a merge request for each; merging it starts the deploy pipeline. Teammates can see it.' : ''}`,
+      label: requests.length ? (requests.length > 1 ? 'Open deploy merge requests' : 'Open deploy merge request') : 'Check health',
+      apply: async () => {
+        const mode = squadSetting<MergeRequestMode>('mergeRequests', 'auto');
+        for (const plan of plans) {
+          if (plan.target.to && plan.behind !== 0) {
+            const result = await this.worktrees.deploy(plan.tree.repo, {
+              from: plan.target.from, to: plan.target.to, branch: `xdev/deploy/${run.id.slice(0, 8)}`,
+              title: `Deploy ${plan.target.from} → ${plan.target.to}: ${runName(run)}`, mode
+            });
+            await this.teamChat.recordDeploy(run.id, plan.tree.target, { from: plan.target.from, to: plan.target.to, url: result.url });
+          } else if (!plan.target.to && plan.merged) {
+            // Merging into `from` is the deploy; until the run's merge request is merged there is nothing to record.
+            await this.teamChat.recordDeploy(run.id, plan.tree.target, { from: plan.target.from });
+          }
+        }
+        await this.checkHealth(run.id, false);
+        const record = this.teamChat.run(run.id);
+        const links = record?.trees?.flatMap(tree => tree.deploy?.url ? [tree.deploy.url] : []) ?? [];
+        const health = record?.trees?.flatMap(tree => tree.deploy?.health ? [`${tree.target === '.' ? '' : `${tree.target}: `}health ${tree.deploy.health.status}`] : []) ?? [];
+        return { summary: [links.length ? 'Deploy merge request ready. Merge it in GitLab to deploy.' : 'Deploy recorded.', ...health].join(' '), links };
       }
-    }
-    await this.checkHealth(run.id, false);
-    const links = this.teamChat.run(run.id)?.trees?.flatMap(tree => tree.deploy?.url ? [tree.deploy.url] : []) ?? [];
-    if (links.length) {
-      const open = links.length > 1 ? 'Open merge requests' : 'Open merge request';
-      if (await vscode.window.showInformationMessage('Deploy merge request ready. Merge it in GitLab to deploy.', open) === open) {
-        for (const link of links) await vscode.env.openExternal(vscode.Uri.parse(link));
-      }
-    }
+    };
   }
 
   /** Calls each deployed repository's health address and records the HTTP status (0 when it does not answer). */

@@ -349,3 +349,61 @@ test('the audit log has changes to the workflow, and a change the user declined 
   assert.equal((await call('account_remove', { id: idOf(1) })).done, false);
   assert.deepEqual(audited, [['account_remove', false, 'Declined by the user.']]);
 });
+
+test('merge, push, and deploy ask the user every time, in the client or in VS Code, and pass the target and title', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t, { window: { showWarningMessage: async () => { throw new Error('No VS Code dialog is expected.'); } } });
+  const { chat, accounts, profiles } = await squadWith();
+  const list = { list: async () => profiles };
+  let mode = 'client';
+  let squadLevel = 'run';
+  let yes = false;
+  const dialogs = [];
+  const host = {
+    level: () => 'read', squadLevel: () => squadLevel, confirmIn: () => mode,
+    confirm: async (title, detail, label) => { dialogs.push(title); return yes; },
+    notify: (_request, settled) => new Promise(resolve => void settled.then(() => resolve(undefined)))
+  };
+  const call = caller(xdevMcpTools(chat, accounts, list, host));
+  const { plan } = await call('squad_submit_plan', { request: 'Ship', summary: 'One step', tasks: [{ role: 'Review', brief: 'Look' }] });
+  const { run } = await call('squad_approve_plan', { planId: plan.id, approver: 'human' });
+  await assert.rejects(call('squad_merge', { runId: run.id }), /not available in this window/);
+
+  const applied = [];
+  const planOf = (kind, extra = {}) => ({
+    title: `${kind} xdev/squad/1?`, detail: `${kind} detail`, label: kind,
+    apply: async () => { applied.push([kind, extra]); return { summary: `${kind} done`, links: kind === 'Push' ? ['https://gitlab.example/mr/1'] : [] }; }
+  });
+  const asked = [];
+  chat.delivery = {
+    merge: async id => { asked.push(['merge', id]); return planOf('Merge'); },
+    push: async (id, options) => { asked.push(['push', id, options]); return planOf('Push', options); },
+    deploy: async () => 'Nothing to deploy yet.'
+  };
+
+  const merge = await call('squad_merge', { runId: run.id });
+  assert.equal(merge.needsConfirmation, true);
+  assert.equal(merge.title, 'Merge xdev/squad/1?');
+  assert.deepEqual(applied, [], 'nothing merges before the user says yes');
+  assert.deepEqual(await call('confirm', { confirmId: merge.confirmId, approve: true }), { summary: 'Merge done', links: [] });
+  assert.equal(applied.length, 1);
+
+  const push = await call('squad_push', { runId: run.id, target: ' develop ', title: '' });
+  assert.deepEqual(asked.at(-1), ['push', run.id, { target: ' develop ', title: undefined }]);
+  squadLevel = 'read';
+  await assert.rejects(call('confirm', { confirmId: push.confirmId, approve: true }), /turned off while this waited/);
+  assert.equal(applied.length, 1, 'lowering the level stops a waiting push');
+  await assert.rejects(call('squad_push', { runId: run.id }), /turned off/);
+  squadLevel = 'run';
+
+  assert.deepEqual(await call('squad_deploy', { runId: run.id }), { done: false, note: 'Nothing to deploy yet.' });
+
+  // Confirmations in VS Code: a dialog every time; no means nothing happens.
+  mode = 'vscode';
+  assert.deepEqual(await call('squad_push', { runId: run.id }), { done: false, reason: 'Declined. Do not retry unless the user asks again.' });
+  assert.equal(applied.length, 1);
+  yes = true;
+  assert.deepEqual(await call('squad_push', { runId: run.id, target: 'main', title: 'feat: ship' }),
+    { done: true, summary: 'Push done', links: ['https://gitlab.example/mr/1'] });
+  assert.deepEqual(applied.at(-1), ['Push', { target: 'main', title: 'feat: ship' }]);
+  assert.deepEqual(dialogs, ['Push xdev/squad/1?', 'Push xdev/squad/1?']);
+});
