@@ -198,14 +198,14 @@ function issueClis(): IssueClis {
 
 /** Runs gh or glab in the workspace folder, and says how to fix a missing CLI or a missing sign-in. */
 function issueExec(provider: IssueRef['provider']) {
+  const cli = provider === 'github' ? 'GitHub CLI (gh)' : 'GitLab CLI (glab)';
+  const setting = provider === 'github' ? 'xdevAi.sdlc.githubCli' : 'xdevAi.sdlc.gitlabCli';
   return async (command: string, args: readonly string[], input?: string) => {
     if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace to read or comment on issues.');
     try {
-      return await execCli(command, args, { cwd: workspaceFolder(), input, timeoutMs: 30_000 });
+      return await execCli(command, args, { cwd: workspaceFolder(), input, timeoutMs: 30_000, product: { name: cli, setting } });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      const cli = provider === 'github' ? 'GitHub CLI (gh)' : 'GitLab CLI (glab)';
-      const setting = provider === 'github' ? 'xdevAi.sdlc.githubCli' : 'xdevAi.sdlc.gitlabCli';
       if (/was not found/.test(message)) throw new Error(`${message} Install the ${cli} on the workspace host, or set ${setting} to its path.`);
       if (/auth|login|401|403|token/i.test(message)) throw new Error(`${message} Sign in with "${command} auth login".`);
       throw new Error(message);

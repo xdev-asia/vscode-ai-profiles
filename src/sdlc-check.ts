@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { launch } from './squad-worker';
 import { checkOutput, insertChangelog } from './workflow';
 
 export interface CheckResult {
@@ -80,9 +81,20 @@ export async function writeChangelog(folder: string, entry: string): Promise<voi
  * Runs a CLI such as gh or glab without a shell, with optional standard input, and resolves with its output.
  * A missing CLI is reported by name so the user knows what to install or set.
  */
-export function execCli(command: string, args: readonly string[], options: { cwd?: string; input?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv } = {}): Promise<string> {
+export function execCli(
+  command: string, args: readonly string[],
+  options: { cwd?: string; input?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv; product?: { name: string; setting: string } } = {}
+): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { cwd: options.cwd, env: options.env ?? process.env, stdio: ['pipe', 'pipe', 'pipe'], shell: false });
+    // A CLI installed as a .cmd script on Windows runs through cmd.exe, which refuses values it cannot pass safely.
+    let start: { command: string; args: string[] };
+    try {
+      start = launch(command, args, process.platform, process.env.ComSpec, options.product ?? { name: command, setting: 'its setting' });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    const child = spawn(start.command, start.args, { cwd: options.cwd, env: options.env ?? process.env, stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true });
     let stdout = '';
     let stderr = '';
     const timer = setTimeout(() => child.kill(), options.timeoutMs ?? 30_000);
