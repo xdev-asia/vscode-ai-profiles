@@ -14,7 +14,7 @@ Use VS Code **1.95 or later**, or a code-server release that includes VS Code 1.
 - **VS Code Remote.** Open your remote workspace and install xDev AI under the remote host in the Extensions view.
 - **code-server.** Install from [Open VSX](https://open-vsx.org/extension/xdev-asia/xdev-ai) through the Extensions view or run `code-server --install-extension xdev-asia.xdev-ai` on the server.
 
-For manual installation, download the `.vsix` from [GitHub Releases](https://github.com/xdev-asia/vscode-ai-profiles/releases) and run **Extensions: Install from VSIX…** in your workspace. On code-server you can also run `code-server --install-extension <path-to-vsix>`.
+For manual installation, download the `.vsix` from [GitHub Releases](https://github.com/xdev-asia/vscode-ai-sdlc/releases) and run **Extensions: Install from VSIX…** in your workspace. On code-server you can also run `code-server --install-extension <path-to-vsix>`.
 
 See what's new under **Extensions → xDev AI → Changelog**, or read the [release history](CHANGELOG.md) on GitHub.
 
@@ -485,11 +485,11 @@ npm run package
 
 ## Release an extension version
 
-[GitHub Actions](https://github.com/xdev-asia/vscode-ai-profiles/actions/workflows/publish.yml) tests and packages every pull request and push to `main`. Add the version's notes to [CHANGELOG.md](CHANGELOG.md) under a heading such as `## 0.6.1 - 2026-11-19`. Push a version tag such as `v0.6.1` that matches `package.json`. The workflow uses that changelog entry for the GitHub Release, attaches the tested VSIX, and publishes the same VSIX to both registries.
+[GitHub Actions](https://github.com/xdev-asia/vscode-ai-sdlc/actions/workflows/publish.yml) tests and packages every pull request and push to `main`. Add the version's notes to [CHANGELOG.md](CHANGELOG.md) under a heading such as `## 0.6.1 - 2026-11-19`. Push a version tag such as `v0.6.1` that matches `package.json`. The workflow uses that changelog entry for the GitHub Release, attaches the tested VSIX, and publishes the same VSIX to both registries.
 
-- **VS Code Marketplace.** Create or select the `xdev-asia` publisher and add a Trusted Publishing policy in [Manage Publishers & Extensions](https://marketplace.visualstudio.com/manage). Set the repository owner to `xdev-asia`, repository to `vscode-ai-profiles`, and workflow to `publish.yml`. Leave the environment blank.
-- **Open VSX (code-server).** Declare the extension license in `package.json` and include the license file. Sign the [Open VSX Publisher Agreement](https://open-vsx.org/publisher-agreement-v1.1) and create the `xdev-asia` namespace. Publish the first VSIX through the [Open VSX upload page](https://open-vsx.org/publish), or save an Open VSX access token as `OVSX_PAT` in the [repository's Actions secrets](https://github.com/xdev-asia/vscode-ai-profiles/settings/secrets/actions) to publish from CI. After the first version is active, the [namespace owner](https://github.com/eclipse-openvsx/openvsx/wiki/Namespace-Access) can register the same owner, repository, and workflow for `xdev-asia.xdev-ai` under [Trusted Publishers](https://open-vsx.org/user-settings/trusted-publishers). Remove `OVSX_PAT` after registration to use short-lived credentials for subsequent releases. [Open VSX trusted publishing](https://github.com/eclipse-openvsx/openvsx/wiki/Trusted-Publishing)
+- **VS Code Marketplace.** Create or select the `xdev-asia` publisher and add a Trusted Publishing policy in [Manage Publishers & Extensions](https://marketplace.visualstudio.com/manage). Set the repository owner to `xdev-asia`, repository to `vscode-ai-sdlc`, and workflow to `publish.yml`. Leave the environment blank.
+- **Open VSX (code-server).** Declare the extension license in `package.json` and include the license file. Sign the [Open VSX Publisher Agreement](https://open-vsx.org/publisher-agreement-v1.1) and create the `xdev-asia` namespace. Publish the first VSIX through the [Open VSX upload page](https://open-vsx.org/publish), or save an Open VSX access token as `OVSX_PAT` in the [repository's Actions secrets](https://github.com/xdev-asia/vscode-ai-sdlc/settings/secrets/actions) to publish from CI. After the first version is active, the [namespace owner](https://github.com/eclipse-openvsx/openvsx/wiki/Namespace-Access) can register the same owner, repository, and workflow for `xdev-asia.xdev-ai` under [Trusted Publishers](https://open-vsx.org/user-settings/trusted-publishers). Remove `OVSX_PAT` after registration to use short-lived credentials for subsequent releases. [Open VSX trusted publishing](https://github.com/eclipse-openvsx/openvsx/wiki/Trusted-Publishing)
 
 ## License
 
-xDev AI is licensed under the [Apache License 2.0](https://github.com/xdev-asia/vscode-ai-profiles/blob/main/LICENSE).
+xDev AI is licensed under the [Apache License 2.0](https://github.com/xdev-asia/vscode-ai-sdlc/blob/main/LICENSE).

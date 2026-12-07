@@ -13,6 +13,11 @@
 
   `@xdev` needs a chat extension that provides VS Code's Chat view, such as GitHub Copilot Chat. **xDev AI: Approve Squad Plan** also approves the pending plan from the Command Palette.
 
+### Changed
+
+- The repository moved to [xdev-asia/vscode-ai-sdlc](https://github.com/xdev-asia/vscode-ai-sdlc). Links to the old name redirect.
+- The stage bar in **Workflow** keeps stage names apart in a narrow Squad view.
+
 ## 0.26.0 - 2026-12-07
 
 ### Added

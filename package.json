@@ -9,10 +9,10 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/xdev-asia/vscode-ai-profiles.git"
+    "url": "https://github.com/xdev-asia/vscode-ai-sdlc.git"
   },
   "bugs": {
-    "url": "https://github.com/xdev-asia/vscode-ai-profiles/issues"
+    "url": "https://github.com/xdev-asia/vscode-ai-sdlc/issues"
   },
   "engines": {
     "vscode": "^1.104.0",
