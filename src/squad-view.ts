@@ -21,15 +21,18 @@ import { folderSize, formatBytes, freeBytes, removeFolders, sessionFolder, sessi
 import { FileMemento, workspaceKey } from './squad-state';
 import { registerSquadTools } from './squad-tools';
 import { squadPage } from './squad-html';
+import { findCard, kanbanBoard, kanbanMove, kanbanPage, remainingSteps, type KanbanColumn } from './kanban';
 import { memoryTextLimit } from './squad-memory';
 import { exploreCode, findRepositories, hasCodegraph } from './squad-codegraph';
 import { codexWindowsSandboxes, runWorker, sessionIdPattern } from './squad-codex';
 import { launch, terminalArguments, validCommand, workerSummary, type WorkerSettings } from './squad-worker';
 import { git, validBranch, Worktrees, type MergeRequestMode } from './squad-worktree';
 import { mergeSkills, readSyncFolder, syncProfileSkills, writeSyncFolder } from './skill-sync';
+import { execCli, runCheck, writeChangelog } from './sdlc-check';
+import { commentIssue, fetchIssue, parseIssueRef, type IssueClis, type IssueRef } from './sdlc-issues';
 
 const viewId = 'xdevAi.squad';
-type SquadTab = 'workflow' | 'customizations' | 'memory' | 'project' | 'mcp';
+type SquadTab = 'chat' | 'workflow' | 'customizations' | 'memory' | 'project' | 'mcp';
 
 function squadSetting<T>(key: string, fallback: T): T {
   return vscode.workspace.getConfiguration('xdevAi.squad').get<T>(key) ?? fallback;
@@ -178,6 +181,44 @@ function workerEnv(role: Role, repo?: string): Pick<WorkerSettings, 'env' | 'den
   return { ...(env && Object.keys(env).length ? { env } : {}), ...(denyRead.length ? { denyRead } : {}) };
 }
 
+/**
+ * The SDLC Verify commands for a repository: xdevAi.sdlc.verifyCommands, else the allowed worker commands that
+ * look like checks (test, lint, build, typecheck). Never "*", and nothing in an untrusted workspace.
+ */
+function verifyCommandsFor(repo?: string): string[] {
+  if (!vscode.workspace.isTrusted) return [];
+  const configured = vscode.workspace.getConfiguration('xdevAi.sdlc').get<unknown[]>('verifyCommands', []).filter(validCommand);
+  const commands = configured.length ? configured : commandsFor(repo).filter(command => /\b(test|lint|build|check|typecheck|tsc|vet)\b/i.test(command));
+  return [...new Set(commands.filter(command => command !== '*'))].slice(0, 12);
+}
+
+function issueClis(): IssueClis {
+  const config = vscode.workspace.getConfiguration('xdevAi.sdlc');
+  return { github: config.get<string>('githubCli', 'gh').trim() || 'gh', gitlab: config.get<string>('gitlabCli', 'glab').trim() || 'glab' };
+}
+
+/** Runs gh or glab in the workspace folder, and says how to fix a missing CLI or a missing sign-in. */
+function issueExec(provider: IssueRef['provider']) {
+  const cli = provider === 'github' ? 'GitHub CLI (gh)' : 'GitLab CLI (glab)';
+  const setting = provider === 'github' ? 'xdevAi.sdlc.githubCli' : 'xdevAi.sdlc.gitlabCli';
+  return async (command: string, args: readonly string[], input?: string) => {
+    if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace to read or comment on issues.');
+    try {
+      return await execCli(command, args, { cwd: workspaceFolder(), input, timeoutMs: 30_000, product: { name: cli, setting } });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/was not found/.test(message)) throw new Error(`${message} Install the ${cli} on the workspace host, or set ${setting} to its path.`);
+      if (/auth|login|401|403|token/i.test(message)) throw new Error(`${message} Sign in with "${command} auth login".`);
+      throw new Error(message);
+    }
+  };
+}
+
+function checkTimeoutMs(): number {
+  const minutes = Number(vscode.workspace.getConfiguration('xdevAi.sdlc').get<number>('checkTimeoutMinutes', 15));
+  return (Number.isFinite(minutes) ? Math.min(Math.max(minutes, 1), 120) : 15) * 60_000;
+}
+
 function codegraphTimeoutMs(): number {
   const seconds = Number(squadSetting<number>('codegraphTimeoutSeconds', 20));
   return (Number.isFinite(seconds) ? Math.min(Math.max(seconds, 5), 300) : 20) * 1000;
@@ -199,6 +240,8 @@ export function registerSquad(
     vscode.window.registerWebviewViewProvider(viewId, view),
     vscode.commands.registerCommand('xdevAi.squad.open', () => vscode.commands.executeCommand(`${viewId}.focus`)),
     vscode.commands.registerCommand('xdevAi.squad.workflow', () => view.open('workflow')),
+    vscode.commands.registerCommand('xdevAi.squad.board', () => view.openBoard()),
+    vscode.commands.registerCommand('xdevAi.sdlc.report', () => view.openWorkflowReport()),
     vscode.commands.registerCommand('xdevAi.squad.customizations', () => view.open('customizations')),
     vscode.commands.registerCommand('xdevAi.squad.memory', () => view.open('memory')),
     vscode.commands.registerCommand('xdevAi.squad.project', () => view.open('project')),
@@ -264,6 +307,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
   private readonly running = new Map<Role, AbortController>();
   private readonly errors = new Map<Role, string>();
   private view?: vscode.WebviewView;
+  private board?: vscode.WebviewPanel;
   private requestedTab?: SquadTab;
   private chatTools: string[] = [];
   private ready = false;
@@ -325,6 +369,25 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
         }
       },
       options: squadOptions,
+      verifyCommands: verifyCommandsFor,
+      check: (cwd, command, signal) => {
+        if (!vscode.workspace.isTrusted) return Promise.reject(new Error('Trust this workspace to run checks.'));
+        const repo = relative(workspaceFolder() ?? cwd, cwd);
+        const env = workerEnv('Tests', repo && !repo.startsWith('..') ? repo : undefined).env;
+        return runCheck(cwd, command, signal, checkTimeoutMs(), env ? { ...process.env, ...env } : process.env);
+      },
+      writeChangelog,
+      issue: async reference => {
+        const folder = workspaceFolder();
+        const remote = folder ? await git(['remote', 'get-url', 'origin'], folder).catch(() => undefined) : undefined;
+        const ref = parseIssueRef(reference, remote);
+        return fetchIssue(ref, issueExec(ref.provider), issueClis());
+      },
+      commentIssue: (issue, body) => commentIssue(issue, body, issueExec(issue.provider), issueClis()),
+      issueSettings: () => {
+        const config = vscode.workspace.getConfiguration('xdevAi.sdlc');
+        return { comments: config.get<boolean>('issueComments', true), closeOnMerge: config.get<boolean>('closeIssueOnMerge', true) };
+      },
       quota: async profile => {
         // Codex: the rate-limit windows the account status last read. Claude Code: the newest sample of its status line.
         if (profile.provider !== 'claude') return highestUse(usage?.usage(terminalProfileId(profile)));
@@ -782,6 +845,16 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     view.webview.html = squadHtml(view.webview, media);
   }
 
+  /** Opens the SDLC report of the current workflow as an unsaved Markdown document. */
+  async openWorkflowReport(): Promise<void> {
+    try {
+      const document = await vscode.workspace.openTextDocument({ language: 'markdown', content: this.teamChat.workflowReport() });
+      await vscode.window.showTextDocument(document, { preview: false });
+    } catch (error) {
+      void vscode.window.showWarningMessage(error instanceof Error ? error.message : 'Could not build the SDLC report.');
+    }
+  }
+
   async open(tab: SquadTab): Promise<void> {
     this.requestedTab = tab;
     await vscode.commands.executeCommand(`${viewId}.focus`);
@@ -800,11 +873,88 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     clearInterval(this.pruneTimer);
     this.stateWatch?.dispose();
     this.view = undefined;
+    this.board?.dispose();
     this.teamChat.cancel();
     for (const controller of this.running.values()) controller.abort();
   }
 
+  /** Opens the Squad board: the tasks of the pending plan and of every run, in columns that dragging moves between. */
+  openBoard(): void {
+    if (this.board) {
+      this.board.reveal();
+      return;
+    }
+    const media = vscode.Uri.joinPath(this.context.extensionUri, 'media');
+    const panel = this.board = vscode.window.createWebviewPanel('xdevAi.squadBoard', 'Squad Board', vscode.ViewColumn.Active, {
+      enableScripts: true, localResourceRoots: [media], retainContextWhenHidden: true
+    });
+    const uri = (file: string) => panel.webview.asWebviewUri(vscode.Uri.joinPath(media, file)).toString();
+    panel.webview.html = kanbanPage({ cspSource: panel.webview.cspSource, nonce: randomBytes(16).toString('base64'), script: uri('kanban.js'), style: uri('kanban.css') });
+    panel.webview.onDidReceiveMessage(async message => {
+      if (message?.type === 'ready') return this.postBoard();
+      if (message?.type === 'open') return this.open('chat');
+      if (message?.type !== 'move') return;
+      let reply: { error?: string; text?: string };
+      try {
+        reply = { text: await this.moveCard(message.id, message.to) };
+      } catch (error) {
+        reply = { error: error instanceof Error ? error.message : 'Could not move the task.' };
+      }
+      this.postBoard();
+      void panel.webview.postMessage({ type: 'moved', ...reply });
+    });
+    panel.onDidDispose(() => {
+      if (this.board === panel) this.board = undefined;
+    });
+  }
+
+  private postBoard(): void {
+    if (!this.board) return;
+    const snapshot = this.teamChat.snapshot();
+    void this.board.webview.postMessage({
+      type: 'board',
+      board: kanbanBoard({ runs: snapshot.runs, plan: snapshot.plan, busyRuns: snapshot.busyRuns, workflow: snapshot.workflow })
+    });
+  }
+
+  /** Runs the Squad action a move on the board stands for, after checking it against the current state. */
+  private async moveCard(id: unknown, to: unknown): Promise<string> {
+    const snapshot = this.teamChat.snapshot();
+    const board = kanbanBoard({ runs: snapshot.runs, plan: snapshot.plan, busyRuns: snapshot.busyRuns, workflow: snapshot.workflow });
+    const card = findCard(board, id);
+    if (!card) throw new Error('This task has changed. The board is up to date now.');
+    const move = kanbanMove(card, to as KanbanColumn, remainingSteps(board, card.runId));
+    if ('error' in move) throw new Error(move.error);
+    const watch = (started: { finished: Promise<unknown> }) => void started.finished.catch(error =>
+      void vscode.window.showErrorMessage(error instanceof Error ? error.message : 'The step failed.'));
+    switch (move.action) {
+      case 'approvePlan':
+        watch(await this.teamChat.approve(move.planId, undefined, approval().approver));
+        return 'Plan approved: its tasks are runs now. Move a task to Running to start it.';
+      case 'runStep':
+        watch(await this.teamChat.runStep(move.runId));
+        return `${card.role} is working.`;
+      case 'answer': {
+        const answer = await vscode.window.showInputBox({ title: `${card.role} asks`, prompt: move.question, ignoreFocusOut: true });
+        if (!answer?.trim()) return 'No answer: the step stays blocked.';
+        watch(await this.teamChat.runStep(move.runId, undefined, undefined, answer));
+        return `${card.role} continues with your answer.`;
+      }
+      case 'skip':
+      case 'finish':
+      case 'stop': {
+        const label = { skip: 'Skip step', finish: 'Finish run', stop: 'Stop step' }[move.action];
+        if (await vscode.window.showWarningMessage(move.confirm, { modal: true }, label) !== label) return '';
+        if (move.action === 'skip') await this.teamChat.skipStep(move.runId);
+        else if (move.action === 'finish') await this.teamChat.finish(move.runId);
+        else this.teamChat.cancel(move.runId);
+        return { skip: 'Step skipped.', finish: 'Run finished and committed.', stop: 'Step stopped.' }[move.action];
+      }
+    }
+  }
+
   async refresh(): Promise<void> {
+    this.postBoard();
     const view = this.view;
     if (!view?.visible) return;
     const id = ++this.refreshId;
@@ -1045,11 +1195,23 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     const squad = this.teamChat;
     const { id, step } = message;
     switch (message.action) {
-      case 'start': return squad.startWorkflow(message.brief);
+      case 'start': return squad.startWorkflow(message.brief, message.issue);
       case 'approve': return squad.approveStage(id, step, message.output);
+      case 'override': {
+        const checks = squad.snapshot().workflow?.checks ?? [];
+        const failed = checks.filter(check => !check.ok).length;
+        const approve = 'Approve with Failing Checks';
+        if (await vscode.window.showWarningMessage(checks.length ? `${failed} of ${checks.length} checks failed. Approve Verify anyway?` : 'No checks ran. Approve Verify anyway?', {
+          modal: true, detail: 'The workflow records that this stage was approved with failing checks. Release can still ship the branch.'
+        }, approve) === approve) await squad.approveStage(id, step, message.output, undefined, { override: true });
+        return;
+      }
       case 'draft':
+      case 'plan':
+      case 'verify':
         await squad.draftStage(id, step);
         return;
+      case 'report': return this.openWorkflowReport();
       case 'stop': return squad.cancel();
       case 'copy': {
         const { instruction, brief, approved, skills } = squad.stageRequest(id, step);

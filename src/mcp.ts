@@ -20,7 +20,7 @@ import {
   maxNoteLength, maxTags, terminalProfileId, terminalProviderIds, type TerminalProfile, type TerminalProfiles, type TerminalProvider
 } from './terminal-profiles';
 import { highestUse } from './usage-status';
-import { workflowStage, workflowBriefLimit, workflowOutputLimit, workflowStages } from './workflow';
+import { stagesOf, workflowStage, workflowBriefLimit, workflowMaxStages, workflowOutputLimit } from './workflow';
 
 const providerId = 'xdevAi.mcp';
 const tokenKey = 'mcp.token.v1';
@@ -125,7 +125,7 @@ function clip(text: string, limit: number): string {
 
 const stageArgs = {
   workflowId: { type: 'string', description: 'Current workflow ID from xdev_workflow_status.' },
-  step: { type: 'integer', minimum: 0, maximum: workflowStages.length - 1, description: 'The current zero-based stage number.' }
+  step: { type: 'integer', minimum: 0, maximum: workflowMaxStages - 1, description: 'The current zero-based stage number.' }
 };
 
 type Properties = NonNullable<McpTool['inputSchema']['properties']>;
@@ -178,8 +178,12 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
     const { workflow, busy } = squad.snapshot();
     const stage = workflowStage(workflow);
     return { workflow: workflow ? {
-      id: workflow.id, step: workflow.approved.length, total: workflowStages.length,
-      stage: stage?.name ?? null, role: stage?.role ?? null, hasDraft: Boolean(workflow.draft)
+      id: workflow.id, step: workflow.approved.length, total: stagesOf(workflow).length,
+      stage: stage?.name ?? null, role: stage?.role ?? null, kind: stage?.kind ?? null, hasDraft: Boolean(workflow.draft),
+      stages: stagesOf(workflow).map(item => item.name),
+      requirements: workflow.requirements?.length ?? 0, runs: workflow.runs ?? [], planPending: Boolean(workflow.planId),
+      checks: workflow.checks ? { passed: workflow.checks.filter(check => check.ok).length, total: workflow.checks.length } : null,
+      issue: workflow.issue ? { url: workflow.issue.url, title: workflow.issue.title } : null
     } : null, busy };
   };
   const workflowTool = (name: string, description: string, readOnly: boolean,
@@ -328,10 +332,11 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
 
   const workflowTools = [
     workflowTool('workflow_status', 'Get the ID and current step of the xDev SDLC workflow for this workspace.', true, {}, status),
-    workflowTool('workflow_start', 'Start an xDev workflow with a project brief at the user’s request. An existing workflow is preserved.', false, {
-      brief: { type: 'string', maxLength: workflowBriefLimit }
-    }, async ({ brief }) => {
-      await squad.startWorkflow(brief as string);
+    workflowTool('workflow_start', 'Start an xDev workflow at the user’s request, from a project brief, a GitHub or GitLab issue, or both. An issue’s title and body become the brief and its task list or acceptance criteria the first Requirements draft; at Release the issue gets a summary comment and the release commit closes it on merge. An existing workflow is preserved.', false, {
+      brief: { type: 'string', maxLength: workflowBriefLimit },
+      issue: { type: 'string', maxLength: 500, description: 'An issue URL, owner/repo#number, or #number for the workspace’s origin remote.' }
+    }, async ({ brief, issue }) => {
+      await squad.startWorkflow(brief, issue);
       return status();
     }),
     workflowTool('workflow_stage_context', 'Read the current stage instructions, project brief, approved results, and enabled workspace skills.', true,
@@ -342,6 +347,14 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
       await squad.submitStageDraft(workflowId as string, step as number, draft as string);
       return status();
     }),
+    workflowTool('workflow_advance', 'Do the work of the current stage in Squad: Plan asks Lead for a Squad plan (the user approves it in Chat), Verify runs the quality-gate commands on the run worktrees, and other stages are drafted by the stage role. Returns when it finishes. Call only at the user’s request.', false,
+      stageArgs, async ({ workflowId, step }, signal) => {
+        const run = await squad.draftStage(workflowId as string, step as number, signal);
+        await run.finished;
+        return status();
+      }),
+    workflowTool('workflow_report', 'Read a Markdown report of the SDLC workflow: stages, requirement traceability, runs, branches, checks, and release commits.', true,
+      {}, () => ({ report: squad.workflowReport() })),
     workflowTool('workflow_request_approval', 'Ask a human to approve the saved draft in VS Code. Call only when expressly requested by the user. If declined or cancelled, do not retry.', false,
       stageArgs, async ({ workflowId, step }, signal) => {
         const { workflow, busy } = squad.snapshot();
@@ -688,7 +701,8 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
       request: { type: 'string', maxLength: chatPromptLimit, description: 'The user’s request the plan answers.' },
       summary: { type: 'string', maxLength: 4_000, description: 'A short summary of the plan, shown in the Squad chat.' },
       tasks: { type: 'array', minItems: 1, maxItems: 8, items: taskSchema },
-      parallel: { type: 'boolean', description: 'One run per task, each in its own worktree and branch, so the tasks can work at the same time. Only for tasks that are independent; each run is reviewed and merged on its own.' }
+      parallel: { type: 'boolean', description: 'One run per task, each in its own worktree and branch, so the tasks can work at the same time. Only for tasks that are independent; each run is reviewed and merged on its own.' },
+      workflow: { type: 'boolean', description: 'True when this plan is the Plan stage of the current SDLC workflow (xdev_workflow_status shows stage "Plan"). Approving it completes that stage and links its runs to Build. Start each brief with the requirement ids it covers, such as "REQ-1:".' }
     }, async args => ({ plan: await squad.submitPlan(args, 'Lead through MCP').then(planView), note: 'Nothing runs yet. Call xdev_squad_approve_plan with the plan id.' })),
     squadRunTool('squad_ask', 'Send a message to Squad’s own Lead, or to one role with @Implement, @Review or @Tests. Lead may answer with a plan, which then waits as the pending plan.', {
       message: { type: 'string', maxLength: chatPromptLimit }, ...waitArg

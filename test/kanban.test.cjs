@@ -1,0 +1,130 @@
+// The Squad board: which column each task is in, which moves are possible, and the webview that drags them.
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { after, test } = require('node:test');
+const { JSDOM } = require('jsdom');
+const { findCard, kanbanBoard, kanbanMove, kanbanPage, remainingSteps } = require('../dist/kanban.js');
+
+const step = (role, status, extra = {}) => ({ role, brief: `${role} brief`, profile: 'alex', kind: 'claude', accountId: 'claude:1', revision: 'r', status, ...extra });
+const run = (id, steps, extra = {}) => ({ id, request: `Request ${id}`, prompt: '', time: 1, status: 'active', steps, costUsd: 0, sessions: [], ...extra });
+const column = (board, id) => board.columns.find(item => item.id === id).cards.map(card => card.id);
+
+test('tasks go to the column of their status, and finished or combined runs are done or left out', () => {
+  const board = kanbanBoard({
+    plan: { id: 'p1', jobs: [{ role: 'Implement', brief: 'Build it', profile: 'alex' }] },
+    busyRuns: ['r2'],
+    runs: [
+      run('r1', [step('Implement', 'done'), step('Review', 'pending'), step('Tests', 'pending')]),
+      run('r2', [step('Implement', 'pending')]),
+      run('r3', [step('Implement', 'blocked', { question: 'Which file?' })]),
+      run('r4', [step('Implement', 'done')], { status: 'done', trees: [{ branch: 'xdev/squad/r4' }] }),
+      run('r5', [step('Implement', 'done')], { status: 'done', combinedInto: 'r4' })
+    ]
+  });
+  assert.deepEqual(column(board, 'backlog'), ['plan:p1:0', 'step:r1:1', 'step:r1:2']);
+  assert.deepEqual(column(board, 'running'), ['step:r2:0']);
+  assert.deepEqual(column(board, 'blocked'), ['step:r3:0']);
+  assert.deepEqual(column(board, 'review'), ['step:r1:0']);
+  assert.deepEqual(column(board, 'done'), ['step:r4:0']);
+  assert.equal(findCard(board, 'step:r4:0').branch, 'xdev/squad/r4');
+  assert.equal(remainingSteps(board, 'r1'), 2);
+});
+
+test('each move stands for one Squad action, and the rest are refused with a reason', () => {
+  const board = kanbanBoard({
+    plan: { id: 'p1', jobs: [{ role: 'Implement', brief: 'Build it', profile: 'alex' }] },
+    busyRuns: ['r2'],
+    runs: [
+      run('r1', [step('Implement', 'done'), step('Review', 'pending'), step('Tests', 'pending')]),
+      run('r2', [step('Implement', 'running')]),
+      run('r3', [step('Implement', 'blocked', { question: 'Which file?' })]),
+      run('r6', [step('Implement', 'failed')]),
+      run('r4', [step('Implement', 'done')], { status: 'done' })
+    ]
+  });
+  const card = id => findCard(board, id);
+  assert.deepEqual(kanbanMove(card('plan:p1:0'), 'running'), { action: 'approvePlan', planId: 'p1' });
+  assert.deepEqual(card('plan:p1:0').moves, ['running']);
+  assert.deepEqual(kanbanMove(card('step:r1:1'), 'running'), { action: 'runStep', runId: 'r1' });
+  assert.match(kanbanMove(card('step:r1:2'), 'running').error, /work in order/);
+  assert.deepEqual(kanbanMove(card('step:r3:0'), 'running'), { action: 'answer', runId: 'r3', question: 'Which file?' });
+  assert.deepEqual(kanbanMove(card('step:r6:0'), 'running'), { action: 'runStep', runId: 'r6' });
+  assert.equal(kanbanMove(card('step:r2:0'), 'backlog').action, 'stop');
+  assert.match(kanbanMove(card('step:r2:0'), 'done').error, /only be stopped/);
+  assert.equal(kanbanMove(card('step:r1:1'), 'done').action, 'skip');
+  const finish = kanbanMove(card('step:r1:0'), 'done', 2);
+  assert.equal(finish.action, 'finish');
+  assert.match(finish.confirm, /2 remaining steps are skipped/);
+  assert.match(kanbanMove(card('step:r4:0'), 'running').error, /finished/);
+  assert.match(kanbanMove(card('step:r1:1'), 'review').error, /by hand/);
+  assert.deepEqual(card('step:r4:0').moves, []);
+  assert.deepEqual(card('step:r1:0').moves, ['done']);
+});
+
+test('a step of a run that is working cannot start, be skipped, or be finished', () => {
+  const board = kanbanBoard({ busyRuns: ['r1'], runs: [run('r1', [step('Implement', 'done'), step('Review', 'pending')])] });
+  const done = findCard(board, 'step:r1:0');
+  assert.match(kanbanMove(done, 'done').error, /Another step/);
+  assert.deepEqual(done.moves, []);
+  // The current step of a busy run is shown as working, and can be stopped.
+  assert.deepEqual(findCard(board, 'step:r1:1').moves, ['backlog']);
+});
+
+const windows = [];
+after(() => { for (const window of windows) window.close(); });
+
+function mount() {
+  const html = kanbanPage({ cspSource: 'test:', nonce: 'n', script: 'kanban.js', style: 'kanban.css' })
+    .replace(/<script[^>]*><\/script>/g, '').replace(/<link[^>]*>/g, '');
+  const { window } = new JSDOM(html, { runScripts: 'outside-only', pretendToBeVisual: true });
+  windows.push(window);
+  const sent = [];
+  window.acquireVsCodeApi = () => ({ postMessage: message => sent.push(JSON.parse(JSON.stringify(message))) });
+  window.eval(readFileSync(join(__dirname, '..', 'media', 'kanban.js'), 'utf8'));
+  const post = data => window.dispatchEvent(new window.MessageEvent('message', { data }));
+  return { window, sent, post, $: selector => window.document.querySelector(selector), $$: selector => [...window.document.querySelectorAll(selector)] };
+}
+
+test('the board page shows the cards, and a drop or a move button asks the extension to move only where allowed', () => {
+  const { window, sent, post, $, $$ } = mount();
+  assert.deepEqual(sent, [{ type: 'ready' }]);
+  const board = kanbanBoard({
+    plan: { id: 'p1', jobs: [{ role: 'Implement', brief: 'Build it', profile: 'alex' }] }, busyRuns: [],
+    runs: [run('r3', [step('Implement', 'blocked', { question: 'Which file?' })])],
+    workflow: { id: 'w', brief: '', approved: ['a', 'b'], version: 2, issue: { provider: 'github', repo: 'acme/trial', number: 42, title: 'Ship it' } }
+  });
+  post({ type: 'board', board });
+  assert.equal($('#workflow').textContent, 'SDLC: Plan · Ship it');
+  assert.equal($('[data-count="backlog"]').textContent, '1');
+  assert.match($('[data-cards="blocked"] .card').textContent, /Asks: Which file\?/);
+  assert.match($('[data-cards="running"]').textContent, /No tasks/);
+
+  // A drop on a column the card cannot go to is refused in the page.
+  const drop = (id, target) => {
+    const data = new Map();
+    const transfer = { setData: (type, value) => data.set(type, value), getData: type => data.get(type) ?? '' };
+    const card = $(`[data-id="${id}"]`);
+    const start = new window.Event('dragstart', { bubbles: true });
+    start.dataTransfer = transfer;
+    card.dispatchEvent(start);
+    assert.ok($(`[data-column="${target}"]`).classList.contains('can-drop') || target === 'review');
+    const event = new window.Event('drop', { bubbles: true, cancelable: true });
+    event.dataTransfer = transfer;
+    $(`[data-column="${target}"] h2`).dispatchEvent(event);
+  };
+  drop('plan:p1:0', 'review');
+  assert.equal(sent.length, 1);
+  assert.match($('#status').textContent, /cannot move to Review/);
+  drop('plan:p1:0', 'running');
+  assert.deepEqual(sent.at(-1), { type: 'move', id: 'plan:p1:0', to: 'running' });
+
+  $$('[data-id="step:r3:0"] button').find(button => button.dataset.move === 'running').click();
+  assert.deepEqual(sent.at(-1), { type: 'move', id: 'step:r3:0', to: 'running' });
+  $('[data-id="step:r3:0"] button.open').click();
+  assert.deepEqual(sent.at(-1), { type: 'open', runId: 'r3' });
+
+  post({ type: 'moved', error: 'This task has changed.' });
+  assert.equal($('#status').textContent, 'This task has changed.');
+  assert.ok($('#status').classList.contains('error'));
+});

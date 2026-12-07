@@ -40,7 +40,7 @@ test('MCP controls the shared workflow and requires approval for the current dra
     requestInit: { headers: connection.headers }
   }));
   const { tools } = await client.listTools();
-  assert.equal(tools.length, 8);
+  assert.equal(tools.length, 10);
   const invoke = (name, args = {}) => client.callTool({ name: `xdev_${name}`, arguments: args });
   const call = async (name, args) => {
     const result = await invoke(name, args);
@@ -70,12 +70,12 @@ test('MCP controls the shared workflow and requires approval for the current dra
   confirm(undefined);
   confirm = undefined;
   assert.deepEqual(await request, { approved: false });
-  assert.equal((await call('workflow_status')).workflow.stage, 'Plan');
+  assert.equal((await call('workflow_status')).workflow.stage, 'Requirements');
 
   request = call('workflow_request_approval', stage);
   await waitForDialog();
   confirm(prompt.label);
-  assert.equal((await request).workflow.stage, 'Implement');
+  assert.equal((await request).workflow.stage, 'Design');
   assert.deepEqual(squad.snapshot().workflow.approved, ['Keep offset paging and add cursors.']);
   assert.equal((await invoke('workflow_request_approval', stage)).isError, true);
   await squad.customizations.setTool('xdev_sdlc', false);

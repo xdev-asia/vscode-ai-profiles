@@ -130,30 +130,43 @@ export function squadPage({ cspSource, nonce, script, chatScript, workspaceScrip
   </main>
   <main id="workflow-panel" class="workspace-panel" hidden>
     <ol id="workflow-stages" class="workflow-stages" aria-label="SDLC stages">${workflowStages.map(stage =>
-      `<li data-stage="${stage.name}" data-role="${stage.role}" data-instruction="${stage.instruction}"><strong>${stage.name}</strong><small>${stage.role}</small></li>`
+      `<li data-stage="${stage.name}" data-role="${stage.role}" data-kind="${stage.kind}"><strong>${stage.name}</strong><small>${stage.role}</small></li>`
     ).join('')}</ol>
     <form id="workflow-start" class="detail" hidden>
-      <label>Project brief <textarea id="workflow-brief" maxlength="${workflowBriefLimit}" rows="4" required
-        placeholder="What should ship? Include scope and acceptance criteria."></textarea></label>
+      <label>Issue <small class="subtle">optional</small> <input id="workflow-issue" type="text" maxlength="500"
+        placeholder="GitHub or GitLab issue URL, owner/repo#12, or #12"></label>
+      <label>Project brief <textarea id="workflow-brief" maxlength="${workflowBriefLimit}" rows="4"
+        placeholder="What should ship? Include scope and acceptance criteria. Optional with an issue."></textarea></label>
       <button type="submit" class="primary">Start workflow</button>
     </form>
     <section id="workflow-current" class="detail" hidden>
       <div class="workspace-heading"><h2 id="workflow-title"></h2><button type="button" id="workflow-reset">Reset workflow</button></div>
       <p id="workflow-instruction" class="subtle"></p>
+      <p id="workflow-issue-link" class="subtle" hidden></p>
       <details><summary>Project brief</summary><p id="workflow-project" class="preserve-lines"></p></details>
       <div class="actions" id="workflow-actions">
         <button type="button" id="workflow-draft" class="primary">Draft with AI</button>
+        <button type="button" id="workflow-chat" hidden>Open Chat</button>
         <button type="button" id="workflow-copy">Copy stage brief</button>
         <button type="button" id="workflow-stop" hidden>Stop run</button>
       </div>
+      <ul id="workflow-runs" class="workflow-list" aria-label="Runs of this workflow" hidden></ul>
+      <ul id="workflow-checks" class="workflow-list" aria-label="Checks" hidden></ul>
       <form id="workflow-approve">
         <label>Stage result <textarea id="workflow-output" rows="5" maxlength="${workflowOutputLimit}" required
           placeholder="Review the AI draft or enter the result from your terminal."></textarea></label>
-        <button type="submit" id="workflow-approve-button" class="primary">Approve stage</button>
+        <div class="actions">
+          <button type="submit" id="workflow-approve-button" class="primary">Approve stage</button>
+          <button type="button" id="workflow-override" hidden>Approve with failing checks</button>
+        </div>
       </form>
       <p id="workflow-status" class="subtle" role="status"></p>
     </section>
-    <section id="workflow-results" class="detail" hidden><h2>Approved results</h2><div id="workflow-artifacts"></div></section>
+    <section id="workflow-requirements" class="detail" hidden><h2>Requirements</h2><ul id="workflow-requirement-list" class="workflow-list"></ul></section>
+    <section id="workflow-results" class="detail" hidden>
+      <div class="workspace-heading"><h2>Approved results</h2><button type="button" id="workflow-report">Open report</button></div>
+      <div id="workflow-artifacts"></div>
+    </section>
     <p id="workflow-notice" class="workspace-notice" role="status">Loading workflow…</p>
   </main>
   <main id="customizations-panel" class="workspace-panel" hidden>

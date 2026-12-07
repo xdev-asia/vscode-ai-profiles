@@ -3,6 +3,7 @@
 //
 //   node e2e/run.cjs          the main suite
 //   node e2e/run.cjs busy     the fixed MCP port is held by another program
+//   node e2e/run.cjs sdlc     an SDLC workflow from requirements to a release commit, in a fresh project
 const { execFileSync } = require('node:child_process');
 const { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } = require('node:fs');
 const { createServer } = require('node:net');
@@ -12,6 +13,7 @@ const { runTests } = require('@vscode/test-electron');
 
 const root = join(__dirname, '..');
 const busy = process.argv[2] === 'busy';
+const sdlc = process.argv[2] === 'sdlc';
 
 // A window started from a VS Code terminal or a Claude Code session must not inherit either.
 for (const key of Object.keys(process.env)) if (/^(VSCODE_|ELECTRON_|CLAUDE|ANTHROPIC)/i.test(key)) delete process.env[key];
@@ -36,12 +38,22 @@ for (const key of Object.keys(process.env)) if (/^(VSCODE_|ELECTRON_|CLAUDE|ANTH
   const fake = join(__dirname, 'fake-claude.cjs');
   writeFileSync(claude, windows ? `@echo off\r\nnode "${fake}" %*\r\n` : `#!/bin/sh\nexec node "${fake}" "$@"\n`);
   if (!windows) chmodSync(claude, 0o755);
+  // Stands in for the GitHub CLI (fake-gh.cjs) in the SDLC suite: it serves one issue and logs the comments.
+  const gh = join(work, windows ? 'gh.cmd' : 'gh');
+  const fakeGh = join(__dirname, 'fake-gh.cjs');
+  writeFileSync(gh, windows ? `@echo off\r\nnode "${fakeGh}" %*\r\n` : `#!/bin/sh\nexec node "${fakeGh}" "$@"\n`);
+  if (!windows) chmodSync(gh, 0o755);
+  const ghLog = join(work, 'gh-comments.jsonl');
 
   const holder = busy ? createServer().listen(0, '127.0.0.1') : undefined;
   if (holder) await new Promise(resolve => holder.once('listening', resolve));
   const busyPort = holder?.address().port;
   writeFileSync(join(userData, 'User', 'settings.json'), JSON.stringify({
     ...(busy ? { 'xdevAi.mcp.port': busyPort, 'xdevAi.mcp.autoStart': true } : {}),
+    ...(sdlc ? {
+      'xdevAi.mcp.autoStart': true, 'xdevAi.mcp.accountControl': 'read', 'xdevAi.mcp.squadControl': 'run', 'xdevAi.mcp.confirmIn': 'client',
+      'xdevAi.sdlc.verifyCommands': ['git --version', 'git status --short'], 'xdevAi.sdlc.githubCli': gh
+    } : {}),
     'xdevAi.claudeExecutable': claude,
     'security.workspace.trust.enabled': false, 'telemetry.telemetryLevel': 'off', 'update.mode': 'none',
     'extensions.autoUpdate': false, 'extensions.autoCheckUpdates': false, 'workbench.startupEditor': 'none', 'workbench.tips.enabled': false
@@ -57,14 +69,15 @@ for (const key of Object.keys(process.env)) if (/^(VSCODE_|ELECTRON_|CLAUDE|ANTH
   try {
     await runTests({
       extensionDevelopmentPath: root,
-      extensionTestsPath: join(__dirname, busy ? 'suite-busy.cjs' : 'suite.cjs'),
+      extensionTestsPath: join(__dirname, busy ? 'suite-busy.cjs' : sdlc ? 'suite-sdlc.cjs' : 'suite.cjs'),
       launchArgs: [
         folder, `--user-data-dir=${userData}`, `--extensions-dir=${join(work, 'extensions')}`,
         '--disable-workspace-trust', '--skip-welcome', '--skip-release-notes', '--disable-updates', '--disable-gpu'
       ],
       extensionTestsEnv: {
         XDEV_E2E_ROOT: root, XDEV_E2E_ACCOUNT: terminalProfileId(profile),
-        ...(busy ? { XDEV_E2E_BUSY_PORT: String(busyPort) } : {})
+        ...(busy ? { XDEV_E2E_BUSY_PORT: String(busyPort) } : {}),
+        ...(sdlc ? { XDEV_E2E_GH_LOG: ghLog } : {})
       }
     });
   } catch (error) {
