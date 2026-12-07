@@ -464,6 +464,30 @@ Signing in, bypass sessions, deletions, and SDLC stage approval ask for your yes
 
 Keep permission prompts on in a client you use this way: a client that skips its prompts can call `xdev_confirm` without you. Adding an API profile still needs VS Code, where you type the key.
 
+### Review the SDLC from your phone
+
+Run **xDev AI: Start Remote SDLC Review** (also on the title bar of the accounts and Squad views). It opens one Claude Code session with [Remote Control](https://code.claude.com/docs/en/remote-control), and its lead runs the SDLC through xDev AI MCP. You only review and approve, from claude.ai/code or the Claude app.
+
+The command checks, in order:
+
+1. A trusted folder is open, and xDev AI MCP is available in this window.
+2. No review session from this window is still open. If one is, **Show Session** brings it back.
+3. A Claude Code account that is enabled and not signed out. With several, you pick one. Use your own account; Remote Control needs a claude.ai sign-in.
+4. The Claude Code CLI has `--remote-control` and a permission mode that asks (`manual`, or `default` in older versions). If not, run `claude update`.
+5. No permission rule in the account's `settings.json` or the folder's `.claude/settings.json` and `.claude/settings.local.json` allows xDev AI approval tools without asking (for example `mcp__xdev_ai`, `mcp__xdev_ai__*`, or `mcp__xdev_ai__xdev_confirm`). If one does, nothing starts, and **Open File** shows the rule. A `defaultMode` that skips prompts and `PreToolUse` hooks that see xDev AI tools are listed for you to check.
+
+Then a dialog lists the MCP settings that change: **Squad tools** `run`, **Confirm changes in** `client`, **Account tools** `off` → `read` (`manage` is kept), start with VS Code, and a fixed port. After **Start Review**, xDev AI writes `.mcp.json` and opens the terminal **Claude Code · SDLC · <folder>** with:
+
+```
+claude --remote-control "SDLC · <folder>" --permission-mode manual --append-system-prompt "<reviewer instructions>" "<first message>"
+```
+
+The instructions tell the lead to ask you, with a short summary, before every approval: plans, stage results, answers, finishing a run, account pools, and every `xdev_confirm`. It may approve only after your yes to that exact request, and it never asks for bypass mode. Its first message reads the Squad board and summarizes what waits for you.
+
+Before you leave VS Code, answer the first prompts in the terminal (trust the folder, use the `xdev_ai` server). Waiting confirmations also show in the VS Code status bar. The start is written to the audit log.
+
+Limits: the permission prompts are Claude Code's own; whether a prompt reaches the Claude app depends on Claude Code's Remote Control. Instructions guide the lead but do not bind it; the permission mode and your answers are the check. Managed settings and hooks outside these three files are not checked.
+
 ### Manage a role manually
 
 1. Open **Roles** in the xDev Squad panel.

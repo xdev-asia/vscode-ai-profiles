@@ -39,6 +39,11 @@ export interface McpControl {
   copyConfiguration(): Promise<void>;
   /** Asks what clients may do, fixes the port, starts the server, and writes the folder's .mcp.json. */
   setUpFolder(): Promise<void>;
+  /**
+   * Writes the given xDev AI MCP settings without asking, fixes the port, turns on automatic start, restarts the
+   * server, and adds it to the folder's .mcp.json. Resolves the port. For callers that asked the user already.
+   */
+  configureFolder(values: Record<string, unknown>, label: string): Promise<number>;
   /** Variables for an AI terminal, so the folder's .mcp.json reaches the server without holding the token. */
   environment(): Promise<Record<string, string>>;
 }

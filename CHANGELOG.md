@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.32.0 - 2026-12-07
+
+### Added
+
+- **Start Remote SDLC Review.** One command opens a Claude Code session with Remote Control whose lead runs the SDLC through xDev AI MCP, while you review and approve from claude.ai/code or the Claude app. It checks the folder and its trust, an open session, the account and its sign-in, the CLI's `--remote-control` and asking permission mode, and permission rules that would approve xDev AI requests without asking. It lists the MCP settings it changes before it changes them, starts the CLI in the asking mode (never bypass), and tells the lead to ask you before every approval.
+
 ## 0.31.0 - 2026-12-07
 
 ### Changed

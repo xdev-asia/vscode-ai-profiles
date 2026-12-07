@@ -1,0 +1,148 @@
+/**
+ * "Start Remote SDLC Review": one command that opens a Claude Code session with Remote Control, connected to xDev AI
+ * MCP, whose lead runs the SDLC while the person only reviews and approves. This file holds the decisions that do not
+ * need VS Code, so they can be tested.
+ */
+
+export const mcpServer = 'xdev_ai';
+
+/** Tools whose call is an approval the reviewer must give in person. None of them may be allowed without asking. */
+export const approvalTools = [
+  'xdev_confirm', 'xdev_squad_approve_plan', 'xdev_squad_discard_plan', 'xdev_squad_answer', 'xdev_squad_resolve',
+  'xdev_squad_request_changes', 'xdev_squad_finish_run', 'xdev_squad_set_pool'
+] as const;
+
+export interface CliSupport {
+  remoteControl: boolean;
+  /** The permission mode that asks before each tool, as this CLI names it, or undefined when it has none. */
+  askMode?: string;
+}
+
+/** Reads `claude --help`: Remote Control and the asking permission mode (`manual`, or `default` in older CLIs). */
+export function cliSupport(help: string): CliSupport {
+  const remoteControl = /--remote-control\b/.test(help);
+  const choices = /--permission-mode\b[^]*?\(choices:([^)]*)\)/.exec(help)?.[1] ?? '';
+  const listed = new Set([...choices.matchAll(/"([A-Za-z]+)"/g)].map(match => match[1]));
+  const askMode = ['manual', 'default'].find(mode => listed.has(mode))
+    // A CLI that names no choices still takes the long-standing `default`.
+    ?? (/--permission-mode\b/.test(help) && !listed.size ? 'default' : undefined);
+  return { remoteControl, askMode };
+}
+
+/** The Remote Control session name: one line, at most 60 characters, so it can be found in the Claude app. */
+export function sessionName(project: string): string {
+  const clean = project.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 50).trim();
+  return `SDLC · ${clean || 'project'}`;
+}
+
+export interface McpState {
+  level: string;
+  squadLevel: string;
+  confirmIn: string;
+  autoStart: boolean;
+  port: number;
+}
+
+export interface McpChange {
+  key: 'accountControl' | 'squadControl' | 'confirmIn' | 'autoStart' | 'port';
+  label: string;
+  from: string;
+  to: string;
+}
+
+/**
+ * What xDev AI MCP needs for a remote review: Squad tools that run work, confirmations answered in the AI client
+ * (the reviewer is away from VS Code), and a server that starts by itself on a fixed port. Account management stays as
+ * it is, except that `off` becomes `read` so the lead can see quota.
+ */
+export function mcpChanges(state: McpState): McpChange[] {
+  const changes: McpChange[] = [];
+  if (state.squadLevel !== 'run') changes.push({ key: 'squadControl', label: 'Squad tools', from: state.squadLevel, to: 'run' });
+  if (state.confirmIn !== 'client') changes.push({ key: 'confirmIn', label: 'Confirm changes in', from: state.confirmIn, to: 'client' });
+  if (state.level === 'off') changes.push({ key: 'accountControl', label: 'Account tools', from: 'off', to: 'read' });
+  if (!state.autoStart) changes.push({ key: 'autoStart', label: 'Start with VS Code', from: 'off', to: 'on' });
+  if (!state.port) changes.push({ key: 'port', label: 'Port', from: 'any free port', to: 'a fixed port' });
+  return changes;
+}
+
+/** The value each change writes; the port is chosen by the caller. */
+export function mcpChangeValue(change: McpChange, port: number): string | boolean | number {
+  return change.key === 'autoStart' ? true : change.key === 'port' ? port : change.to;
+}
+
+const toolName = (tool: string) => `mcp__${mcpServer}__${tool}`;
+
+function globMatches(pattern: string, name: string): boolean {
+  const source = pattern.split('*').map(part => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*');
+  return new RegExp(`^${source}$`).test(name);
+}
+
+/** A permission rule that would let an approval tool run without asking: the whole server, a wildcard, or the tool. */
+export function allowsApproval(rule: string): boolean {
+  const trimmed = rule.trim();
+  if (trimmed === `mcp__${mcpServer}` || trimmed === `mcp__${mcpServer}__*`) return true;
+  return approvalTools.some(tool => globMatches(trimmed, toolName(tool)));
+}
+
+/** A PreToolUse hook matcher (a regular expression; empty or `*` is every tool) that sees an approval tool. */
+function hookSeesApproval(matcher: unknown): boolean {
+  if (matcher === undefined || matcher === '' || matcher === '*') return true;
+  if (typeof matcher !== 'string') return false;
+  try {
+    const pattern = new RegExp(`^(?:${matcher})$`);
+    return approvalTools.some(tool => pattern.test(toolName(tool)));
+  } catch {
+    return false;
+  }
+}
+
+export interface SettingsFinding {
+  /** Rules in permissions.allow that approve without asking. The launch stops on these. */
+  allowRules: string[];
+  /** The file sets a default mode that skips prompts; the launch passes the asking mode, which takes its place. */
+  skipsPrompts?: string;
+  /** PreToolUse hooks that see approval tools and could answer for the reviewer. The person is told to check them. */
+  hooks: number;
+  /** The file is not valid JSON, so Claude Code may ignore it or stop. */
+  unreadable?: boolean;
+}
+
+/** Checks one Claude Code settings file's text. Undefined when the file is fine or missing. */
+export function checkClaudeSettings(text: string | undefined): SettingsFinding | undefined {
+  if (text === undefined || !text.trim()) return undefined;
+  let settings: unknown;
+  try {
+    settings = JSON.parse(text);
+  } catch {
+    return { allowRules: [], hooks: 0, unreadable: true };
+  }
+  if (!settings || typeof settings !== 'object') return undefined;
+  const { permissions, hooks } = settings as { permissions?: { allow?: unknown; defaultMode?: unknown }; hooks?: { PreToolUse?: unknown } };
+  const allow = Array.isArray(permissions?.allow) ? permissions.allow.filter((rule): rule is string => typeof rule === 'string') : [];
+  const allowRules = allow.filter(allowsApproval);
+  const mode = permissions?.defaultMode;
+  const skipsPrompts = typeof mode === 'string' && ['bypassPermissions', 'dontAsk', 'auto', 'acceptEdits'].includes(mode) ? mode : undefined;
+  const hookCount = Array.isArray(hooks?.PreToolUse) ? hooks.PreToolUse.filter(entry =>
+    entry && typeof entry === 'object' && hookSeesApproval((entry as { matcher?: unknown }).matcher)).length : 0;
+  if (!allowRules.length && !skipsPrompts && !hookCount) return undefined;
+  return { allowRules, skipsPrompts, hooks: hookCount };
+}
+
+/** What the lead is told: run the SDLC through xDev AI tools and leave every approval to the reviewer. */
+export function reviewerPrompt(project: string): string {
+  return [
+    `You are the SDLC lead for the project “${project}”. The person talking to you through Remote Control is the reviewer: they decide, you do the work.`,
+    `Use the ${mcpServer} MCP tools (xdev_squad_* and xdev_*) to read the Squad board, plan work, run steps, and report progress. Do not change xDev AI settings unless the reviewer asks.`,
+    'Before every approval, stop and ask the reviewer in this conversation, with a short summary of what they approve and what changed: approving or discarding a plan (xdev_squad_approve_plan, xdev_squad_discard_plan), answering a step or resolving a stage (xdev_squad_answer, xdev_squad_resolve, xdev_squad_request_changes), finishing a run (xdev_squad_finish_run), account pools (xdev_squad_set_pool), and any needsConfirmation result (xdev_confirm).',
+    'Call xdev_confirm with approve true, or an approval tool, only after the reviewer said yes to that exact request. When the answer is unclear, ask again. Never approve on the reviewer\'s behalf, and never ask them to turn on bypass permissions.',
+    'Keep messages short: they are read on a phone. Lead with what needs the reviewer, then status.'
+  ].join(' ');
+}
+
+/** The first message: report where the work stands, then wait. */
+export const firstPrompt = 'Read the Squad board with xdev_squad_status and give me a short summary: what is running, what waits for my review, and what you suggest next. Then wait for me.';
+
+/** The CLI arguments, as an array so no shell quoting is involved. */
+export function launchArguments(name: string, askMode: string, project: string): string[] {
+  return ['--remote-control', name, '--permission-mode', askMode, '--append-system-prompt', reviewerPrompt(project), firstPrompt];
+}

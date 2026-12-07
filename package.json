@@ -2,7 +2,7 @@
   "name": "xdev-ai",
   "displayName": "xDev AI: SDLC Platform",
   "description": "Go from an issue to a released change with AI agents: requirements, plan, build on git worktrees, verify, and release, with approval at each step. Also manages Claude Code, Codex, and Gemini CLI accounts.",
-  "version": "0.31.0",
+  "version": "0.32.0",
   "publisher": "xdev-asia",
   "icon": "media/icon.png",
   "private": true,
@@ -243,6 +243,12 @@
         "icon": "$(plug)"
       },
       {
+        "command": "xdevAi.startRemoteReview",
+        "title": "Start Remote SDLC Review",
+        "category": "xDev AI",
+        "icon": "$(remote)"
+      },
+      {
         "command": "xdevAi.squad.mcp",
         "title": "Open MCP Settings",
         "category": "xDev AI",
@@ -371,6 +377,11 @@
           "command": "xdevAi.initMcp",
           "when": "view == xdevAi.claude.accounts || view == xdevAi.squad",
           "group": "1_workspace@4"
+        },
+        {
+          "command": "xdevAi.startRemoteReview",
+          "when": "view == xdevAi.claude.accounts || view == xdevAi.squad",
+          "group": "1_workspace@5"
         },
         {
           "command": "xdevAi.squad.mcp",

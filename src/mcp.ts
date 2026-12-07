@@ -1069,6 +1069,32 @@ export function registerXdevMcp(
   };
   let toolCache: { key: string; tools: McpPanelState['tools'] } | undefined;
   let fileCache: { time: number; setUp: boolean } | undefined;
+  async function configureFolder(values: Record<string, unknown>, label: string): Promise<number> {
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    const file = folderFile();
+    if (!ready() || !folder || !file) throw new Error('Open a trusted workspace folder to set up xDev AI MCP.');
+    const settings = mcpSettings();
+    withXdevServer(readFolderFile(), settings.port || 7788);
+    const config = vscode.workspace.getConfiguration('xdevAi.mcp');
+    const port = settings.port || await freePort(7788);
+    configuring = true;
+    try {
+      for (const [key, value] of Object.entries(values)) {
+        if (key !== 'port' && key !== 'autoStart') await config.update(key, value, vscode.ConfigurationTarget.Global);
+      }
+      // A fixed port and automatic start keep the folder's configuration working after VS Code restarts.
+      if (port !== settings.port) await config.update('port', port, vscode.ConfigurationTarget.Global);
+      if (!settings.autoStart) await config.update('autoStart', true, vscode.ConfigurationTarget.Global);
+    } finally {
+      configuring = false;
+    }
+    await restart();
+    await writeFile(file, withXdevServer(readFolderFile(), port));
+    fileCache = undefined;
+    void audit?.record('user', 'mcp_setup_folder', true, { folder: folder.name, preset: label, port });
+    notifyMcpChanged();
+    return port;
+  }
   const control: McpControl = {
     state() {
       const settings = mcpSettings();
@@ -1110,6 +1136,7 @@ export function registerXdevMcp(
       void audit?.record('user', 'mcp_setting', true, { key: name, value });
     },
     copyConfiguration,
+    configureFolder,
     async setUpFolder() {
       const folder = vscode.workspace.workspaceFolders?.[0];
       const file = folderFile();
@@ -1124,22 +1151,7 @@ export function registerXdevMcp(
       ], { title: `Set up xDev AI MCP for ${folder.name}`, placeHolder: 'What may AI clients connected to this folder do?' });
       if (!pick || disposed) return;
       const preset = setupPresets.find(candidate => candidate.label === pick.label);
-      const config = vscode.workspace.getConfiguration('xdevAi.mcp');
-      const port = settings.port || await freePort(7788);
-      configuring = true;
-      try {
-        for (const [key, value] of Object.entries(preset?.values ?? {})) await config.update(key, value, vscode.ConfigurationTarget.Global);
-        // A fixed port and automatic start keep the folder's configuration working after VS Code restarts.
-        if (port !== settings.port) await config.update('port', port, vscode.ConfigurationTarget.Global);
-        if (!settings.autoStart) await config.update('autoStart', true, vscode.ConfigurationTarget.Global);
-      } finally {
-        configuring = false;
-      }
-      await restart();
-      await writeFile(file, withXdevServer(readFolderFile(), port));
-      fileCache = undefined;
-      void audit?.record('user', 'mcp_setup_folder', true, { folder: folder.name, preset: pick.label, port });
-      notifyMcpChanged();
+      await configureFolder(preset?.values ?? {}, pick.label);
       const open = 'Open AI Terminal';
       const show = 'Show .mcp.json';
       void vscode.window.showInformationMessage(
