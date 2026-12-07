@@ -231,6 +231,12 @@ export function squadPage({ cspSource, nonce, script, chatScript, workspaceScrip
   </main>
   <main id="project-panel" class="workspace-panel" hidden>
     <section class="detail">
+      <div class="workspace-heading"><h2>Project setup</h2><button type="button" id="setup-preset" class="primary">Use recommended settings…</button></div>
+      <p id="setup-summary" class="subtle"></p>
+      <p class="subtle">Changes are saved to this project's <code>.vscode/settings.json</code> as you make them; commit it to share the setup with your team.</p>
+      <form id="setup-form" class="setup-form"></form>
+    </section>
+    <section class="detail">
       <div class="workspace-heading"><h2 id="project-name">Project</h2><button type="button" id="project-edit">Edit project settings</button></div>
       <p class="subtle">Squad roles, runs, memory, and these settings belong to this project. Values set in the project's <code>.vscode/settings.json</code> are marked “project”; the rest come from your user settings or defaults.</p>
       <dl id="project-settings" class="project-settings"></dl>

@@ -505,3 +505,56 @@ test('a Codex task and step are named as Codex, without the terminal of Claude C
   assert.match(third.$('#chat-mode').textContent, /switches account at a usage limit$/);
   assert.doesNotMatch(second.$('#chat-mode').textContent, /usage limit/);
 });
+
+test('Project setup edits each setting in place and offers the GitLab preset', () => {
+  const ui = mount();
+  const { setupFields } = require('../dist/project-setup.js');
+  const values = {
+    'xdevAi.sdlc.verifyCommands': ['npm run lint', 'npm test'], 'xdevAi.squad.mergeRequests': 'gitlab', 'xdevAi.squad.team.enabled': false,
+    'xdevAi.squad.team.syncSeconds': 60, 'xdevAi.squad.baseBranch': 'origin/develop'
+  };
+  const setup = {
+    host: 'gitlab', remote: 'git@gitlab.company.vn:clinic/suite.git', defaultBranch: 'develop', writable: true,
+    detected: { source: 'package.json (pnpm)', build: ['pnpm build'], test: ['pnpm test'], lint: [] },
+    fields: setupFields.map(field => ({ ...field, value: values[field.key], scope: field.key in values ? 'project' : 'default' }))
+  };
+  const project = {
+    name: 'suite', folder: '/w', trusted: true, repositories: [], settings: { allowedCommands: [], worktreeLinks: [], repositoryCommands: {} },
+    scopes: {}, mcp: [], mcpAvailable: [], disk: { minimum: 0 }, runs: { count: 0, limit: 10 }, memory: { notes: 0, limit: 200 }, setup
+  };
+  ui.post(state({}, { project }));
+  ui.click(ui.$('#show-project'));
+  assert.equal(ui.$('#setup-preset').textContent, 'Use GitLab preset…');
+  assert.equal(ui.$('#setup-summary').textContent, 'GitLab remote git@gitlab.company.vn:clinic/suite.git · default branch develop · commands from package.json (pnpm): pnpm build, pnpm test');
+  assert.deepEqual(ui.$$('#setup-form legend').map(legend => legend.textContent), ['SDLC checks', 'GitLab and GitHub', 'Approvals', 'Team board', 'Workers']);
+  const control = key => ui.$(`#setup-form [data-key="${key}"]`);
+  assert.equal(control('xdevAi.sdlc.verifyCommands').value, 'npm run lint\nnpm test');
+  assert.equal(control('xdevAi.squad.mergeRequests').value, 'gitlab');
+  assert.equal(control('xdevAi.squad.team.enabled').checked, false);
+  assert.equal(control('xdevAi.squad.baseBranch').parentElement.querySelector('.setup-scope').textContent, 'project');
+
+  const change = (node, value) => {
+    if (typeof value === 'boolean') node.checked = value; else node.value = value;
+    node.dispatchEvent(new ui.window.Event('change', { bubbles: true }));
+  };
+  change(control('xdevAi.squad.team.enabled'), true);
+  assert.deepEqual(ui.last('saveSetting'), { type: 'project', action: 'saveSetting', key: 'xdevAi.squad.team.enabled', value: true });
+  ui.post({ type: 'workspaceSettled' });
+  change(control('xdevAi.sdlc.verifyCommands'), 'pnpm lint\npnpm test');
+  assert.deepEqual(ui.last('saveSetting'), { type: 'project', action: 'saveSetting', key: 'xdevAi.sdlc.verifyCommands', value: 'pnpm lint\npnpm test' });
+  ui.post({ type: 'workspaceSettled', error: 'Verify commands: at most 50 lines of 300 characters.' });
+  assert.match(ui.$('#project-notice').textContent, /at most 50 lines/);
+
+  // A refresh keeps what is being typed in the focused field, and updates the others.
+  const branch = control('xdevAi.squad.baseBranch');
+  branch.focus();
+  branch.value = 'origin/rel';
+  values['xdevAi.squad.mergeRequests'] = 'push';
+  ui.post(state({}, { project: { ...project, setup: { ...setup, fields: setupFields.map(field => ({ ...field, value: values[field.key], scope: 'project' })) } } }));
+  assert.equal(control('xdevAi.squad.baseBranch'), branch, 'the form is not rebuilt');
+  assert.equal(branch.value, 'origin/rel');
+  assert.equal(control('xdevAi.squad.mergeRequests').value, 'push');
+
+  ui.click(ui.$('#setup-preset'));
+  assert.deepEqual(ui.last('applyPreset'), { type: 'project', action: 'applyPreset' });
+});

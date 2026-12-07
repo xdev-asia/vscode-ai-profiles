@@ -24,6 +24,7 @@ import { squadPage } from './squad-html';
 import { registerXdevParticipant } from './xdev-participant';
 import type { AuditLog } from './audit';
 import { memberId, type TeamAction } from './team-board';
+import { detectCommands, gitHost, parseSetupValue, presetChanges, setupField, setupFields, setupPreset, type DetectedCommands, type GitHost } from './project-setup';
 import { gitIn, TeamBranch } from './team-git';
 import { TeamSync, type TeammateApprovals } from './team-sync';
 import { findCard, kanbanBoard, kanbanMove, kanbanPage, remainingSteps, type KanbanColumn } from './kanban';
@@ -456,6 +457,65 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
    * pick which to remove, and deletes a branch only when it is merged.
    */
   /** The project's Squad configuration and storage, for the Project tab. */
+  private setupCache?: { folder: string; time: number; value: Promise<{ host: GitHost; remote?: string; defaultBranch?: string; detected?: DetectedCommands }> };
+
+  /** What the Project setup form needs: the remote's host and default branch, and the commands the repository declares. */
+  private async projectSetup() {
+    const folder = workspaceFolder();
+    if (folder && (this.setupCache?.folder !== folder || Date.now() - this.setupCache.time > 60_000)) {
+      this.setupCache = {
+        folder, time: Date.now(),
+        value: (async () => {
+          const remote = (await git(['remote', 'get-url', 'origin'], folder).catch(() => '')).trim();
+          const head = (await git(['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], folder).catch(() => '')).trim();
+          return {
+            host: gitHost(remote), ...(remote ? { remote: remote.replace(/\/\/[^/@]+@/, '//') } : {}),
+            ...(head.startsWith('origin/') ? { defaultBranch: head.slice('origin/'.length) } : {}),
+            ...(vscode.workspace.isTrusted ? { detected: detectCommands(folder) } : {})
+          };
+        })()
+      };
+    }
+    const found = folder ? await this.setupCache!.value : { host: 'other' as GitHost };
+    const config = vscode.workspace.getConfiguration();
+    return {
+      ...found,
+      writable: Boolean(folder),
+      fields: setupFields.map(field => {
+        const inspected = config.inspect(field.key);
+        const scope = inspected?.workspaceFolderValue !== undefined || inspected?.workspaceValue !== undefined ? 'project'
+          : inspected?.globalValue !== undefined ? 'user' : 'default';
+        return { ...field, value: config.get(field.key), scope };
+      })
+    };
+  }
+
+  /** Saves one field of the Project setup form to the workspace settings. */
+  private async saveSetupValue(key: unknown, raw: unknown): Promise<void> {
+    const field = setupField(key);
+    if (!field) throw new Error('This setting cannot be changed here.');
+    if (!workspaceFolder()) throw new Error('Open a folder to save project settings.');
+    await vscode.workspace.getConfiguration().update(field.key, parseSetupValue(field, raw), vscode.ConfigurationTarget.Workspace);
+  }
+
+  /** Shows what the recommended settings change, and saves them after a confirmation. */
+  private async applySetupPreset(): Promise<string> {
+    if (!workspaceFolder()) throw new Error('Open a folder to save project settings.');
+    this.setupCache = undefined;
+    const setup = await this.projectSetup();
+    const config = vscode.workspace.getConfiguration();
+    const changes = presetChanges(setupPreset(setup.host, setup.detected, setup.defaultBranch), key => config.get(key));
+    if (!changes.length) return 'This project already uses the recommended settings.';
+    const show = (value: unknown) => Array.isArray(value) ? (value.length ? value.join(', ') : 'none') : value === '' || value === undefined ? '(empty)' : String(value);
+    const apply = 'Save settings';
+    const detail = `${setup.host === 'gitlab' ? 'For a GitLab project' : 'For this project'}${setup.detected ? `, with commands from ${setup.detected.source}` : ', no build or test commands were found'}:\n\n`
+      + changes.map(change => `${change.label}: ${show(change.from)} → ${show(change.to)}`).join('\n')
+      + '\n\nSaved to .vscode/settings.json.';
+    if (await vscode.window.showInformationMessage(`Save ${changes.length} recommended setting${changes.length === 1 ? '' : 's'}?`, { modal: true, detail }, apply) !== apply) return '';
+    for (const change of changes) await config.update(change.key, change.to, vscode.ConfigurationTarget.Workspace);
+    return `Saved ${changes.length} setting${changes.length === 1 ? '' : 's'}.`;
+  }
+
   private async projectInfo() {
     const folder = workspaceFolder();
     const grants = mcpGrants();
@@ -496,7 +556,8 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       runs: { count: this.teamChat.snapshot().runs.length, limit: 10 },
       memory: { notes: this.teamChat.memory.read().length, limit: 200 },
       storage: this.storage,
-      storageBusy: this.storageBusy
+      storageBusy: this.storageBusy,
+      setup: await this.projectSetup()
     };
   }
 
@@ -1216,6 +1277,12 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     if (message.type === 'project') {
       switch (message.action) {
         case 'editSettings': return vscode.commands.executeCommand('workbench.action.openWorkspaceSettingsFile');
+        case 'saveSetting': return this.saveSetupValue(message.key, message.value);
+        case 'applyPreset': {
+          const text = await this.applySetupPreset();
+          if (text) void vscode.window.showInformationMessage(text);
+          return;
+        }
         case 'openMcpFile': {
           const folder = workspaceFolder();
           if (!folder || !existsSync(join(folder, '.mcp.json'))) throw new Error('This project has no .mcp.json.');
