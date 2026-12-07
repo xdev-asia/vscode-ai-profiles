@@ -10,7 +10,8 @@ export function gitIn(cwd: string, timeoutMs = 60_000): Git {
       cwd, timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024, encoding: 'utf8',
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...options.env }
     }, (error, stdout, stderr) => {
-      if (error) reject(new Error((stderr || error.message).trim().split('\n').slice(-3).join(' ')));
+      // git's "hint:" lines are advice, and can push the actual error out of a short message.
+      if (error) reject(new Error((stderr || error.message).split('\n').filter(line => line.trim() && !line.startsWith('hint:')).slice(-3).join(' ').trim() || error.message));
       else resolve(stdout);
     });
     if (options.input !== undefined) child.stdin?.end(options.input);

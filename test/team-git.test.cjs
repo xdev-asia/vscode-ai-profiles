@@ -78,6 +78,26 @@ test('two members writing at the same moment both land', async (t) => {
   assert.deepEqual(Object.fromEntries(await s.branchA.read(['members/'])), { 'members/aaaaaaaaaaaa.json': 'A1', 'members/bbbbbbbbbbbb.json': 'B1' });
 });
 
+test('a rejected push is recognised even when git adds its advice', async (t) => {
+  const s = setup();
+  t.after(s.done);
+  git(s.b, 'config', 'advice.pushUpdateRejected', 'true');
+  git(s.b, 'config', 'advice.pushNonFFCurrent', 'true');
+  git(s.b, 'config', 'advice.pushFetchFirst', 'true');
+  await s.branchA.write({ 'members/aaaaaaaaaaaa.json': 'A0' }, 'A');
+  await s.branchB.fetch();
+  // Each push of B races a write of A that lands first.
+  let raced = 0;
+  const racing = new TeamBranch(async (args, options) => {
+    if (args[0] === 'push' && raced++ === 0) await s.branchA.write({ 'members/aaaaaaaaaaaa.json': 'A1' }, 'A');
+    return gitIn(s.b)(args, options);
+  }, join(s.root, 'race.index'));
+  await racing.write({ 'members/bbbbbbbbbbbb.json': 'B1' }, 'B');
+  await s.branchA.fetch();
+  assert.deepEqual(Object.fromEntries(await s.branchA.read(['members/'])), { 'members/aaaaaaaaaaaa.json': 'A1', 'members/bbbbbbbbbbbb.json': 'B1' });
+  await assert.rejects(gitIn(s.b)(['push', 'origin', 'refs/heads/nope:refs/heads/x']), error => !/^hint:/.test(error.message));
+});
+
 test('bad paths and names are refused before git runs', async (t) => {
   const s = setup();
   t.after(s.done);
