@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.29.0 - 2026-12-07
+
+### Added
+
+- **Project setup in the Squad view.** **Squad → Project → Project setup** edits the project's settings in place. Each change is saved to `.vscode/settings.json`, so committing that file shares the setup with the team. The form has five groups:
+  - SDLC checks;
+  - GitLab and GitHub merge requests and issues;
+  - approvals;
+  - the team board;
+  - worker limits.
+- **Detected commands.** The build, test, and lint commands are read from the repository without running anything. Supported sources are `package.json` (npm, pnpm, yarn, bun), Maven, the Gradle wrapper, Go, Cargo, .NET, Python, and a Makefile.
+- **Recommended settings.** **Use GitLab preset…** (or **Use recommended settings…** for other hosts) proposes recommended settings and shows each change before saving. The preset uses the detected checks, starts worktrees from the remote's default branch, opens merge requests the way the host expects, keeps approvals with a person, and turns on the team board.
+
 ## 0.28.0 - 2026-12-07
 
 ### Added

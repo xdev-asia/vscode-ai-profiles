@@ -386,6 +386,78 @@ function mountSquadWorkspace(vscode) {
     return node;
   }
 
+
+  // Project setup: one control per setting, built once and updated in place so typing is not lost on a refresh.
+  function renderSetup(setup) {
+    const form = byId('setup-form');
+    if (!setup) return;
+    const host = { gitlab: 'GitLab', github: 'GitHub', other: 'git' }[setup.host] ?? 'git';
+    const detected = setup.detected;
+    byId('setup-summary').textContent = [
+      setup.remote ? `${host} remote ${setup.remote}` : 'No origin remote',
+      setup.defaultBranch ? `default branch ${setup.defaultBranch}` : '',
+      detected ? `commands from ${detected.source}: ${[...detected.build, ...detected.test, ...detected.lint].join(', ') || 'none'}` : 'no build or test commands found'
+    ].filter(Boolean).join(' · ');
+    byId('setup-preset').textContent = setup.host === 'gitlab' ? 'Use GitLab preset…' : 'Use recommended settings…';
+    byId('setup-preset').disabled = Boolean(pending) || !setup.writable;
+    const keys = setup.fields.map(field => field.key).join(',');
+    if (form.dataset.keys !== keys) {
+      form.dataset.keys = keys;
+      const groups = new Map();
+      for (const field of setup.fields) {
+        if (!groups.has(field.group)) {
+          const set = element('fieldset', undefined, 'setup-group');
+          set.append(element('legend', field.group));
+          groups.set(field.group, set);
+        }
+        const id = `setup-${field.key.replace(/\W/g, '-')}`;
+        const row = element('div', undefined, `setup-field setup-${field.type}`);
+        let control;
+        if (field.type === 'boolean') {
+          control = element('input');
+          control.type = 'checkbox';
+        } else if (field.type === 'enum') {
+          control = element('select');
+          for (const option of field.options) control.append(Object.assign(element('option', option), { value: option }));
+        } else if (field.type === 'list') {
+          control = element('textarea');
+          control.rows = 2;
+          control.placeholder = 'One per line';
+        } else {
+          control = element('input');
+          control.type = field.type === 'number' ? 'number' : 'text';
+          if (field.min !== undefined) control.min = String(field.min);
+          if (field.max !== undefined) control.max = String(field.max);
+        }
+        control.id = id;
+        control.dataset.key = field.key;
+        control.dataset.type = field.type;
+        const label = element('label', field.label);
+        label.htmlFor = id;
+        const help = element('small', field.help, 'subtle');
+        const scope = element('small', '', 'setup-scope');
+        row.append(label, control, scope, help);
+        groups.get(field.group).append(row);
+      }
+      form.replaceChildren(...groups.values());
+    }
+    for (const field of setup.fields) {
+      const control = form.querySelector(`[data-key="${field.key}"]`);
+      if (!control) continue;
+      control.disabled = Boolean(pending) || !setup.writable;
+      if (document.activeElement !== control) {
+        if (field.type === 'boolean') control.checked = Boolean(field.value);
+        else if (field.type === 'list') {
+          control.value = (field.value ?? []).join('\n');
+          control.rows = Math.min(8, Math.max(2, (field.value ?? []).length + 1));
+        } else control.value = field.value ?? '';
+      }
+      const scope = control.parentElement.querySelector('.setup-scope');
+      scope.textContent = field.scope === 'default' ? '' : field.scope;
+      scope.className = `setup-scope scope ${field.scope}`;
+    }
+  }
+
   function renderProject() {
     const project = state.project;
     if (!project) return;
@@ -482,6 +554,7 @@ function mountSquadWorkspace(vscode) {
     byId('project-check').disabled = Boolean(pending) || project.storageBusy;
     byId('project-clean').disabled = Boolean(pending) || project.storageBusy;
     byId('project-edit').disabled = Boolean(pending);
+    renderSetup(project.setup);
   }
 
   function render(data) {
@@ -584,6 +657,14 @@ function mountSquadWorkspace(vscode) {
   }
   byId('mcp-autoStart').addEventListener('change', event => sendMcp('set', { key: 'autoStart', value: event.target.checked }));
   byId('native-skills').addEventListener('click', () => send('nativeSkills'));
+  byId('setup-form').addEventListener('submit', event => event.preventDefault());
+  byId('setup-form').addEventListener('change', event => {
+    const control = event.target.closest('[data-key]');
+    if (!control) return;
+    const value = control.dataset.type === 'boolean' ? control.checked : control.value;
+    send('saveSetting', { key: control.dataset.key, value }, 'project', 'project');
+  });
+  byId('setup-preset').addEventListener('click', () => send('applyPreset', {}, 'project', 'project'));
   for (const [id, action] of [['project-edit', 'editSettings'], ['project-check', 'checkStorage'], ['project-clean', 'cleanStorage']]) {
     byId(id).addEventListener('click', () => send(action, {}, 'project', 'project'));
   }

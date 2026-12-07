@@ -124,6 +124,24 @@ Run **xDev AI: Open Squad Board**, or click the board button on the Squad view. 
 
 Columns that a task cannot move to are not drop targets, and the board says why. Stopping, skipping, and finishing ask first. **Open in Squad** shows the run in **Chat → Worker runs**.
 
+### Set up a project from the Squad view
+
+Open **Squad → Project**. **Project setup** edits the project's settings in place: Verify commands, the branch worktrees start from, merge requests, GitLab or GitHub issues, approvals, the team board, and worker limits. Each change is saved to the project's `.vscode/settings.json`. Commit that file so your team gets the same setup.
+
+The tab also reads the build, test, and lint commands the repository declares, without running anything. Supported sources:
+
+- `package.json` (npm, pnpm, yarn, bun)
+- Maven, Gradle wrapper, Go, Cargo, .NET, or Python
+- a Makefile
+
+**Use GitLab preset…** (**Use recommended settings…** on other hosts) shows the changes it would make, then saves them after you confirm. It sets:
+
+- the detected commands as Verify checks;
+- worktrees starting from the remote's default branch;
+- GitLab merge requests through push options;
+- approvals by a person, and a stop at usage limits;
+- the shared team board.
+
 ### Share the Squad Board with your team
 
 Set `xdevAi.squad.team.enabled` to `true`. The first time, xDev AI asks before it shares anything. Each member's board is then kept on the branch `xdev-squad` of the repository's `origin` remote. No server is needed: the branch works on any git host the members can push to, such as GitHub, GitLab, or a self-hosted server.
