@@ -586,6 +586,34 @@ export interface DeliveryPlan {
 }
 
 /** Merging, pushing, and deploying a run, set by the Squad view so that MCP clients can ask for them too. */
+/** A Squad worktree that no run uses: its repository in the workspace, and when its branch last changed. */
+export interface SquadLeftover {
+  repo: string;
+  branch: string;
+  path: string;
+  /** Whether the branch is merged into the repository's checkout. A branch that is not merged is kept when the worktree goes. */
+  merged: boolean;
+  /** Time of the last commit on the branch, in milliseconds; 0 when unknown. */
+  changed: number;
+}
+
+/** What Squad keeps on disk for the project. Sizes are in bytes. Transcript folders are counted, never named. */
+export interface SquadStorage {
+  time: number;
+  /** True when measuring stopped after a minute, so the sizes are a lower bound. */
+  partial: boolean;
+  freeBytes?: number;
+  minimumFreeBytes: number;
+  cleanupAfterDays: number;
+  stateBytes: number;
+  /** `disposable`: the run's work is merged or pushed, so cleaning may remove its worktrees. */
+  runs: { id: string; title: string; bytes: number; disposable: boolean; settled: number }[];
+  /** Folders under the project's worktree folder that no run uses, named from that folder. */
+  folders: { name: string; bytes: number }[];
+  /** Worker transcripts: `bytes` in `folders` of removed runs, `keptBytes` for current runs. */
+  transcripts: { folders: number; bytes: number; keptBytes: number };
+}
+
 export interface SquadDelivery {
   merge(runId: string): Promise<DeliveryPlan>;
   push(runId: string, options: { target?: string; title?: string }): Promise<DeliveryPlan>;
@@ -599,6 +627,16 @@ export interface SquadDelivery {
   resumeSession?(runId: string, sessionId: string): Promise<void>;
   /** Gives a role, or every role with `all`, an account; an empty account takes it away from one role. */
   assignRole?(role: Role | 'all', account: string): Promise<void>;
+  /** Squad worktrees of this workspace's repositories that no run in this window uses. */
+  leftoverWorktrees?(): Promise<SquadLeftover[]>;
+  /** Removes the leftover worktrees at these paths. A branch that is not merged is kept and returned. */
+  cleanWorktrees?(paths: string[]): Promise<{ removed: SquadLeftover[]; keptBranches: string[] }>;
+  /** Measures what Squad keeps on disk for this project, as the Project tab shows it. */
+  storage?(): Promise<SquadStorage>;
+  /** Deletes the picked parts of a fresh measurement: runs by id, unused worktree folders by name, and old transcripts. */
+  cleanStorage?(pick: { runs: string[]; folders: string[]; transcripts: boolean }): Promise<{
+    freedBytes: number; runs: string[]; folders: string[]; transcriptFolders: number; keptBranches: string[];
+  }>;
   /** After skills changed: shares them with the Claude Code accounts when that is turned on. */
   skillsChanged?(): Promise<void>;
   /** Shows a change made outside the view. */

@@ -15,7 +15,8 @@ import {
 } from './mcp-control';
 import type { McpConnection, McpTool } from './mcp-transport';
 import { artifactContentLimit, artifactDescriptionLimit, artifactKinds, artifactNameLimit, type SquadArtifact } from './squad-artifacts';
-import { approvers, chatPromptLimit, poolModes, workerCli, workerProviders, type LiveActivity, type PoolMode, type DeliveryPlan, type RunRecord, type RunStep, type SquadChat, type SquadChatEntry } from './squad-chat';
+import { approvers, chatPromptLimit, poolModes, workerCli, workerProviders, type LiveActivity, type PoolMode, type DeliveryPlan, type RunRecord, type RunStep, type SquadChat, type SquadChatEntry, type SquadLeftover, type SquadStorage } from './squad-chat';
+import { formatBytes } from './squad-storage';
 import type { DroppedCommand } from './squad-worker';
 import {
   maxNoteLength, maxTags, terminalProfileId, terminalProviderIds, type TerminalProfile, type TerminalProfiles, type TerminalProvider
@@ -812,6 +813,29 @@ ${item.entry}`, item);
     if (!squad.delivery) throw new Error('Merging and pushing are not available in this window.');
     return squad.delivery;
   };
+  const daysSince = (time: number) => Math.max(0, Math.round((Date.now() - time) / 86_400_000));
+  const leftoverView = ({ repo, branch, path, merged, changed }: SquadLeftover) => ({
+    repo, branch, path, merged, daysSinceLastCommit: changed ? daysSince(changed) : undefined
+  });
+  /** Runs whose work is merged or pushed, and that settled longer ago than xdevAi.squad.cleanupAfterDays: what the Clean up button selects. */
+  const oldRuns = (storage: SquadStorage) => storage.runs.filter(run => run.disposable && storage.cleanupAfterDays > 0
+    && Date.now() - run.settled > storage.cleanupAfterDays * 86_400_000);
+  const storageView = (storage: SquadStorage) => ({
+    measuredAt: iso(storage.time),
+    // Measuring stops after a minute; the sizes are then a lower bound.
+    partial: storage.partial,
+    totalBytes: storage.runs.reduce((sum, run) => sum + run.bytes, 0) + storage.folders.reduce((sum, folder) => sum + folder.bytes, 0)
+      + storage.transcripts.bytes + storage.transcripts.keptBytes + storage.stateBytes,
+    freeDiskBytes: storage.freeBytes, minimumFreeDiskBytes: storage.minimumFreeBytes, cleanupAfterDays: storage.cleanupAfterDays,
+    runs: storage.runs.map(run => ({
+      runId: run.id, task: clip(run.title, 200), bytes: run.bytes,
+      // Merged or pushed: xdev_squad_clean_storage may remove its worktrees. Other runs go with xdev_squad_remove_run.
+      canClean: run.disposable, ...(run.disposable ? { settledDaysAgo: daysSince(run.settled) } : {})
+    })),
+    unusedWorktreeFolders: storage.folders,
+    transcripts: { removedRunsFolders: storage.transcripts.folders, removedRunsBytes: storage.transcripts.bytes, currentRunsBytes: storage.transcripts.keptBytes },
+    stateBytes: storage.stateBytes
+  });
   const teamRequests = () => {
     if (!squad.teamRequests) throw new Error('The team board is not shared in this window. The user turns it on with xdevAi.squad.team.enabled.');
     return squad.teamRequests;
@@ -885,7 +909,13 @@ ${item.entry}`, item);
     squadReadTool('squad_chats', 'List the Squad chat sessions: the one shown and the kept ones. Open one with xdev_squad_open_chat.', {}, () => ({
       chats: squad.snapshot().chats.map(({ id, title, time, active }) => ({ id, title, startedAt: iso(time), active }))
     })),
-    squadReadTool('memory_list', 'List the shared Squad memory: short notes every worker gets with its task, pinned ones first.', {}, () => ({
+    squadReadTool('squad_worktrees', 'List leftover Squad worktrees: worktrees on xdev/squad/ branches of this workspace’s repositories that no run in this window uses, for example from a closed window or a cleared state. Each has its repository, branch, path, whether the branch is merged, and the days since its last commit. Another VS Code window may still use a recent one. Remove them with xdev_squad_clean_worktrees.', {}, async () => {
+      const worktrees = (await needs(delivery().leftoverWorktrees)()).map(leftoverView);
+      return { worktrees, ...(worktrees.length ? {} : { note: 'No leftover Squad worktrees in this workspace.' }) };
+    }),
+    squadReadTool('squad_storage', 'Measure what Squad keeps on disk for this project, as the Project tab shows it: the worktrees of each run, worktree folders no run uses, worker transcripts, the Squad state, and the free disk space with the configured minimum. Sizes are in bytes. Measuring can take up to a minute. Free space with xdev_squad_clean_storage.', {}, async () =>
+      storageView(await needs(delivery().storage)())),
+    squadReadTool('memory_list','List the shared Squad memory: short notes every worker gets with its task, pinned ones first.', {}, () => ({
       note: sharedTextNote,
       notes: squad.memory.read().map(({ id, text, source, pinned, time }) => ({ id, text, by: source, pinned, at: iso(time) }))
     })),
@@ -1106,7 +1136,54 @@ ${item.entry}`, item);
         branch ? 'Unmerged local changes on this branch are deleted. Branches already pushed stay on the remote.' : 'Its replies stay in the chat.', 'Remove', signal,
         () => squad.removeRun(record.id), squadStillRuns);
     }),
-    squadRunTool('squad_health', 'Call the health address of each deployed repository of a run (xdevAi.squad.deployTargets) and record the HTTP status.', runArg, async ({ runId }) => {
+    squadRunTool('squad_clean_worktrees', 'Remove leftover Squad worktrees from xdev_squad_worktrees: the ones on the branches named, or every merged one when none is named. Uncommitted files in a removed worktree are deleted. A merged branch is deleted with its worktree; a branch that is not merged is kept. Always asks the user first.', {
+      branches: { type: 'array', maxItems: 100, items: { type: 'string', maxLength: 200 }, description: 'Branches from xdev_squad_worktrees. Without it, every leftover worktree whose branch is merged.' }
+    }, async ({ branches }, signal) => {
+      const names = Array.isArray(branches) ? [...new Set(branches.filter((name): name is string => typeof name === 'string').map(name => name.trim()).filter(Boolean))] : [];
+      const found = await needs(delivery().leftoverWorktrees)();
+      const unknown = names.filter(name => !found.some(item => item.branch === name));
+      if (unknown.length) throw new Error(`No leftover worktree is on ${unknown.join(', ')}. Call xdev_squad_worktrees.`);
+      const picked = found.filter(item => names.length ? names.includes(item.branch) : item.merged);
+      if (!picked.length) {
+        return { done: false, note: found.length ? 'No leftover worktree has a merged branch. Name the branches to remove.' : 'No leftover Squad worktrees in this workspace.' };
+      }
+      const lines = picked.map(item => `${item.branch} (${item.repo}) · ${item.merged ? 'merged' : 'not merged: the branch is kept'} · ${item.changed ? `last commit ${daysSince(item.changed)} days ago` : 'last commit unknown'}\n  ${item.path}`);
+      return afterYes('squad_clean_worktrees', { branches: picked.map(item => item.branch) }, `Remove ${picked.length} leftover Squad worktree${picked.length === 1 ? '' : 's'}?`,
+        `${lines.join('\n')}\n\nUncommitted files in a removed worktree are deleted. Another window may still use a recent one.`, 'Remove', signal, async () => {
+          const { removed, keptBranches } = await needs(delivery().cleanWorktrees)(picked.map(item => item.path));
+          return { removed: removed.map(leftoverView), keptBranches };
+        }, squadStillRuns);
+    }, []),
+    squadRunTool('squad_clean_storage', 'Free disk space as the Clean up button of the Project tab does: removes the worktrees of runs whose work is merged or pushed (their branches stay on the remote), worktree folders no run uses (uncommitted files in them are deleted, unmerged branches are kept), and worker transcripts of removed runs. Without runIds, the runs settled longer ago than xdevAi.squad.cleanupAfterDays. Runs that are not merged or pushed are never removed here. Always asks the user first.', {
+      runIds: { type: 'array', maxItems: 100, items: { type: 'string', maxLength: 64 }, description: 'Runs to remove, each with canClean true in xdev_squad_storage. An empty list removes no run.' },
+      folders: { type: 'boolean', description: 'Remove the worktree folders no run uses. True when omitted.' },
+      transcripts: { type: 'boolean', description: 'Remove the worker transcripts of removed runs. True when omitted.' }
+    }, async ({ runIds, folders, transcripts }, signal) => {
+      const storage = await needs(delivery().storage)();
+      const wanted = Array.isArray(runIds) ? runIds.map(id => {
+        const run = storage.runs.find(candidate => candidate.id === id);
+        if (!run) throw new Error('Unknown run id. Call xdev_squad_storage.');
+        if (!run.disposable) throw new Error(`The run “${clip(run.title, 80)}” has work that is not merged or pushed. Remove it with xdev_squad_remove_run.`);
+        return run;
+      }) : oldRuns(storage);
+      const runs = [...new Set(wanted)];
+      const unused = folders === false ? [] : storage.folders;
+      const old = transcripts !== false && storage.transcripts.folders > 0;
+      if (!runs.length && !unused.length && !old) {
+        return { done: false, note: 'Nothing to clean up. Runs that are not merged or pushed are removed with xdev_squad_remove_run.' };
+      }
+      const lines = [
+        ...runs.map(run => `Run worktrees: ${clip(run.title, 80)} · ${formatBytes(run.bytes)} · merged or pushed ${daysSince(run.settled)} days ago; the branches stay on the remote`),
+        ...unused.map(folder => `Unused worktree folder: ${folder.name} · ${formatBytes(folder.bytes)} · uncommitted files in it are deleted, unmerged branches are kept`),
+        ...(old ? [`Worker transcripts of removed runs: ${storage.transcripts.folders} folder${storage.transcripts.folders === 1 ? '' : 's'} · ${formatBytes(storage.transcripts.bytes)}`] : [])
+      ];
+      const pick = { runs: runs.map(run => run.id), folders: unused.map(folder => folder.name), transcripts: old };
+      return afterYes('squad_clean_storage', pick, 'Clean up Squad storage?', lines.join('\n'), 'Delete', signal, async () => {
+        const { freedBytes, runs: removedRuns, folders: removedFolders, transcriptFolders, keptBranches } = await needs(delivery().cleanStorage)(pick);
+        return { freedBytes, removedRuns, removedFolders, removedTranscriptFolders: transcriptFolders, keptBranches };
+      }, squadStillRuns);
+    }, []),
+    squadRunTool('squad_health','Call the health address of each deployed repository of a run (xdevAi.squad.deployTargets) and record the HTTP status.', runArg, async ({ runId }) => {
       const results = await needs(delivery().health)(findRun(runId).id);
       return { health: results, run: runView(findRun(runId)) };
     }),

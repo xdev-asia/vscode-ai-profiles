@@ -9,7 +9,7 @@ import {
 } from './terminal-profiles';
 import { chat, providers } from './core';
 import { isRole, noteLimit, readTask, roles, SquadStore, type Role } from './squad';
-import { approvalSettings, disposableRun, limitActions, poolModes, runName, settledAt, SquadChat, type DeliveryPlan, type RunRecord, type RunTree, type SquadDelivery, type SquadOptions, type WorkerHost } from './squad-chat';
+import { approvalSettings, disposableRun, limitActions, poolModes, runName, settledAt, SquadChat, type DeliveryPlan, type RunRecord, type RunTree, type SquadDelivery, type SquadOptions, type SquadStorage, type WorkerHost } from './squad-chat';
 import { readClaudeQuota } from './account-usage';
 import { highestUse, type UsageStatus } from './usage-status';
 import { allEnvFiles, envFilesFor, loadEnv } from './squad-env';
@@ -33,7 +33,7 @@ import { memoryTextLimit } from './squad-memory';
 import { exploreCode, findRepositories, hasCodegraph } from './squad-codegraph';
 import { codexWindowsSandboxes, runWorker, sessionIdPattern } from './squad-codex';
 import { commandText, launch, readCommands, terminalArguments, workerSummary, type DroppedCommand, type WorkerSettings } from './squad-worker';
-import { git, validBranch, Worktrees, type MergeRequestMode } from './squad-worktree';
+import { git, validBranch, Worktrees, type LeftoverWorktree, type MergeRequestMode } from './squad-worktree';
 import { mergeSkills, readSyncFolder, syncProfileSkills, writeSyncFolder } from './skill-sync';
 import { execCli, runCheck, writeChangelog } from './sdlc-check';
 import { commentIssue, fetchIssue, parseIssueRef, type IssueClis, type IssueRef } from './sdlc-issues';
@@ -715,11 +715,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
 
   /** Lets the user pick what to delete: runs whose work is merged or pushed, unused worktree folders, and old transcripts. */
   async cleanStorage(): Promise<void> {
-    // While a run is being prepared its new worktrees are not recorded yet and would look unused.
-    const busy = () => {
-      const chat = this.teamChat.snapshot();
-      if (chat.busy || chat.remote) throw new Error('Wait until Squad finishes preparing the run or running the step, then clean up.');
-    };
+    const busy = () => this.requireIdleForCleanup();
     busy();
     await this.checkStorage();
     busy();
@@ -758,6 +754,19 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     const picked = await vscode.window.showQuickPick(items, { canPickMany: true, title: 'Clean up Squad storage', placeHolder: 'Pick what to delete' });
     if (!picked?.length) return;
     busy();
+    const { freed, kept } = await this.applyStorageClean(report, picked);
+    void vscode.window.showInformationMessage(`Freed about ${formatBytes(freed)}.${kept.length ? ` Kept unmerged branch${kept.length === 1 ? '' : 'es'}: ${kept.join(', ')}.` : ''}`);
+    void this.checkStorage();
+  }
+
+  /** While a run is being prepared its new worktrees are not recorded yet and would look unused. */
+  private requireIdleForCleanup(): void {
+    const chat = this.teamChat.snapshot();
+    if (chat.busy || chat.remote) throw new Error('Wait until Squad finishes preparing the run or running the step, then clean up.');
+  }
+
+  /** Deletes the picked parts of a storage report. Returns the bytes freed and the unmerged branches that were kept. */
+  private async applyStorageClean(report: StorageReport, picked: readonly { run?: string; leftover?: string; transcripts?: boolean }[]): Promise<{ freed: number; kept: string[] }> {
     let freed = 0;
     const kept: string[] = [];
     for (const item of picked) {
@@ -775,8 +784,46 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     }
     await removeFolders(this.subfolders(this.worktreeRoot).filter(path => !this.subfolders(path).length && !readdirSync(path).length));
     this.storage = undefined;
-    void vscode.window.showInformationMessage(`Freed about ${formatBytes(freed)}.${kept.length ? ` Kept unmerged branch${kept.length === 1 ? '' : 'es'}: ${kept.join(', ')}.` : ''}`);
+    return { freed, kept };
+  }
+
+  /** A measurement made now, for MCP clients. Waits for one that is already running. */
+  private async measureStorage(): Promise<StorageReport> {
+    while (this.storageBusy) await new Promise(resolve => setTimeout(resolve, 200));
+    await this.checkStorage();
+    if (!this.storage) throw new Error('The storage could not be measured. Try again.');
+    return this.storage;
+  }
+
+  /** The Project tab's storage numbers for MCP clients. Transcripts sit in account folders, so only their count and size leave. */
+  private async storageView(): Promise<SquadStorage> {
+    const report = await this.measureStorage();
+    return {
+      time: report.time, partial: report.partial,
+      freeBytes: await freeBytes(this.worktreeRoot).catch(() => undefined), minimumFreeBytes: minFreeBytes(), cleanupAfterDays: cleanupDays(),
+      stateBytes: report.stateBytes, runs: report.runs,
+      folders: report.leftovers.map(item => ({ name: relative(this.worktreeRoot, item.path), bytes: item.bytes })),
+      transcripts: { folders: report.transcripts.paths.length, bytes: report.transcripts.bytes, keptBytes: report.transcripts.keptBytes }
+    };
+  }
+
+  /** Cleaning for MCP clients, which asked the user first: the same deleting as the Clean up button, without its picker. */
+  private async cleanStoragePicked(pick: { runs: string[]; folders: string[]; transcripts: boolean }) {
+    this.requireIdleForCleanup();
+    const report = await this.measureStorage();
+    this.requireIdleForCleanup();
+    // Only what this measurement still offers: things may have changed while the request waited for the user.
+    const runs = report.runs.filter(run => run.disposable && pick.runs.includes(run.id));
+    const leftovers = report.leftovers.filter(item => pick.folders.includes(relative(this.worktreeRoot, item.path)));
+    const transcripts = pick.transcripts && report.transcripts.paths.length > 0;
+    const { freed, kept } = await this.applyStorageClean(report, [
+      ...runs.map(run => ({ run: run.id })), ...leftovers.map(item => ({ leftover: item.path })), ...(transcripts ? [{ transcripts: true }] : [])
+    ]);
     void this.checkStorage();
+    return {
+      freedBytes: freed, runs: runs.map(run => run.id), folders: leftovers.map(item => relative(this.worktreeRoot, item.path)),
+      transcriptFolders: transcripts ? report.transcripts.paths.length : 0, keptBranches: kept
+    };
   }
 
   /** Removes a worktree folder no run uses. Returns its branch when the branch is kept because it is not merged. */
@@ -855,12 +902,24 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     void vscode.window.showInformationMessage('Add an entry under "xdevAi.squad.mcpServers": {"name": {"command": "…", "args": [], "tools": ["…"], "roles": ["Implement"]}}.');
   }
 
-  async cleanWorktrees(): Promise<void> {
+  /** Squad worktrees of the workspace's repositories that no run in this window uses. */
+  private async leftoverWorktrees(): Promise<{ folder: string; leftovers: LeftoverWorktree[] }> {
     const folder = workspaceFolder();
     if (!folder) throw new Error('Open a workspace folder first.');
     const known = new Set(this.teamChat.snapshot().runs.flatMap(run => (run.trees ?? []).map(tree => tree.path)));
     const repos = [...new Set(await Promise.all((await this.repositories()).map(repo => git(['rev-parse', '--show-toplevel'], repo === '.' ? folder : join(folder, repo)).then(top => top.trim(), () => ''))))].filter(Boolean);
-    const leftovers = (await Promise.all(repos.map(repo => this.worktrees.leftovers(repo, known)))).flat();
+    return { folder, leftovers: (await Promise.all(repos.map(repo => this.worktrees.leftovers(repo, known)))).flat() };
+  }
+
+  /** Removes leftover worktrees. Returns the branches that were kept because they are not merged. */
+  private async removeWorktrees(items: readonly LeftoverWorktree[]): Promise<string[]> {
+    const kept: string[] = [];
+    for (const item of items) if ((await this.worktrees.clean(item)).branchKept) kept.push(item.branch);
+    return kept;
+  }
+
+  async cleanWorktrees(): Promise<void> {
+    const { folder, leftovers } = await this.leftoverWorktrees();
     if (!leftovers.length) {
       void vscode.window.showInformationMessage('No leftover Squad worktrees in this workspace.');
       return;
@@ -877,8 +936,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       placeHolder: 'Uncommitted files in a removed worktree are deleted. Another window may still use a recent one.'
     });
     if (!picked?.length) return;
-    const kept: string[] = [];
-    for (const { item } of picked) if ((await this.worktrees.clean(item)).branchKept) kept.push(item.branch);
+    const kept = await this.removeWorktrees(picked.map(({ item }) => item));
     void vscode.window.showInformationMessage(`Removed ${picked.length} worktree${picked.length === 1 ? '' : 's'}.${kept.length ? ` Kept unmerged branch${kept.length === 1 ? '' : 'es'}: ${kept.join(', ')}.` : ''}`);
   }
 
@@ -1816,6 +1874,20 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       }
       await this.refresh();
     },
+    leftoverWorktrees: async () => {
+      const { folder, leftovers } = await this.leftoverWorktrees();
+      return leftovers.map(item => ({ ...item, repo: relative(folder, item.repo) || '.' }));
+    },
+    cleanWorktrees: async paths => {
+      // A worktree of a run that is being prepared is not recorded yet and would look leftover.
+      this.requireIdleForCleanup();
+      const { folder, leftovers } = await this.leftoverWorktrees();
+      const picked = leftovers.filter(item => paths.includes(item.path));
+      const keptBranches = await this.removeWorktrees(picked);
+      return { removed: picked.map(item => ({ ...item, repo: relative(folder, item.repo) || '.' })), keptBranches };
+    },
+    storage: () => this.storageView(),
+    cleanStorage: pick => this.cleanStoragePicked(pick),
     skillsChanged: async () => {
       await this.syncProfiles();
       await this.refresh();

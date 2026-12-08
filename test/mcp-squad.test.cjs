@@ -89,7 +89,7 @@ test('an MCP client leads Squad: it hands tasks to accounts, runs the steps, and
   const names = () => xdevMcpTools(chat, accounts, list, host).map(tool => tool.name).filter(name => name.startsWith('xdev_squad'));
   assert.deepEqual(names(), []);
   squadLevel = 'read';
-  assert.deepEqual(names(), ['xdev_squad_status', 'xdev_squad_run', 'xdev_squad_team_requests', 'xdev_squad_wait', 'xdev_squad_session', 'xdev_squad_chats']);
+  assert.deepEqual(names(), ['xdev_squad_status', 'xdev_squad_run', 'xdev_squad_team_requests', 'xdev_squad_wait', 'xdev_squad_session', 'xdev_squad_chats', 'xdev_squad_worktrees', 'xdev_squad_storage']);
   squadLevel = 'run';
   const call = caller(xdevMcpTools(chat, accounts, list, host));
 
@@ -546,7 +546,111 @@ test('chats, memory, skills, roles, terminal steps, and Notion are led through M
   assert.ok(dialogs.every(dialog => dialog.label));
 });
 
-test('the workflow is reset through MCP only after the user\'s yes', { timeout: 20_000 }, async t => {
+test('leftover worktrees and project storage are listed and cleaned through MCP; cleaning asks the user first', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  let yes = false;
+  const dialogs = [];
+  const host = {
+    level: () => 'read', squadLevel: () => 'run',
+    confirm: async (title, detail, label) => { dialogs.push({ title, detail, label }); return yes; }
+  };
+  const day = 86_400_000;
+  let leftovers = [
+    { repo: '.', branch: 'xdev/squad/merged01', path: '/wt/merged01/repo', merged: true, changed: Date.now() - 3 * day },
+    { repo: 'api', branch: 'xdev/squad/open0002', path: '/wt/open0002/api', merged: false, changed: 0 }
+  ];
+  const storage = () => ({
+    time: Date.now(), partial: false, freeBytes: 5_000, minimumFreeBytes: 2_000, cleanupAfterDays: 7, stateBytes: 10,
+    runs: [
+      { id: 'old', title: 'Old run', bytes: 100, disposable: true, settled: Date.now() - 30 * day },
+      { id: 'new', title: 'New run', bytes: 200, disposable: true, settled: Date.now() - day },
+      { id: 'open', title: 'Open run', bytes: 400, disposable: false, settled: Date.now() }
+    ],
+    folders: [{ name: 'gone/repo', bytes: 50 }],
+    transcripts: { folders: 2, bytes: 30, keptBytes: 5 }
+  });
+  const cleaned = [];
+  chat.delivery = {
+    leftoverWorktrees: async () => leftovers,
+    cleanWorktrees: async paths => {
+      cleaned.push(['worktrees', paths]);
+      const removed = leftovers.filter(item => paths.includes(item.path));
+      leftovers = leftovers.filter(item => !paths.includes(item.path));
+      return { removed, keptBranches: removed.filter(item => !item.merged).map(item => item.branch) };
+    },
+    storage: async () => storage(),
+    cleanStorage: async pick => {
+      cleaned.push(['storage', pick]);
+      return { freedBytes: 180, runs: pick.runs, folders: pick.folders, transcriptFolders: pick.transcripts ? 2 : 0, keptBranches: [] };
+    }
+  };
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
+
+  // Leftover worktrees.
+  assert.deepEqual((await call('squad_worktrees')).worktrees, [
+    { repo: '.', branch: 'xdev/squad/merged01', path: '/wt/merged01/repo', merged: true, daysSinceLastCommit: 3 },
+    { repo: 'api', branch: 'xdev/squad/open0002', path: '/wt/open0002/api', merged: false }
+  ]);
+  await assert.rejects(call('squad_clean_worktrees', { branches: ['xdev/squad/nope'] }), /No leftover worktree is on xdev\/squad\/nope/);
+  assert.equal((await call('squad_clean_worktrees')).done, false);
+  assert.deepEqual(cleaned, []);
+  // Without names only the merged one is offered.
+  assert.match(dialogs.at(-1).detail, /merged01/);
+  assert.doesNotMatch(dialogs.at(-1).detail, /open0002/);
+  yes = true;
+  const merged = await call('squad_clean_worktrees');
+  assert.equal(merged.done, true);
+  assert.deepEqual(merged.removed.map(item => item.branch), ['xdev/squad/merged01']);
+  assert.deepEqual(merged.keptBranches, []);
+  // Nothing merged is left: the unmerged one goes only when it is named, and its branch is kept.
+  const asked = dialogs.length;
+  assert.match((await call('squad_clean_worktrees')).note, /Name the branches/);
+  assert.equal(dialogs.length, asked);
+  const named = await call('squad_clean_worktrees', { branches: ['xdev/squad/open0002'] });
+  assert.match(dialogs.at(-1).detail, /not merged: the branch is kept/);
+  assert.deepEqual(named.keptBranches, ['xdev/squad/open0002']);
+  assert.deepEqual(cleaned, [['worktrees', ['/wt/merged01/repo']], ['worktrees', ['/wt/open0002/api']]]);
+  assert.match((await call('squad_worktrees')).note, /No leftover/);
+  assert.match((await call('squad_clean_worktrees')).note, /No leftover/);
+
+  // Project storage: sizes only, and no folder of an account.
+  const measured = await call('squad_storage');
+  assert.equal(measured.totalBytes, 100 + 200 + 400 + 50 + 30 + 5 + 10);
+  assert.equal(measured.freeDiskBytes, 5_000);
+  assert.equal(measured.minimumFreeDiskBytes, 2_000);
+  assert.deepEqual(measured.runs.map(run => [run.runId, run.canClean, run.settledDaysAgo]), [['old', true, 30], ['new', true, 1], ['open', false, undefined]]);
+  assert.deepEqual(measured.unusedWorktreeFolders, [{ name: 'gone/repo', bytes: 50 }]);
+  assert.deepEqual(measured.transcripts, { removedRunsFolders: 2, removedRunsBytes: 30, currentRunsBytes: 5 });
+
+  cleaned.length = 0;
+  yes = false;
+  assert.equal((await call('squad_clean_storage')).done, false);
+  assert.deepEqual(cleaned, []);
+  // What the button selects: runs older than cleanupAfterDays, unused folders, and old transcripts.
+  assert.match(dialogs.at(-1).detail, /Old run/);
+  assert.doesNotMatch(dialogs.at(-1).detail, /New run|Open run/);
+  yes = true;
+  const freed = await call('squad_clean_storage');
+  assert.equal(freed.done, true);
+  assert.equal(freed.freedBytes, 180);
+  assert.deepEqual(cleaned, [['storage', { runs: ['old'], folders: ['gone/repo'], transcripts: true }]]);
+  await call('squad_clean_storage', { runIds: ['new'], folders: false, transcripts: false });
+  assert.deepEqual(cleaned[1], ['storage', { runs: ['new'], folders: [], transcripts: false }]);
+  // A run whose work is not merged or pushed is never cleaned.
+  await assert.rejects(call('squad_clean_storage', { runIds: ['open'] }), /not merged or pushed/);
+  await assert.rejects(call('squad_clean_storage', { runIds: ['nope'] }), /Unknown run id/);
+  assert.match((await call('squad_clean_storage', { runIds: [], folders: false, transcripts: false })).note, /Nothing to clean up/);
+  assert.equal(cleaned.length, 2);
+  assert.ok(dialogs.every(dialog => dialog.label));
+
+  // A window without these actions says so.
+  chat.delivery = {};
+  await assert.rejects(call('squad_worktrees'), /cannot do that/);
+  await assert.rejects(call('squad_storage'), /cannot do that/);
+});
+
+test('the workflow is reset through MCP only after the user\'s yes',{ timeout: 20_000 }, async t => {
   const xdevMcpTools = loadTools(t);
   const { chat, accounts, profiles } = await squadWith();
   let yes = false;
