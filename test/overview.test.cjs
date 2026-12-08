@@ -193,3 +193,38 @@ test('the overview page shows the picture and sends only the command of the butt
   assert.equal($('#accounts').hidden, true);
   window.close();
 });
+
+test('usage is grouped by role, model, and effort, the most expensive first, and the page says where to save', () => {
+  const runs = [
+    run('u1', 'done', [
+      step('Implement', 'done', { model: 'opus', effort: 'high', costUsd: 3, ms: 600_000, attempts: 2 }),
+      step('Implement', 'done', { model: 'opus', effort: 'high', costUsd: 1.5, ms: 120_000, attempts: 1 }),
+      step('Review', 'done', { costUsd: 0.4, ms: 60_000, attempts: 1 }),
+      step('Tests', 'done', { model: 'haiku', effort: 'low', costUsd: 0.1, ms: 30_000, attempts: 1 }),
+      step('Tests', 'pending')
+    ])
+  ];
+  const overview = overviewData(source({ runs, roleModels: { Review: 'sonnet' }, roleEfforts: { Review: 'medium' } }));
+  assert.deepEqual(overview.usage.groups.map(group => [group.role, group.model, group.effort, group.steps, group.attempts, group.costUsd, group.minutes, group.share]), [
+    ['Implement', 'opus', 'high', 2, 3, 4.5, 12, 90],
+    // A step that names no model or effort ran with the ones configured for its role.
+    ['Review', 'sonnet', 'medium', 1, 1, 0.4, 1, 8],
+    ['Tests', 'haiku', 'low', 1, 1, 0.1, 0.5, 2]
+  ]);
+  assert.deepEqual([overview.usage.steps, overview.usage.costUsd, overview.usage.tokens], [4, 5, 0], 'a step that never started is not counted');
+
+  // A CLI that reports tokens instead of a cost is ranked by tokens; without a configured model the CLI default is named.
+  const byTokens = overviewData(source({ runs: [run('u2', 'done', [step('Implement', 'done', { tokens: 9_000, attempts: 1 }), step('Review', 'done', { tokens: 1_000, attempts: 1 })])] })).usage;
+  assert.deepEqual(byTokens.groups.map(group => [group.role, group.model, group.effort, group.tokens, group.share]), [['Implement', 'default', 'default', 9_000, 90], ['Review', 'default', 'default', 1_000, 10]]);
+  assert.deepEqual(overviewData(source({ runs: [] })).usage, { costUsd: 0, tokens: 0, steps: 0, groups: [] });
+
+  const { window, post, $, $$ } = mount();
+  post({ type: 'overview', overview });
+  assert.equal($$('#usage tbody tr').length, 3);
+  assert.deepEqual([...$('#usage tbody tr').children].map(node => node.textContent), ['Implement', 'opus', 'high', '2 (3 tries)', '', '$4.50', '12 min', '90%']);
+  assert.equal($('#usage-text').textContent, '4 steps ran in the kept runs for $5.00. Implement on opus took 90%: a cheaper model or a lower effort there saves the most.');
+  post({ type: 'overview', overview: overviewData(source({ runs: [] })) });
+  assert.equal($('#usage').hidden, true);
+  assert.equal($('[data-empty="usage"]').hidden, false);
+  window.close();
+});

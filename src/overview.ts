@@ -23,6 +23,9 @@ export interface OverviewSource {
   plan?: { id: string; jobs: { role: string; brief: string }[] };
   workflow?: Workflow;
   roles: { role: string; account?: string }[];
+  /** The model and effort configured for each role (`xdevAi.squad.workerModels`, `workerEfforts`), for steps that name none. */
+  roleModels?: Record<string, string | undefined>;
+  roleEfforts?: Record<string, string | undefined>;
   library: { memory: number; skills: number; artifacts: number };
   mcp?: McpPanelState;
   audit: AuditEntry[];
@@ -58,6 +61,14 @@ export interface Overview {
     id: string; title: string; status: RunRecord['status']; state: RunState; step?: string; question?: string;
     costUsd: number; branch?: string; startedAt: string;
   }[];
+  /**
+   * Where the usage of the kept runs went: the steps that ran, grouped by role, model, and effort, the most
+   * expensive group first. "default" is the CLI's own model or effort. Lead's planning is not a step and is left out.
+   */
+  usage: {
+    costUsd: number; tokens: number; steps: number;
+    groups: { role: string; model: string; effort: string; steps: number; attempts: number; costUsd: number; tokens: number; minutes: number; share: number }[];
+  };
   library: OverviewSource['library'];
   mcp: { running: boolean; url?: string; accountControl: string; squadControl: string; confirmIn: string; autoStart: boolean; tools: number } | null;
   activity: { at: string; source: string; action: string; ok: boolean; error?: string }[];
@@ -119,6 +130,36 @@ export function overviewData(source: OverviewSource): Overview {
     };
   });
 
+  const groups = new Map<string, Overview['usage']['groups'][number]>();
+  for (const run of source.runs) {
+    for (const step of run.steps) {
+      // A step that never started used nothing.
+      if (!step.attempts && !step.costUsd && !step.tokens && !step.ms) continue;
+      const model = step.model ?? source.roleModels?.[step.role] ?? 'default';
+      const effort = step.effort ?? source.roleEfforts?.[step.role] ?? 'default';
+      const key = `${step.role}\n${model}\n${effort}`;
+      const group = groups.get(key) ?? { role: step.role, model, effort, steps: 0, attempts: 0, costUsd: 0, tokens: 0, minutes: 0, share: 0 };
+      group.steps++;
+      group.attempts += step.attempts ?? 1;
+      group.costUsd += step.costUsd ?? 0;
+      group.tokens += step.tokens ?? 0;
+      group.minutes += (step.ms ?? 0) / 60_000;
+      groups.set(key, group);
+    }
+  }
+  const used = [...groups.values()];
+  const usedCost = used.reduce((sum, group) => sum + group.costUsd, 0);
+  const usedTokens = used.reduce((sum, group) => sum + group.tokens, 0);
+  // A CLI reports a cost or tokens; the share is of whichever the kept runs have.
+  const weight = (group: typeof used[number]) => usedCost > 0 ? group.costUsd : group.tokens;
+  const whole = used.reduce((sum, group) => sum + weight(group), 0);
+  const usage: Overview['usage'] = {
+    costUsd: Number(usedCost.toFixed(4)), tokens: usedTokens, steps: used.reduce((sum, group) => sum + group.steps, 0),
+    groups: used.sort((a, b) => weight(b) - weight(a) || b.minutes - a.minutes).map(group => ({
+      ...group, costUsd: Number(group.costUsd.toFixed(4)), minutes: Number(group.minutes.toFixed(1)), share: whole > 0 ? Math.round(weight(group) / whole * 100) : 0
+    }))
+  };
+
   const stage = workflowStage(source.workflow);
   const workflow = source.workflow ? {
     stage: stage?.name ?? null, step: source.workflow.approved.length, total: stagesOf(source.workflow).length,
@@ -162,7 +203,7 @@ export function overviewData(source: OverviewSource): Overview {
     },
     accounts, apiProfiles: source.apiProfiles, terminals, workflow,
     plan: source.plan ? { id: source.plan.id, tasks: source.plan.jobs.map(job => ({ role: job.role, brief: clip(job.brief, 160) })) } : null,
-    roles: source.roles, runs, library: source.library,
+    roles: source.roles, runs, usage, library: source.library,
     mcp: source.mcp ? {
       running: source.mcp.running, url: source.mcp.url, accountControl: source.mcp.accountControl, squadControl: source.mcp.squadControl,
       confirmIn: source.mcp.confirmIn, autoStart: source.mcp.autoStart, tools: source.mcp.tools.length
@@ -207,7 +248,8 @@ export function overviewPage({ cspSource, nonce, script, style }: { cspSource: s
       <p id="workflow-text" class="subtle"></p>
       <ol id="workflow-stages" class="stages"></ol>
       <p id="plan-text" class="subtle" hidden></p>`)}${section('runs', 'Squad runs', button('xdevAi.squad.board', 'Open board') + button('xdevAi.squad.open', 'Open Squad'),
-    table('runs', ['Run', 'State', 'Step', 'Branch', 'Cost']))}${section('accounts', 'Terminal accounts',
+    table('runs', ['Run', 'State', 'Step', 'Branch', 'Cost']))}${section('usage', 'Where usage went', button('xdevAi.squad.project', 'Project settings'), `
+      <p id="usage-text" class="subtle"></p>${table('usage', ['Role', 'Model', 'Effort', 'Steps', 'Tokens', 'Cost', 'Time', 'Share'])}`)}${section('accounts', 'Terminal accounts',
     button('xdevAi.checkAccountHealth', 'Check health') + button('xdevAi.addAiAccount', 'Add account'), table('accounts', ['Account', 'Plan', '5h', 'Week', 'State', '']))}${section('terminals', 'AI terminals',
     button('reopenTerminals', 'Reopen closed'), table('terminals', ['Account', 'Folder', 'Mode', 'State', '']))}${section('roles', 'Roles and library',
     button('xdevAi.squad.memory', 'Memory') + button('xdevAi.squad.customizations', 'Skills and tools') + button('xdevAi.squad.project', 'Project settings'), `
