@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.35.0 - 2026-12-08
+
+### Added
+
+- **GitHub Spec Kit.** **xDev AI: Set Up GitHub Spec Kit** asks for a folder and an agent (Claude Code, Codex, or Gemini CLI) and runs `specify init --here --integration <agent>` in a terminal there, or `specify integration install <agent>` when the folder already has `.specify`. When `specify` is not found, it offers `uv tool install specify-cli` or the install guide.
+- **Start SDLC Workflow from Spec.** Pick `specs/<feature>/spec.md` and add to the brief if you like. The spec becomes the brief, with the other files of the feature folder named, and its `FR-###` and `SC-###` items become the first Requirements draft as `REQ-n: FR-001 …`. The draft notes `[NEEDS CLARIFICATION]` markers that are left. The workflow report shows the spec. Over MCP, `xdev_workflow_start` takes `spec`.
+- **Start Remote SDLC Review (Bypass Permissions).** Starts the review session with `--permission-mode bypassPermissions`: file edits and commands run without prompts. Every xDev AI approval tool still asks, through `permissions.ask` rules passed with `--settings` for this session only. The dialog warns before it starts, and the audit log records the mode.
+- **Notion for shared documents.** **xDev AI: Connect Notion for Shared Documents** stores a Notion integration secret in secret storage and the documents page in `xdevAi.notion.parentPage`. **Publish Document to Notion**, **Publish SDLC Report to Notion**, and **Publish Shared Artifacts to Notion** publish Markdown as Notion blocks, one page per document under that page. Publishing again replaces the content of the page with the same title, so its link stays the same. `xdevAi.notion.syncArtifacts` publishes shared artifacts on save, and `xdevAi.notion.publishReportOnRelease` publishes the report when Release is approved; both are off by default.
+- **Notion MCP for agents.** **xDev AI: Add Notion MCP Server to .mcp.json** adds the hosted Notion MCP server and keeps the other servers. Grant it to Squad workers in **xDev Squad → MCP**.
+
+### Fixed
+
+- **Multi-root workspaces.** Opening an AI terminal and starting a remote SDLC review ask which workspace folder to use, the active editor's folder first, instead of taking the first folder.
+
 ## 0.34.0 - 2026-12-07
 
 ### Added

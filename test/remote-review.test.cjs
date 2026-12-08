@@ -13,7 +13,7 @@ const help = (modes) => `Usage: claude [options] [command] [prompt]
                                         (choices: ${modes})`;
 
 test('the CLI must offer Remote Control and a permission mode that asks', () => {
-  assert.deepEqual(cliSupport(help('"acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"')), { remoteControl: true, askMode: 'manual' });
+  assert.deepEqual(cliSupport(help('"acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"')), { remoteControl: true, askMode: 'manual', bypassMode: 'bypassPermissions' });
   assert.equal(cliSupport(help('"acceptEdits", "bypassPermissions", "default", "plan"')).askMode, 'default', 'older CLIs call it default');
   assert.equal(cliSupport(help('"acceptEdits", "bypassPermissions", "dontAsk"')).askMode, undefined, 'no mode that asks');
   assert.equal(cliSupport('Usage: claude\n  --permission-mode <mode>  Permission mode').askMode, 'default');
@@ -78,4 +78,37 @@ test('the command is contributed with the other workspace commands', () => {
   const manifest = require('../package.json');
   assert.ok(manifest.contributes.commands.some(command => command.command === 'xdevAi.startRemoteReview'));
   assert.ok(manifest.contributes.menus['view/title'].some(item => item.command === 'xdevAi.startRemoteReview'));
+});
+
+test('a bypass session needs the CLI’s bypassPermissions mode', () => {
+  const { cliSupport: support } = require('../dist/remote-review.js');
+  assert.equal(support(help('"acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"')).bypassMode, 'bypassPermissions');
+  assert.equal(support(help('"acceptEdits", "manual", "plan"')).bypassMode, undefined);
+  assert.equal(support('').bypassMode, undefined);
+});
+
+test('a bypass session still asks before every approval through ask rules, which bypassPermissions keeps', () => {
+  const { approvalAskSettings } = require('../dist/remote-review.js');
+  const settings = approvalAskSettings();
+  assert.deepEqual(settings.permissions.ask, approvalTools.map(tool => `mcp__xdev_ai__${tool}`));
+  assert.equal(Object.keys(settings.permissions).length, 1, 'no allow rules: they would do nothing in bypass mode');
+});
+
+test('the bypass lead skips prompts only for its own work and still asks the reviewer before approvals', () => {
+  const prompt = reviewerPrompt('shop-api', true);
+  assert.ok(!prompt.includes('\n') && !prompt.includes('"'));
+  for (const tool of approvalTools) assert.ok(prompt.includes(tool), tool);
+  assert.match(prompt, /only after the reviewer said yes to that exact request/);
+  assert.match(prompt, /bypass permissions/i);
+  assert.doesNotMatch(prompt, /never ask them to turn on bypass permissions/);
+  const args = launchArguments('SDLC · shop-api', 'bypassPermissions', 'shop-api', true);
+  assert.deepEqual(args.slice(0, 4), ['--remote-control', 'SDLC · shop-api', '--permission-mode', 'bypassPermissions']);
+  assert.equal(args[5], prompt);
+  assert.ok(!args.includes('--dangerously-skip-permissions'));
+});
+
+test('the bypass command is contributed next to the review command', () => {
+  const manifest = require('../package.json');
+  assert.ok(manifest.contributes.commands.some(command => command.command === 'xdevAi.startRemoteReviewBypass'));
+  assert.ok(manifest.contributes.menus['view/title'].some(item => item.command === 'xdevAi.startRemoteReviewBypass'));
 });

@@ -16,6 +16,8 @@ export interface CliSupport {
   remoteControl: boolean;
   /** The permission mode that asks before each tool, as this CLI names it, or undefined when it has none. */
   askMode?: string;
+  /** The mode that skips permission prompts, when this CLI offers it. Explicit ask rules still prompt in it. */
+  bypassMode?: string;
 }
 
 /** Reads `claude --help`: Remote Control and the asking permission mode (`manual`, or `default` in older CLIs). */
@@ -26,7 +28,8 @@ export function cliSupport(help: string): CliSupport {
   const askMode = ['manual', 'default'].find(mode => listed.has(mode))
     // A CLI that names no choices still takes the long-standing `default`.
     ?? (/--permission-mode\b/.test(help) && !listed.size ? 'default' : undefined);
-  return { remoteControl, askMode };
+  const bypassMode = listed.has('bypassPermissions') ? 'bypassPermissions' : undefined;
+  return { remoteControl, askMode, ...(bypassMode ? { bypassMode } : {}) };
 }
 
 /** The Remote Control session name: one line, at most 60 characters, so it can be found in the Claude app. */
@@ -71,6 +74,14 @@ export function mcpChangeValue(change: McpChange, port: number): string | boolea
 }
 
 const toolName = (tool: string) => `mcp__${mcpServer}__${tool}`;
+
+/**
+ * Settings for a bypass session: an ask rule for every approval tool. Claude Code prompts on explicit ask rules even in
+ * bypassPermissions mode, and Remote Control forwards the prompt, so approvals stay with the reviewer.
+ */
+export function approvalAskSettings(): { permissions: { ask: string[] } } {
+  return { permissions: { ask: approvalTools.map(toolName) } };
+}
 
 function globMatches(pattern: string, name: string): boolean {
   const source = pattern.split('*').map(part => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*');
@@ -129,12 +140,15 @@ export function checkClaudeSettings(text: string | undefined): SettingsFinding |
 }
 
 /** What the lead is told: run the SDLC through xDev AI tools and leave every approval to the reviewer. */
-export function reviewerPrompt(project: string): string {
+export function reviewerPrompt(project: string, bypass = false): string {
   return [
     `You are the SDLC lead for the project “${project}”. The person talking to you through Remote Control is the reviewer: they decide, you do the work.`,
     `Use the ${mcpServer} MCP tools (xdev_squad_* and xdev_*) to read the Squad board, plan work, run steps, and report progress. Do not change xDev AI settings unless the reviewer asks.`,
     'Before every approval, stop and ask the reviewer in this conversation, with a short summary of what they approve and what changed: approving or discarding a plan (xdev_squad_approve_plan, xdev_squad_discard_plan), answering a step or resolving a stage (xdev_squad_answer, xdev_squad_resolve, xdev_squad_request_changes), finishing a run (xdev_squad_finish_run), merging, pushing, and deploying (xdev_squad_merge, xdev_squad_push, xdev_squad_deploy), requests from teammates on the shared board (xdev_squad_team_answer; list them with xdev_squad_team_requests), account pools (xdev_squad_set_pool), and any needsConfirmation result (xdev_confirm).',
-    'Call xdev_confirm with approve true, or an approval tool, only after the reviewer said yes to that exact request. When the answer is unclear, ask again. Never approve on the reviewer\'s behalf, and never ask them to turn on bypass permissions.',
+    'Call xdev_confirm with approve true, or an approval tool, only after the reviewer said yes to that exact request. When the answer is unclear, ask again.',
+    bypass
+      ? 'This session runs with bypass permissions: file edits and commands run without prompts, so keep them to the work the reviewer asked for. Approval tools still prompt; never approve on the reviewer\'s behalf.'
+      : 'Never approve on the reviewer\'s behalf, and never ask them to turn on bypass permissions.',
     'Keep messages short: they are read on a phone. Lead with what needs the reviewer, then status.'
   ].join(' ');
 }
@@ -143,6 +157,6 @@ export function reviewerPrompt(project: string): string {
 export const firstPrompt = 'Read the Squad board with xdev_squad_status and give me a short summary: what is running, what waits for my review, and what you suggest next. Then wait for me.';
 
 /** The CLI arguments, as an array so no shell quoting is involved. */
-export function launchArguments(name: string, askMode: string, project: string): string[] {
-  return ['--remote-control', name, '--permission-mode', askMode, '--append-system-prompt', reviewerPrompt(project), firstPrompt];
+export function launchArguments(name: string, mode: string, project: string, bypass = false): string[] {
+  return ['--remote-control', name, '--permission-mode', mode, '--append-system-prompt', reviewerPrompt(project, bypass), firstPrompt];
 }

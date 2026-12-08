@@ -1,13 +1,14 @@
-import { unlink } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { extname, join } from 'node:path';
+import { dirname, extname, join } from 'node:path';
 import * as vscode from 'vscode';
 import { exportAccounts, importAccounts, readAccountFile, validPassphrase } from './account-transfer';
 import { transferTermsNote } from './terms';
 import { canCaptureClaudeQuota, claudeQuotaFile, type AccountUsage, type UsageWindow } from './account-usage';
 import { claudeLoginScript } from './claude-login';
 import {
-  findTerminalExecutable, normalizeNote, normalizeTags, terminalArguments, terminalProfileEnv, terminalProfileId, terminalProviderIds, terminalProviders,
+  findTerminalExecutable, normalizeNote, normalizeTags, terminalArguments, terminalFolderChoices, terminalProfileEnv, terminalProfileId, terminalProviderIds, terminalProviders,
   validTerminalProfileName, type TerminalProfile, type TerminalProfiles, type TerminalProvider
 } from './terminal-profiles';
 import { highestUse, planLabel, registerUsageStatus, type UsageStatus } from './usage-status';
@@ -40,6 +41,8 @@ export interface TerminalLaunch {
   args: string[];
   name: string;
   cwd: vscode.Uri;
+  /** Claude Code settings for this session only, passed with --settings. */
+  settings?: Record<string, unknown>;
 }
 type AccountTarget = TerminalAccountItem | string;
 type AccountTreeItem = TerminalAccountItem | UsageWindowItem;
@@ -117,6 +120,21 @@ class UsageWindowItem extends vscode.TreeItem {
     this.iconPath = new vscode.ThemeIcon(used >= 90 ? 'error' : used >= 70 ? 'warning' : 'pulse',
       used >= 90 ? new vscode.ThemeColor('charts.red') : used >= 70 ? new vscode.ThemeColor('charts.yellow') : undefined);
   }
+}
+
+/**
+ * The workspace folder to work in: the only one, or the user's pick in a multi-root workspace with the active editor's
+ * folder first. Undefined with no folder open, null when the user cancels.
+ */
+export async function pickWorkspaceFolder(title: string, token?: vscode.CancellationToken): Promise<vscode.WorkspaceFolder | undefined | null> {
+  const document = vscode.window.activeTextEditor?.document.uri;
+  const active = document && vscode.workspace.getWorkspaceFolder(document);
+  const folders = terminalFolderChoices(vscode.workspace.workspaceFolders ?? [], active);
+  if (folders.length < 2) return folders[0];
+  const choice = await vscode.window.showQuickPick(folders.map(folder => ({
+    label: folder.name, description: folder === active ? 'Active editor' : undefined, detail: folder.uri.fsPath, folder
+  })), { title, placeHolder: 'Workspace folder', ignoreFocusOut: true }, token);
+  return choice?.folder ?? null;
 }
 
 export function registerAiTerminals(context: vscode.ExtensionContext, profiles: TerminalProfiles, audit?: AuditLog): TerminalAccounts {
@@ -254,15 +272,25 @@ export function registerAiTerminals(context: vscode.ExtensionContext, profiles: 
     const env = terminalProfileEnv(profile);
     // The address and token of xDev AI MCP, which a .mcp.json written by "Set up for this folder" refers to.
     Object.assign(env, await mcpControl()?.environment().catch(() => ({})));
-    const document = vscode.window.activeTextEditor?.document.uri;
-    const folder = extra ? { uri: extra.cwd } : (document && vscode.workspace.getWorkspaceFolder(document)) ?? vscode.workspace.workspaceFolders?.[0];
+    const folder = extra ? { uri: extra.cwd } : await pickWorkspaceFolder('Open the AI terminal in which folder?', token);
+    if (!extra && folder === null) return;
     if (provider === 'claude' && signIn) await unlink(join(profile.configDir, claudeQuotaFile)).catch(() => undefined);
+    let settingsFile: string | undefined;
     if (provider === 'claude' && vscode.workspace.isTrusted && await canCaptureClaudeQuota(profile.configDir, folder?.uri.fsPath ?? homedir())) {
-      const settings = context.asAbsolutePath('media/claude-quota-settings.json');
+      settingsFile = context.asAbsolutePath('media/claude-quota-settings.json');
       env.XDEV_AI_QUOTA_HOOK = context.asAbsolutePath('media/claude-quota.cjs');
-      if (!signIn) args.push('--settings', settings);
-      if (signIn && process.platform !== 'win32') env.XDEV_AI_CLAUDE_QUOTA_SETTINGS = settings;
+      if (signIn && process.platform !== 'win32') env.XDEV_AI_CLAUDE_QUOTA_SETTINGS = settingsFile;
     }
+    if (extra?.settings) {
+      // One --settings file: the quota status line, when there is one, plus what the launching feature needs.
+      const base = settingsFile ? JSON.parse(await readFile(settingsFile, 'utf8')) as Record<string, unknown> : {};
+      const file = join(context.globalStorageUri.fsPath, 'launch-settings',
+        `${createHash('sha256').update(profile.configDir).digest('hex').slice(0, 16)}.json`);
+      await mkdir(dirname(file), { recursive: true });
+      await writeFile(file, JSON.stringify({ ...base, ...extra.settings }, null, 2));
+      settingsFile = file;
+    }
+    if (!signIn && settingsFile) args.push('--settings', settingsFile);
     if (extra) args.push(...extra.args);
     let shellPath = cli;
     let shellArgs = args;

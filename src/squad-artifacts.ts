@@ -68,8 +68,15 @@ export function artifactLink(input: unknown): string | undefined {
  */
 export class SquadArtifacts {
   private writes = Promise.resolve();
+  private readonly saved = new Set<(artifact: SquadArtifact, content: string) => void>();
 
   constructor(readonly dir: string) {}
+
+  /** Calls the listener after each save made in this window, with what was saved. */
+  onDidSave(listener: (artifact: SquadArtifact, content: string) => void): { dispose(): void } {
+    this.saved.add(listener);
+    return { dispose: () => this.saved.delete(listener) };
+  }
 
   /** Newest first. */
   async list(): Promise<SquadArtifact[]> {
@@ -115,7 +122,7 @@ export class SquadArtifacts {
     if (input?.kind !== undefined && input.kind !== null && input.kind !== '' && !kind) throw new Error(`The kind is one of ${artifactKinds.join(', ')}.`);
     const link = artifactLink(input?.link);
     const by = author.replace(/\s+/g, ' ').trim().slice(0, 60) || 'Unknown';
-    return this.update(async artifacts => {
+    const artifact = await this.update(async artifacts => {
       const existing = artifacts.find(item => item.name.toLowerCase() === name.toLowerCase());
       if (!existing && artifacts.length >= artifactLimit) throw new Error(`A project keeps ${artifactLimit} artifacts. Remove one first.`);
       const now = Date.now();
@@ -134,6 +141,14 @@ export class SquadArtifacts {
       else artifacts.push(next);
       return next;
     });
+    for (const listener of this.saved) {
+      try {
+        listener(artifact, content);
+      } catch {
+        // A listener never fails the save.
+      }
+    }
+    return artifact;
   }
 
   /** Saves what a worker returned. One that is not valid is skipped, so a bad entry never fails the step. */

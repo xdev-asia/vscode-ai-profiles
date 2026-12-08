@@ -37,6 +37,7 @@ import { git, validBranch, Worktrees, type MergeRequestMode } from './squad-work
 import { mergeSkills, readSyncFolder, syncProfileSkills, writeSyncFolder } from './skill-sync';
 import { execCli, runCheck, writeChangelog } from './sdlc-check';
 import { commentIssue, fetchIssue, parseIssueRef, type IssueClis, type IssueRef } from './sdlc-issues';
+import { readSpecFile } from './spec-kit';
 
 const viewId = 'xdevAi.squad';
 type SquadTab = 'chat' | 'workflow' | 'customizations' | 'memory' | 'project' | 'mcp';
@@ -406,6 +407,11 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
         return fetchIssue(ref, issueExec(ref.provider), issueClis());
       },
       commentIssue: (issue, body) => commentIssue(issue, body, issueExec(issue.provider), issueClis()),
+      readSpec: path => {
+        const folder = workspaceFolder();
+        if (!folder) return Promise.reject(new Error('Open a folder to read a spec from it.'));
+        return readSpecFile(folder, path);
+      },
       issueSettings: () => {
         const config = vscode.workspace.getConfiguration('xdevAi.sdlc');
         return { comments: config.get<boolean>('issueComments', true), closeOnMerge: config.get<boolean>('closeIssueOnMerge', true) };

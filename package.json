@@ -2,7 +2,7 @@
   "name": "xdev-ai",
   "displayName": "xDev AI: SDLC Platform",
   "description": "Go from an issue to a released change with AI agents: requirements, plan, build on git worktrees, verify, and release, with approval at each step. Also manages Claude Code, Codex, and Gemini CLI accounts.",
-  "version": "0.34.0",
+  "version": "0.35.0",
   "publisher": "xdev-asia",
   "icon": "media/icon.png",
   "private": true,
@@ -249,6 +249,57 @@
         "icon": "$(remote)"
       },
       {
+        "command": "xdevAi.startRemoteReviewBypass",
+        "title": "Start Remote SDLC Review (Bypass Permissions)",
+        "category": "xDev AI",
+        "icon": "$(remote)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "xdevAi.specKit.setUp",
+        "title": "Set Up GitHub Spec Kit",
+        "category": "xDev AI",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "xdevAi.specKit.startWorkflow",
+        "title": "Start SDLC Workflow from Spec",
+        "category": "xDev AI"
+      },
+      {
+        "command": "xdevAi.notion.connect",
+        "title": "Connect Notion for Shared Documents",
+        "category": "xDev AI",
+        "icon": "$(book)"
+      },
+      {
+        "command": "xdevAi.notion.disconnect",
+        "title": "Disconnect Notion",
+        "category": "xDev AI"
+      },
+      {
+        "command": "xdevAi.notion.publishFile",
+        "title": "Publish Document to Notion",
+        "category": "xDev AI",
+        "icon": "$(cloud-upload)"
+      },
+      {
+        "command": "xdevAi.notion.publishReport",
+        "title": "Publish SDLC Report to Notion",
+        "category": "xDev AI"
+      },
+      {
+        "command": "xdevAi.notion.publishArtifacts",
+        "title": "Publish Shared Artifacts to Notion",
+        "category": "xDev AI"
+      },
+      {
+        "command": "xdevAi.notion.addMcp",
+        "title": "Add Notion MCP Server to .mcp.json",
+        "category": "xDev AI",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
         "command": "xdevAi.squad.mcp",
         "title": "Open MCP Settings",
         "category": "xDev AI",
@@ -384,6 +435,11 @@
           "group": "1_workspace@5"
         },
         {
+          "command": "xdevAi.startRemoteReviewBypass",
+          "when": "view == xdevAi.claude.accounts || view == xdevAi.squad",
+          "group": "1_workspace@5"
+        },
+        {
           "command": "xdevAi.squad.mcp",
           "when": "view == xdevAi.claude.accounts || view == xdevAi.squad",
           "group": "1_workspace@5"
@@ -510,6 +566,13 @@
         {
           "command": "xdevAi.openAccountChat",
           "when": "false"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "xdevAi.notion.publishFile",
+          "when": "resourceExtname =~ /^\\.(md|markdown)$/",
+          "group": "7_modification@9"
         }
       ]
     },
@@ -1153,6 +1216,21 @@
           "type": "string",
           "default": "",
           "markdownDescription": "Folder used by **Sync with folder** to share skills and Squad memory, usually a clone of your team docs repository. Relative paths start at the first workspace folder."
+        },
+        "xdevAi.notion.parentPage": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Link of the Notion page that holds the project's shared documents. Each published document becomes a page under it, found again by its title, so publishing again updates the same page. Set it with **xDev AI: Connect Notion for Shared Documents**; the integration secret stays in VS Code secret storage on each computer."
+        },
+        "xdevAi.notion.syncArtifacts": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Publish each Squad shared artifact to the Notion documents page when it is saved in this window. Needs a trusted workspace and **Connect Notion**."
+        },
+        "xdevAi.notion.publishReportOnRelease": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Publish the SDLC report to the Notion documents page when you approve the Release stage. Needs a trusted workspace and **Connect Notion**."
         }
       }
     }
