@@ -112,16 +112,21 @@ for (const key of Object.keys(process.env)) if (/^(VSCODE_|ELECTRON_|CLAUDE|ANTH
         closed: 'a terminal that was closed on purpose stays closed at the next start'
       };
       for (const [part, name] of Object.entries(names)) {
-        const child = spawn(code, [...launchArgs, `--extensionDevelopmentPath=${root}`, `--extensionDevelopmentPath=${join(__dirname, 'restart-helper')}`], {
-          stdio: 'ignore',
+        // The sandbox flags are the ones runTests starts a window with; a CI machine cannot start Chromium's sandbox.
+        const child = spawn(code, [...launchArgs, '--no-sandbox', '--disable-gpu-sandbox', `--extensionDevelopmentPath=${root}`, `--extensionDevelopmentPath=${join(__dirname, 'restart-helper')}`], {
+          stdio: ['ignore', 'pipe', 'pipe'],
           env: { ...process.env, XDEV_E2E_PART: part, XDEV_E2E_WORK: work, XDEV_E2E_ACCOUNT: terminalProfileId(profile), XDEV_E2E_TERMINAL_LOG: terminalLog }
         });
+        // What the window printed, to show when it reports nothing.
+        let printed = '';
+        for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { printed = `${printed}${chunk}`.slice(-4_000); });
         const quit = await new Promise(resolve => {
           const timer = setTimeout(() => { child.kill(); resolve(false); }, 150_000);
           child.once('exit', () => { clearTimeout(timer); resolve(true); });
         });
         const file = join(work, `restart-${part}.json`);
-        const result = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { ok: false, detail: 'the window reported nothing' };
+        const result = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8'))
+          : { ok: false, detail: `the window reported nothing${printed.trim() ? `; it printed:\n${printed.trim()}` : ''}` };
         const ok = result.ok && quit;
         console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}\n      ${result.detail}${quit ? '' : ' (VS Code did not quit in 150 s)'}`);
         if (!ok) throw new Error(`1 step(s) failed: ${name}`);
