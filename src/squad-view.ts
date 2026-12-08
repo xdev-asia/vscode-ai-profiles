@@ -9,7 +9,7 @@ import {
 } from './terminal-profiles';
 import { chat, providers } from './core';
 import { isRole, noteLimit, readTask, roles, SquadStore, type Role } from './squad';
-import { approvalSettings, disposableRun, limitActions, poolModes, runName, settledAt, SquadChat, type DeliveryPlan, type RunRecord, type RunTree, type SquadDelivery, type SquadOptions, type WorkerHost } from './squad-chat';
+import { approvalSettings, disposableRun, limitActions, poolModes, runName, settledAt, SquadChat, type DeliveryPlan, type RunRecord, type RunTree, type SkillSyncResult, type SquadDelivery, type SquadMcpServers, type SquadOptions, type WorkerHost } from './squad-chat';
 import { readClaudeQuota } from './account-usage';
 import { highestUse, type UsageStatus } from './usage-status';
 import { allEnvFiles, envFilesFor, loadEnv } from './squad-env';
@@ -25,7 +25,7 @@ import { registerXdevParticipant } from './xdev-participant';
 import type { AuditLog } from './audit';
 import { memberId, type TeamAction } from './team-board';
 import { poolTermsMessage, poolTermsWarning } from './terms';
-import { detectCommands, gitHost, parseSetupValue, presetChanges, setupField, setupFields, setupPreset, type DetectedCommands, type GitHost } from './project-setup';
+import { detectCommands, gitHost, parseSetupValue, presetChanges, setupField, setupFields, setupPreset, showSetupValue, type DetectedCommands, type GitHost, type PresetChange } from './project-setup';
 import { gitIn, TeamBranch } from './team-git';
 import { TeamSync, type TeammateApprovals } from './team-sync';
 import { findCard, kanbanBoard, kanbanMove, kanbanPage, remainingSteps, type KanbanColumn } from './kanban';
@@ -582,21 +582,37 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     await vscode.workspace.getConfiguration().update(field.key, parseSetupValue(field, raw), vscode.ConfigurationTarget.Workspace);
   }
 
-  /** Shows what the recommended settings change, and saves them after a confirmation. */
-  private async applySetupPreset(): Promise<string> {
+  /** The recommended settings for this project against the current ones. Nothing is saved. */
+  private async setupPresetChanges(): Promise<{ intro: string; changes: PresetChange[] }> {
     if (!workspaceFolder()) throw new Error('Open a folder to save project settings.');
     this.setupCache = undefined;
     const setup = await this.projectSetup();
     const config = vscode.workspace.getConfiguration();
-    const changes = presetChanges(setupPreset(setup.host, setup.detected, setup.defaultBranch), key => config.get(key));
+    return {
+      intro: `${setup.host === 'gitlab' ? 'For a GitLab project' : 'For this project'}${setup.detected ? `, with commands from ${setup.detected.source}` : ', no build or test commands were found'}`,
+      changes: presetChanges(setupPreset(setup.host, setup.detected, setup.defaultBranch), key => config.get(key))
+    };
+  }
+
+  /** Saves preset changes to the workspace settings. Only fields of the Project setup form are written. */
+  private async saveSetupPreset(changes: readonly { key: string; to: unknown }[]): Promise<number> {
+    if (!workspaceFolder()) throw new Error('Open a folder to save project settings.');
+    if (changes.some(change => !setupField(change.key))) throw new Error('This setting cannot be changed here.');
+    const config = vscode.workspace.getConfiguration();
+    for (const change of changes) await config.update(change.key, change.to, vscode.ConfigurationTarget.Workspace);
+    return changes.length;
+  }
+
+  /** Shows what the recommended settings change, and saves them after a confirmation. */
+  private async applySetupPreset(): Promise<string> {
+    const { intro, changes } = await this.setupPresetChanges();
     if (!changes.length) return 'This project already uses the recommended settings.';
-    const show = (value: unknown) => Array.isArray(value) ? (value.length ? value.join(', ') : 'none') : value === '' || value === undefined ? '(empty)' : String(value);
     const apply = 'Save settings';
-    const detail = `${setup.host === 'gitlab' ? 'For a GitLab project' : 'For this project'}${setup.detected ? `, with commands from ${setup.detected.source}` : ', no build or test commands were found'}:\n\n`
-      + changes.map(change => `${change.label}: ${show(change.from)} → ${show(change.to)}`).join('\n')
+    const detail = `${intro}:\n\n`
+      + changes.map(change => `${change.label}: ${showSetupValue(change.from)} → ${showSetupValue(change.to)}`).join('\n')
       + '\n\nSaved to .vscode/settings.json.';
     if (await vscode.window.showInformationMessage(`Save ${changes.length} recommended setting${changes.length === 1 ? '' : 's'}?`, { modal: true, detail }, apply) !== apply) return '';
-    for (const change of changes) await config.update(change.key, change.to, vscode.ConfigurationTarget.Workspace);
+    await this.saveSetupPreset(changes);
     return `Saved ${changes.length} setting${changes.length === 1 ? '' : 's'}.`;
   }
 
@@ -836,18 +852,60 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     }, vscode.ConfigurationTarget.Workspace);
   }
 
-  async removeMcp(name: unknown): Promise<void> {
-    const config = vscode.workspace.getConfiguration('xdevAi.squad');
-    const current = { ...(config.inspect<Record<string, unknown>>('mcpServers')?.workspaceValue ?? {}) };
+  /** The Squad grants set in this project's settings; throws when `name` is not one of them. */
+  private projectMcpGrants(name: unknown): Record<string, unknown> {
+    const current = { ...(vscode.workspace.getConfiguration('xdevAi.squad').inspect<Record<string, unknown>>('mcpServers')?.workspaceValue ?? {}) };
     if (typeof name !== 'string' || !Object.hasOwn(current, name)) {
       throw new Error('This server is not set in the project settings. Remove it where it is defined (user settings).');
     }
+    return current;
+  }
+
+  /** Removes one Squad grant from this project's settings, without asking. */
+  private async removeMcpGrant(name: string): Promise<void> {
+    const current = this.projectMcpGrants(name);
+    delete current[name];
+    await vscode.workspace.getConfiguration('xdevAi.squad').update('mcpServers', Object.keys(current).length ? current : undefined, vscode.ConfigurationTarget.Workspace);
+  }
+
+  async removeMcp(name: unknown): Promise<void> {
+    this.projectMcpGrants(name);
     const remove = 'Remove';
     if (await vscode.window.showWarningMessage(`Stop giving Squad workers the MCP server “${name}”?`, {
       modal: true, detail: 'The server stays in .mcp.json; only the Squad grant is removed from this project\'s settings.'
     }, remove) !== remove) return;
-    delete current[name];
-    await config.update('mcpServers', Object.keys(current).length ? current : undefined, vscode.ConfigurationTarget.Workspace);
+    await this.removeMcpGrant(name as string);
+  }
+
+  /** The MCP tab for MCP clients: grants and unused servers. Arguments, addresses, env, and headers may hold secrets, so only their shape is given. */
+  private mcpServerList(): SquadMcpServers {
+    const folder = workspaceFolder();
+    const grants = mcpGrants();
+    const project = vscode.workspace.getConfiguration('xdevAi.squad').inspect<Record<string, unknown>>('mcpServers')?.workspaceValue ?? {};
+    const host = (url: string) => {
+      try {
+        return new URL(url).host;
+      } catch {
+        return undefined;
+      }
+    };
+    return {
+      servers: grants.map(({ name, source, tools, roles: granted, problem, server }) => ({
+        name, source, tools, roles: granted, ...(problem ? { problem } : {}), removable: Object.hasOwn(project, name),
+        ...(server ? {
+          server: {
+            type: server.type,
+            ...(server.command ? { command: basename(server.command), arguments: server.args?.length ?? 0 } : {}),
+            ...(server.url ? { host: host(server.url) } : {}),
+            ...(server.env ? { env: Object.keys(server.env) } : {}),
+            ...(server.headers ? { headers: Object.keys(server.headers) } : {})
+          }
+        } : {})
+      })),
+      available: folder && vscode.workspace.isTrusted
+        ? Object.keys(readProjectMcp(folder)).filter(name => name !== mcpServerName && !grants.some(grant => grant.name === name)) : [],
+      mcpFile: Boolean(folder && existsSync(join(folder, '.mcp.json')))
+    };
   }
 
   private async editMcpSettings(): Promise<void> {
@@ -925,6 +983,24 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       await vscode.workspace.getConfiguration('xdevAi.squad').update('syncFolder', folder,
         vscode.workspace.workspaceFolders ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global);
     }
+    const { summary, committed, record } = await this.syncWithFolder(folder);
+    if (committed) {
+      const push = 'Push';
+      const choice = await vscode.window.showInformationMessage('Skills and memory were committed in the sync folder. Push them to the remote?', {
+        modal: true, detail: `${folder}\nTeammates receive the change on their next sync.`
+      }, push);
+      if (choice === push) {
+        await git(['push', '-q'], folder);
+        await record(`${summary} · pushed`);
+      }
+    }
+  }
+
+  /**
+   * The sync itself, without a dialog: pulls, merges skills and memory both ways, commits locally, and shares
+   * the skills with the Claude Code accounts. `record` saves a new summary, for example after a push.
+   */
+  private async syncWithFolder(folder: string): Promise<{ summary: string; committed: boolean; accounts: number; record(summary: string): Promise<void> }> {
     const repository = await git(['rev-parse', '--show-toplevel'], folder).then(() => true, () => false);
     const notes: string[] = [];
     if (repository) {
@@ -953,18 +1029,19 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       merge.conflicts ? `${merge.conflicts} conflict${merge.conflicts === 1 ? '' : 's'} kept as “(sync copy)”` : '',
       memoryAdded ? `${memoryAdded} memory notes added` : '', committed ? 'committed locally' : '', ...notes
     ].filter(Boolean).join(' · ');
-    await customizations.applySync(merge.skills, merge.base, { time: Date.now(), folder, summary });
-    await this.syncProfiles();
-    if (committed) {
-      const push = 'Push';
-      const choice = await vscode.window.showInformationMessage('Skills and memory were committed in the sync folder. Push them to the remote?', {
-        modal: true, detail: `${folder}\nTeammates receive the change on their next sync.`
-      }, push);
-      if (choice === push) {
-        await git(['push', '-q'], folder);
-        await customizations.applySync(merge.skills, merge.base, { time: Date.now(), folder, summary: `${summary} · pushed` });
-      }
-    }
+    const record = (text: string) => customizations.applySync(merge.skills, merge.base, { time: Date.now(), folder, summary: text });
+    await record(summary);
+    const accounts = await this.syncProfiles();
+    return { summary, committed, accounts, record };
+  }
+
+  /** Skill sync for MCP clients: no folder picker and no push, which stay with the user at VS Code. */
+  private async syncSkillsQuietly(): Promise<SkillSyncResult> {
+    const folder = this.syncFolderPath();
+    if (!folder) return { accounts: await this.syncProfiles() };
+    const { summary, committed, accounts } = await this.syncWithFolder(folder);
+    await this.refresh();
+    return { folder: { path: folder, summary, committed }, accounts };
   }
 
   registerChatTools(): void {
@@ -1820,7 +1897,19 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       await this.syncProfiles();
       await this.refresh();
     },
-    refresh: () => this.refresh()
+    refresh: () => this.refresh(),
+    projectPreset: () => this.setupPresetChanges(),
+    applyProjectPreset: async changes => {
+      const saved = await this.saveSetupPreset(changes);
+      await this.refresh();
+      return saved;
+    },
+    mcpServers: () => this.mcpServerList(),
+    removeMcpServer: async name => {
+      await this.removeMcpGrant(name);
+      await this.refresh();
+    },
+    syncSkills: () => this.syncSkillsQuietly()
   };
 
   private async mergeRun(id: unknown): Promise<void> {

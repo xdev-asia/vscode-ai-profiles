@@ -40,7 +40,7 @@ test('MCP controls the shared workflow and requires approval for the current dra
     requestInit: { headers: connection.headers }
   }));
   const { tools } = await client.listTools();
-  assert.equal(tools.length, 15);
+  assert.equal(tools.length, 16);
   const invoke = (name, args = {}) => client.callTool({ name: `xdev_${name}`, arguments: args });
   const call = async (name, args) => {
     const result = await invoke(name, args);
