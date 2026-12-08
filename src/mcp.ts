@@ -712,7 +712,7 @@ ${item.entry}`, item);
     return seen.size ? [...seen.values()].map(({ entry, reason, setting }) => ({ entry, reason, setting })) : undefined;
   };
   const stepView = (step: RunStep, index: number, brief: boolean) => ({
-    index, role: step.role, account: step.profile, kind: step.kind ?? 'api', cli: workerCli(step), repo: step.repo, model: step.model, status: step.status,
+    index, role: step.role, account: step.profile, kind: step.kind ?? 'api', cli: workerCli(step), repo: step.repo, model: step.model, effort: step.effort, status: step.status,
     // In a combined run: the left-out run this step merges, resolving its conflicts.
     resolvesRunId: step.resolves,
     // Accounts that reached their usage limit on this step before "account" took it over.
@@ -761,7 +761,7 @@ ${item.entry}`, item);
     return plan ? {
       id: plan.id, parallel: plan.parallel,
       tasks: plan.jobs.map(job => ({
-        role: job.role, account: job.profile, kind: job.kind, cli: job.kind === 'claude' ? job.cli ?? 'claude' : undefined, repo: job.repo, model: job.model, brief: job.brief,
+        role: job.role, account: job.profile, kind: job.kind, cli: job.kind === 'claude' ? job.cli ?? 'claude' : undefined, repo: job.repo, model: job.model, effort: job.effort, brief: job.brief,
         // What the task's Claude Code worker will be given as "allowed_commands"; absent for Review, Codex, and API tasks.
         effectiveAllowedCommands: job.commands?.allowed
       })),
@@ -1069,11 +1069,12 @@ ${item.entry}`, item);
       brief: { type: 'string', maxLength: 4_000, description: 'What to do, written so the worker can act without this conversation: files, symbols, and the expected result.' },
       account: { type: 'string', maxLength: 200, description: 'Claude Code or Codex account id from xdev_accounts_list that does this task. Without it the task uses the account pool or the role’s account.' },
       repo: { type: 'string', maxLength: 300, description: 'The repository the task works in, when the workspace holds several.' },
-      model: { type: 'string', maxLength: 80, description: 'The Claude Code model for this task, to match cost to difficulty: haiku for simple mechanical work (renames, small edits, running tests), sonnet for most coding, opus only for the hardest tasks. Without it the task uses the model configured for its role. For a Codex account, leave it out or give a Codex model id; the Claude aliases are refused.' }
+      model: { type: 'string', maxLength: 80, description: 'The Claude Code model for this task, to match cost to difficulty: haiku for simple mechanical work (renames, small edits, running tests), sonnet for most coding, opus only for the hardest tasks. Without it the task uses the model configured for its role. For a Codex account, leave it out or give a Codex model id; the Claude aliases are refused.' },
+      effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: 'How much the worker thinks before it acts, which is most of what a task costs: low for simple mechanical work, medium for most coding, high only for hard problems. Without it the task uses the effort configured for its role (xdevAi.squad.workerEfforts), or the CLI default. A Codex account gets low, medium, or high.' }
     }
   };
   const squadRunTools = [
-    squadRunTool('squad_submit_plan', 'Hand out work as the lead: save a plan of one to eight tasks for Squad workers. Each task names a worker role, a brief, and optionally the Claude Code account that does it and the model it uses; choose the cheapest model that can do each task. Tasks run in the order given, one at a time, in a git worktree on a new local branch. For independent tasks that do not need each other’s changes, set parallel true: each task then becomes its own run with its own worktree and branch, and the runs can work at the same time under different accounts. Nothing runs until xdev_squad_approve_plan.', {
+    squadRunTool('squad_submit_plan', 'Hand out work as the lead: save a plan of one to eight tasks for Squad workers. Each task names a worker role, a brief, and optionally the Claude Code account that does it the model it uses, and its effort; choose the cheapest model and the lowest effort that can do each task, and give one focused task instead of several that read the same code. Tasks run in the order given, one at a time, in a git worktree on a new local branch. For independent tasks that do not need each other’s changes, set parallel true: each task then becomes its own run with its own worktree and branch, and the runs can work at the same time under different accounts. Nothing runs until xdev_squad_approve_plan.', {
       request: { type: 'string', maxLength: chatPromptLimit, description: 'The user’s request the plan answers.' },
       summary: { type: 'string', maxLength: 4_000, description: 'A short summary of the plan, shown in the Squad chat.' },
       tasks: { type: 'array', minItems: 1, maxItems: 8, items: taskSchema },

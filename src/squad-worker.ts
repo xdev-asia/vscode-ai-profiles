@@ -60,16 +60,22 @@ export function limitReached(error: unknown): boolean {
   return limitPattern.test(message);
 }
 
+/** The effort levels of the Claude Code CLI (`--effort`), lowest first. */
+export const workerEfforts = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+export type WorkerEffort = typeof workerEfforts[number];
+
 export interface PlanReport {
   reply: string;
   /** Every task is independent and gets its own run. */
   parallel?: boolean;
-  tasks: { role: string; brief: string; repo?: string; model?: string }[];
+  tasks: { role: string; brief: string; repo?: string; model?: string; effort?: WorkerEffort }[];
   sessionId?: string;
 }
 
 export interface WorkerSettings {
   model?: string;
+  /** How much the model thinks before it answers; the CLI's default when absent. Less effort uses fewer tokens. */
+  effort?: WorkerEffort;
   budgetUsd: number;
   allowedCommands: readonly string[];
   /** Entries of the allowed-commands settings that were left out, and why. Shown to the user, never to workers. */
@@ -185,7 +191,8 @@ const planSchema = {
           role: { type: 'string' },
           brief: { type: 'string' },
           repo: { type: 'string', description: 'The repository from "repositories" this task works in. Empty when there is only one.' },
-          model: { type: 'string', description: 'Optional, for Claude Code workers: "haiku" for simple mechanical work, "sonnet" for most coding, "opus" for the hardest tasks. Omit to use the configured default.' }
+          model: { type: 'string', description: 'Optional, for Claude Code workers: "haiku" for simple mechanical work, "sonnet" for most coding, "opus" for the hardest tasks. Omit to use the configured default.' },
+          effort: { type: 'string', enum: [...workerEfforts], description: 'Optional: how much the worker thinks. "low" for simple mechanical work, "medium" for most coding, "high" only for hard problems. Omit to use the configured default.' }
         },
         required: ['role', 'brief']
       }
@@ -260,6 +267,12 @@ export function accountDenyRules(accounts: readonly string[], own?: string, plat
 export function workerModel(input: unknown): string | undefined {
   const model = typeof input === 'string' ? input.trim() : '';
   return /^[\w.:[\]-]{1,80}$/.test(model) ? model : undefined;
+}
+
+/** The effort a task asks for, or nothing when the text is not a level. */
+export function workerEffort(input: unknown): WorkerEffort | undefined {
+  const effort = typeof input === 'string' ? input.trim().toLowerCase() : '';
+  return workerEfforts.find(level => level === effort);
 }
 
 const plainCommand = /^[\w./@:+=-]+(?: [\w./@:+=-]+)*$/;
@@ -385,6 +398,7 @@ export function workerArguments(
   if (denied.length) args.push('--disallowedTools', denied.join(','));
   if (settings.budgetUsd > 0) args.push('--max-budget-usd', String(settings.budgetUsd));
   if (settings.model) args.push('--model', settings.model);
+  if (workerEffort(settings.effort)) args.push('--effort', workerEffort(settings.effort)!);
   if (resume) args.push('--resume', resume);
   if (mode !== 'work' && !persist) args.push('--no-session-persistence');
   return args;
@@ -619,7 +633,8 @@ export function parsePlanOutput(stdout: string): PlanReport & { costUsd: number;
       role: typeof task?.role === 'string' ? task.role : '',
       brief: typeof task?.brief === 'string' ? task.brief : '',
       ...(typeof task?.repo === 'string' && task.repo.trim() ? { repo: task.repo.trim() } : {}),
-      ...(workerModel(task?.model) ? { model: workerModel(task?.model) } : {})
+      ...(workerModel(task?.model) ? { model: workerModel(task?.model) } : {}),
+      ...(workerEffort(task?.effort) ? { effort: workerEffort(task?.effort) } : {})
     })),
     costUsd: typeof message.total_cost_usd === 'number' ? message.total_cost_usd : 0,
     tokens: tokenCount(message),

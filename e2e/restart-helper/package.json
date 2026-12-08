@@ -1,0 +1,11 @@
+{
+  "name": "xdev-e2e-restart-helper",
+  "displayName": "xDev AI e2e: restart helper",
+  "description": "Drives xDev AI in a VS Code window that is not in extension test mode, for e2e/run.cjs restore.",
+  "version": "0.0.0",
+  "publisher": "xdev-e2e",
+  "private": true,
+  "engines": { "vscode": "^1.90.0" },
+  "activationEvents": ["onStartupFinished"],
+  "main": "./extension.cjs"
+}
