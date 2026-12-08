@@ -54,3 +54,25 @@ button.link:hover { text-decoration: underline; }
 .members { list-style: none; margin: 0 0 10px; padding: 0; display: grid; gap: 4px; font-size: 12px; }
 .team-card { border-left-style: dotted; }
 code { font-family: var(--vscode-editor-font-family, monospace); font-size: 12px; }
+
+/* The live view of one task. */
+.card[data-id] { cursor: pointer; }
+.card.watched { outline: 1px solid var(--accent); }
+body.watching { padding-right: min(46vw, 620px); }
+.watch { position: fixed; top: 0; right: 0; bottom: 0; width: min(44vw, 600px); min-width: 320px; background: var(--vscode-editor-background); border-left: 1px solid var(--border); padding: 14px 16px; display: flex; flex-direction: column; gap: 6px; z-index: 2; }
+.watch-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.watch-head h2 { font-size: 15px; }
+.watch-brief { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 5.5em; overflow: auto; font-size: 12px; }
+.watch.live #watch-state { color: var(--vscode-testing-iconPassed, var(--accent)); }
+.watch-log { list-style: none; margin: 4px 0 0; padding: 8px; flex: 1; min-height: 120px; overflow: auto; background: var(--vscode-terminal-background, var(--surface)); color: var(--vscode-terminal-foreground, var(--vscode-foreground)); border: 1px solid var(--border); border-radius: 4px; font-family: var(--vscode-editor-font-family, monospace); font-size: 12px; line-height: 1.5; }
+.watch-log:empty::before { content: "Waiting for the worker…"; color: var(--muted); }
+.line { display: grid; grid-template-columns: max-content 5.5em 1fr; gap: 0 8px; }
+.line-time, .line-kind { color: var(--muted); }
+.line-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.kind-edit .line-kind, .kind-run .line-kind { color: var(--accent); }
+.kind-denied .line-kind, .kind-failed .line-kind, .kind-error .line-kind { color: var(--error); }
+.kind-prompt .line-text { color: var(--muted); }
+@media (max-width: 700px) {
+  body.watching { padding-right: 16px; }
+  .watch { width: 100vw; }
+}

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { TeamBoard, TeamMemberSummary } from './team-board';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Memento } from 'vscode';
@@ -311,7 +312,45 @@ interface ActiveRun {
   entries: SquadChatEntry[];
   status: string;
   live?: LiveActivity;
+  /** Everything the worker did in this piece of work, newest last, for watching it; `n` counts from 1. */
+  log?: StepActivityItem[];
+  logged?: number;
 }
+
+/** One thing a worker did or said, as shown when a step is watched. */
+export interface StepActivityItem {
+  /** Counts up from 1 within one source, so a watcher can ask for what came after the last one it has. */
+  n: number;
+  kind: string;
+  text: string;
+  time?: number;
+}
+
+/** What a step of a run is doing, or did. */
+export interface StepActivity {
+  runId: string;
+  step: number;
+  title: string;
+  role: Role;
+  account: string;
+  status: StepStatus;
+  /** The step works now, in this window. */
+  working: boolean;
+  brief: string;
+  summary?: string;
+  question?: string;
+  /** live: the tool calls of the step that works now. session: the transcript of the step's last session. none: nothing recorded yet. */
+  source: 'live' | 'session' | 'none';
+  since?: number;
+  counts?: { reads: number; edits: number; commands: number; problems: number };
+  sessionId?: string;
+  /** How many items the source has had; `items` holds the newest of them. */
+  total: number;
+  items: StepActivityItem[];
+  note?: string;
+}
+
+const stepLogLimit = 300;
 
 interface StartedRun {
   finished: Promise<SquadChatEntry[]>;
@@ -585,17 +624,134 @@ export interface DeliveryPlan {
 }
 
 /** Merging, pushing, and deploying a run, set by the Squad view so that MCP clients can ask for them too. */
+/** A Squad worktree that no run uses: its repository in the workspace, and when its branch last changed. */
+export interface SquadLeftover {
+  repo: string;
+  branch: string;
+  path: string;
+  /** Whether the branch is merged into the repository's checkout. A branch that is not merged is kept when the worktree goes. */
+  merged: boolean;
+  /** Time of the last commit on the branch, in milliseconds; 0 when unknown. */
+  changed: number;
+}
+
+/** What Squad keeps on disk for the project. Sizes are in bytes. Transcript folders are counted, never named. */
+export interface SquadStorage {
+  time: number;
+  /** True when measuring stopped after a minute, so the sizes are a lower bound. */
+  partial: boolean;
+  freeBytes?: number;
+  minimumFreeBytes: number;
+  cleanupAfterDays: number;
+  stateBytes: number;
+  /** `disposable`: the run's work is merged or pushed, so cleaning may remove its worktrees. */
+  runs: { id: string; title: string; bytes: number; disposable: boolean; settled: number }[];
+  /** Folders under the project's worktree folder that no run uses, named from that folder. */
+  folders: { name: string; bytes: number }[];
+  /** Worker transcripts: `bytes` in `folders` of removed runs, `keptBytes` for current runs. */
+  transcripts: { folders: number; bytes: number; keptBytes: number };
+}
+
 export interface SquadDelivery {
   merge(runId: string): Promise<DeliveryPlan>;
   push(runId: string, options: { target?: string; title?: string }): Promise<DeliveryPlan>;
   /** A string when there is nothing to deploy. */
   deploy(runId: string): Promise<DeliveryPlan | string>;
+  /** Calls each deployed repository's health address, records the status, and returns one line per repository. */
+  health?(runId: string): Promise<string[]>;
+  /** Opens the current step of a run in an interactive Claude Code terminal at VS Code. */
+  openStep?(runId: string, brief?: string): Promise<void>;
+  /** Opens a worker session of a run in a terminal at VS Code. */
+  resumeSession?(runId: string, sessionId: string): Promise<void>;
+  /** Gives a role, or every role with `all`, an account; an empty account takes it away from one role. */
+  assignRole?(role: Role | 'all', account: string): Promise<void>;
+  /** Squad worktrees of this workspace's repositories that no run in this window uses. */
+  leftoverWorktrees?(): Promise<SquadLeftover[]>;
+  /** Removes the leftover worktrees at these paths. A branch that is not merged is kept and returned. */
+  cleanWorktrees?(paths: string[]): Promise<{ removed: SquadLeftover[]; keptBranches: string[] }>;
+  /** Measures what Squad keeps on disk for this project, as the Project tab shows it. */
+  storage?(): Promise<SquadStorage>;
+  /** Deletes the picked parts of a fresh measurement: runs by id, unused worktree folders by name, and old transcripts. */
+  cleanStorage?(pick: { runs: string[]; folders: string[]; transcripts: boolean }): Promise<{
+    freedBytes: number; runs: string[]; folders: string[]; transcriptFolders: number; keptBranches: string[];
+  }>;
+  /** After skills changed: shares them with the Claude Code accounts when that is turned on. */
+  skillsChanged?(): Promise<void>;
+  /** Shows a change made outside the view. */
+  refresh?(): Promise<void>;
+  /** The recommended project settings against the current ones: what they are for and what would change. Nothing is saved. */
+  projectPreset?(): Promise<{ intro: string; changes: { key: string; label: string; from: unknown; to: unknown }[] }>;
+  /** Saves preset changes to the project settings and returns how many were saved. */
+  applyProjectPreset?(changes: readonly { key: string; to: unknown }[]): Promise<number>;
+  /** The MCP servers workers are given and those of .mcp.json they could be given. Never the values of env or headers. */
+  mcpServers?(): SquadMcpServers;
+  /** Stops giving workers a server that is granted in the project settings. */
+  removeMcpServer?(name: string): Promise<void>;
+  /** Syncs skills and memory with the sync folder when one is set, and shares enabled skills with the Claude Code accounts. Never pushes. */
+  syncSkills?(): Promise<SkillSyncResult>;
+}
+
+export interface SquadMcpServers {
+  servers: {
+    name: string; source: string; tools: string[]; roles: string[]; problem?: string;
+    /** Set in this project's settings, so it can be removed there. */
+    removable: boolean;
+    server?: { type?: string; command?: string; arguments?: number; host?: string; env?: string[]; headers?: string[] };
+  }[];
+  /** Servers in the project's .mcp.json that workers are not given. */
+  available: string[];
+  mcpFile: boolean;
+}
+
+export interface SkillSyncResult {
+  /** Absent when xdevAi.squad.syncFolder is not set. */
+  folder?: { path: string; summary: string; committed: boolean };
+  /** Claude Code accounts the enabled skills were copied to. */
+  accounts: number;
+}
+
+/** Notion for shared documents, in a window where it is registered. */
+export interface SquadNotion {
+  status(): Promise<{ connected: boolean; parentPage?: string; syncArtifacts: boolean; publishReportOnRelease: boolean }>;
+  /** Publishes the SDLC report, one shared artifact, or a document of the workspace, and returns its page. */
+  publish(what: 'report' | 'artifact' | 'file', name?: string): Promise<{ title: string; url: string; created: boolean }>;
+}
+
+/** GitHub Spec Kit in the workspace, in a window where it is registered. */
+export interface SquadSpecKit {
+  /** Whether a workspace folder is set up, and its specs. `folder` names one folder of a multi-root workspace. */
+  status(folder?: string): Promise<{ folder: string; installed: boolean; specs: { name: string; path: string }[]; folders: string[] }>;
+  /**
+   * Works out the `specify` command that sets a workspace folder up for an agent, without running it. A string
+   * when it cannot run, such as when the specify CLI is not installed.
+   */
+  setUp(agent: TerminalProvider, folder?: string): Promise<SpecKitSetup | string>;
+}
+
+export interface SpecKitSetup {
+  /** The workspace folder's name and its path, where the command runs. */
+  folder: string;
+  path: string;
+  /** The command as the terminal runs it. */
+  command: string;
+  /** True when the folder already has Spec Kit and the command only adds the agent. */
+  installed: boolean;
+  /** Opens the terminal that runs the command; the user answers its questions there. */
+  open(): void;
 }
 
 /** Teammates' requests on the shared board that wait for this member's answer. */
 export interface SquadTeamRequests {
   waiting(): { id: string; kind: string; from: string; summary: string; at: number }[];
   answer(id: string, choice: 'apply' | 'decline'): Promise<{ result: string; note?: string }>;
+  /** Every member's published board in a line, this member first. */
+  summary?(): { members: TeamMemberSummary[]; synced?: number; error?: string };
+  /** Fetches the team branch and publishes this member's board now. */
+  sync?(): Promise<void>;
+  /** Teammates' cards and workflows, with this member's name and the last sync. */
+  board?(): TeamBoard & { me?: string; synced?: number; error?: string };
+  /** Sends a request to a teammate: for one of their cards (with the answer for a blocked step), or for their stage draft. */
+  request?(target: { card: string; answer?: string } | { member: string }): Promise<string>;
 }
 
 export class SquadChat {
@@ -624,6 +780,8 @@ export class SquadChat {
   delivery?: SquadDelivery;
   /** Set by the Squad view while the team board is shared. */
   teamRequests?: SquadTeamRequests;
+  notion?: SquadNotion;
+  specKit?: SquadSpecKit;
 
   constructor(
     private readonly storage: Memento,
@@ -1231,6 +1389,40 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     if (profile.provider === 'codex') return { session, items: await readCodexTranscript(profile.configDir, session.sessionId, tree.path) };
     if (profile.provider !== 'claude') throw new Error(`A transcript can be shown for Claude Code and Codex sessions only. Resume this ${terminalProviders[profile.provider].name} session in a terminal to read it.`);
     return { session, items: await readTranscript(join(sessionFolder(profile.configDir, tree.path), `${session.sessionId}.jsonl`), tree.path) };
+  }
+
+  /**
+   * What a step of a run is doing or did, for watching it: the tool calls of the step while it works in this
+   * window, else the transcript of the last session of its role. Without a step: the current one, or the last.
+   */
+  async stepActivity(id: unknown, stepInput?: unknown): Promise<StepActivity> {
+    const record = this.run(id);
+    if (!record) throw new Error('This run is no longer available.');
+    const current = record.status === 'active' ? this.currentStep(record) : -1;
+    const index = typeof stepInput === 'number' && Number.isInteger(stepInput) ? stepInput : current >= 0 ? current : record.steps.length - 1;
+    const step = record.steps[index];
+    if (!step) throw new Error('This run has no such step.');
+    const job = this.working.get(record.id);
+    const working = Boolean(job) && index === current;
+    const base = {
+      runId: record.id, step: index, title: runName(record), role: step.role, account: step.profile, status: step.status, working, brief: step.brief,
+      ...(step.summary ? { summary: step.summary } : {}), ...(step.status === 'blocked' && step.question ? { question: step.question } : {})
+    };
+    if (working && job?.live) {
+      const { since, reads, edits, commands, problems } = job.live;
+      return { ...base, source: 'live', since, counts: { reads, edits, commands, problems: problems ?? 0 }, total: job.logged ?? 0, items: job.log ?? [] };
+    }
+    const session = [...record.sessions].reverse().find(candidate => candidate.role === step.role && (!step.repo || !candidate.repo || candidate.repo === step.repo));
+    if (!session) return { ...base, source: 'none', total: 0, items: [] };
+    try {
+      const { items } = await this.transcript(record.id, session.sessionId);
+      return {
+        ...base, source: 'session', sessionId: session.sessionId, total: items.length,
+        items: items.map((item, at) => ({ n: at + 1, kind: item.kind, text: item.text, ...(item.time ? { time: item.time } : {}) })).slice(-stepLogLimit)
+      };
+    } catch (error) {
+      return { ...base, source: 'none', total: 0, items: [], note: error instanceof Error ? error.message : 'The session could not be read.' };
+    }
   }
 
   /** The finished, committed runs that can be combined with this one: the other tasks of its parallel plan. */
@@ -2772,10 +2964,14 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
 
   private track(run: ActiveRun, role: Role, profile: string): (activity: WorkerActivity) => void {
     run.live = { role, profile, since: Date.now(), items: [], reads: 0, edits: 0, commands: 0 };
+    run.log = [];
+    run.logged = 0;
     const live = run.live;
     return activity => {
       if (run.live !== live) return;
       live.items = [...live.items, { ...activity, time: Date.now() }].slice(-liveItems);
+      run.logged = (run.logged ?? 0) + 1;
+      run.log = [...(run.log ?? []), { n: run.logged, kind: activity.kind, text: activity.text, time: Date.now() }].slice(-stepLogLimit);
       if (activity.kind === 'read' || activity.kind === 'search') live.reads++;
       else if (activity.kind === 'edit') live.edits++;
       else if (activity.kind === 'run') live.commands++;

@@ -174,6 +174,76 @@
     else if (button.dataset.open) vscode.postMessage({ type: 'open', runId: button.dataset.open });
   });
 
+  // The live view: clicking a task (not one of its buttons) shows what its worker does, as it happens.
+  const kindText = { read: 'read', search: 'search', edit: 'edit', run: 'run', tool: 'tool', denied: 'denied', failed: 'failed', prompt: 'asked', text: 'says', result: 'result', error: 'error' };
+  let watched;
+  let lastSeen = 0;
+
+  const clock = time => time ? new Date(time).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
+
+  const watch = id => {
+    if (watched === id) return;
+    watched = id;
+    lastSeen = 0;
+    for (const card of document.querySelectorAll('.card.watched')) card.classList.remove('watched');
+    $('#watch').hidden = !id;
+    document.body.classList.toggle('watching', Boolean(id));
+    if (!id) {
+      vscode.postMessage({ type: 'unwatch' });
+      return;
+    }
+    $('#watch-title').textContent = cards.get(id)?.role ?? 'Task';
+    $('#watch-meta').textContent = '';
+    $('#watch-state').textContent = 'Loading…';
+    $('#watch-brief').textContent = cards.get(id)?.brief ?? '';
+    $('#watch-log').replaceChildren();
+    $('#watch-note').textContent = '';
+    vscode.postMessage({ type: 'watch', id });
+    $('#watch-close').focus();
+  };
+
+  const renderWatch = ({ id, activity, error }) => {
+    if (id !== watched) return;
+    for (const card of document.querySelectorAll('.card[data-id]')) card.classList.toggle('watched', card.dataset.id === id);
+    if (error || !activity) {
+      $('#watch-state').textContent = error || 'This task is no longer on the board.';
+      return;
+    }
+    $('#watch-title').textContent = `${activity.role} · ${statusText[activity.status] || activity.status}`;
+    $('#watch-meta').textContent = [activity.title, activity.account].filter(Boolean).join(' · ');
+    $('#watch-brief').textContent = activity.brief;
+    const counts = activity.counts;
+    $('#watch-state').textContent = activity.source === 'live'
+      ? `Working for ${Math.max(0, Math.round((Date.now() - activity.since) / 1000))} s · ${counts.reads} reads · ${counts.edits} edits · ${counts.commands} commands${counts.problems ? ` · ${counts.problems} problems` : ''}`
+      : activity.source === 'session' ? `What the worker did in its last session (${activity.total} entries).`
+        : activity.working ? 'Working in another window: its activity shows there.' : 'Nothing recorded for this task yet.';
+    $('#watch').classList.toggle('live', activity.source === 'live');
+    const log = $('#watch-log');
+    // Follow the newest line unless the reader scrolled up to read.
+    const follow = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+    log.replaceChildren(...activity.items.map(item => {
+      const line = element('li', `line kind-${item.kind}`);
+      line.append(element('span', 'line-time', clock(item.time)), element('span', 'line-kind', kindText[item.kind] || item.kind), element('span', 'line-text', item.text));
+      return line;
+    }));
+    if (follow || activity.total !== lastSeen && lastSeen === 0) log.scrollTop = log.scrollHeight;
+    lastSeen = activity.total;
+    $('#watch-note').textContent = activity.question ? `Asks: ${activity.question}` : activity.summary ? `Result: ${activity.summary}` : activity.note ?? '';
+  };
+
+  document.addEventListener('click', event => {
+    if (event.target.closest('#watch-close')) {
+      watch(undefined);
+      return;
+    }
+    const card = event.target.closest('.card[data-id]');
+    if (card && !event.target.closest('button')) watch(card.dataset.id);
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && watched) watch(undefined);
+    else if (event.key === 'Enter' && event.target.matches?.('.card[data-id]')) watch(event.target.dataset.id);
+  });
+
   document.addEventListener('dragstart', event => {
     const card = event.target.closest?.('.card');
     if (!card) return;
@@ -222,6 +292,8 @@
       document.body.classList.remove('pending');
       render(data.board);
       renderTeam(data.team);
+    } else if (data?.type === 'watch') {
+      renderWatch(data);
     } else if (data?.type === 'moved') {
       document.body.classList.remove('pending');
       say(data.error || data.text || '', Boolean(data.error));

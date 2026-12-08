@@ -180,6 +180,17 @@ export function kanbanPage({ cspSource, nonce, script, style }: { cspSource: str
       <ol class="cards" data-cards="${id}"></ol>
     </section>`).join('')}
   </main>
+  <aside id="watch" class="watch" role="complementary" aria-labelledby="watch-title" hidden>
+    <header class="watch-head">
+      <h2 id="watch-title">Task</h2>
+      <button id="watch-close" class="link" type="button" aria-label="Close the live view">Close</button>
+    </header>
+    <p id="watch-meta" class="subtle"></p>
+    <p id="watch-state" class="subtle" role="status" aria-live="polite"></p>
+    <p id="watch-brief" class="watch-brief"></p>
+    <ol id="watch-log" class="watch-log" aria-label="What the worker does" tabindex="0"></ol>
+    <p id="watch-note" class="subtle"></p>
+  </aside>
   <section id="team" class="team" aria-labelledby="team-title">
     <header class="top team-head">
       <h1 id="team-title">Team</h1>

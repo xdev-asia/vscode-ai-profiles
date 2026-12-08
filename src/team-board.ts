@@ -301,6 +301,61 @@ export function teamBoard(docs: TeamDoc[], me: string, sent: readonly TeamAction
   };
 }
 
+/** One member's published board in a line: what they work on and what waits there. */
+export interface TeamMemberSummary {
+  id: string;
+  name: string;
+  /** This machine's own member. */
+  me: boolean;
+  updated: number;
+  /** Nothing published for more than a day: the numbers may be old. */
+  stale: boolean;
+  workflow?: { stage: string | null; step: number; stages: number; issue?: string; draftWaiting: boolean };
+  planTasks: number;
+  runs: { active: number; working: number; blocked: number; failed: number; done: number };
+  /** What waits for a person on that board, most urgent first. */
+  waiting: string[];
+}
+
+const staleAfterMs = 24 * 60 * 60 * 1000;
+
+/** Every member's board in a line, this member first, then by name. Built only from what the branch holds. */
+export function teamSummary(docs: readonly TeamDoc[], me: string, now = Date.now()): TeamMemberSummary[] {
+  return [...docs].sort((a, b) => Number(b.member.id === me) - Number(a.member.id === me) || a.member.name.localeCompare(b.member.name)).map(doc => {
+    const runs = { active: 0, working: 0, blocked: 0, failed: 0, done: 0 };
+    const waiting: string[] = [];
+    for (const run of doc.runs) {
+      if (run.status === 'done') runs.done++;
+      if (run.status !== 'active') continue;
+      runs.active++;
+      if (run.busy) {
+        runs.working++;
+        continue;
+      }
+      const step = run.steps.find(item => item.status !== 'done' && item.status !== 'skipped');
+      if (step?.status === 'blocked') {
+        runs.blocked++;
+        waiting.push(`${step.role} of “${clip(run.title, 60)}” asks: ${clip(step.question ?? 'needs an answer', 160)}`);
+      } else if (step?.status === 'failed') {
+        runs.failed++;
+        waiting.push(`${step.role} of “${clip(run.title, 60)}” failed`);
+      }
+    }
+    if (doc.plan) waiting.push(`A plan of ${doc.plan.tasks.length} task${doc.plan.tasks.length === 1 ? '' : 's'} waits for approval`);
+    if (doc.workflow?.stage && doc.workflow.draftHash) waiting.push(`The ${doc.workflow.stage} stage has a draft to approve`);
+    return {
+      id: doc.member.id, name: doc.member.name, me: doc.member.id === me, updated: doc.updated, stale: now - doc.updated > staleAfterMs,
+      ...(doc.workflow ? {
+        workflow: {
+          stage: doc.workflow.stage, step: doc.workflow.step, stages: doc.workflow.stages, draftWaiting: Boolean(doc.workflow.draftHash),
+          ...(doc.workflow.issue ? { issue: doc.workflow.issue } : {})
+        }
+      } : {}),
+      planTasks: doc.plan?.tasks.length ?? 0, runs, waiting
+    };
+  });
+}
+
 /** The request that moving a teammate's card to Running stands for, checked against their published board. */
 export function teamCardRequest(docs: TeamDoc[], cardId: unknown, answer?: string): { owner: string; request: TeamRequest } | { error: string } {
   const match = typeof cardId === 'string' ? /^team:([0-9a-f]{12}):(plan|step):([\w.:-]+):(\d+)$/.exec(cardId) : null;

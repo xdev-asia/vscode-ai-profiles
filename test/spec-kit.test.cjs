@@ -75,7 +75,19 @@ test('specify init runs here for a new folder, and integration install for one a
   assert.deepEqual(specifyArguments('gemini', 'darwin', true), ['integration', 'install', 'gemini']);
 });
 
-test('spec paths from an AI client stay inside specs/', () => {
+test('a Spec Kit request names a folder of the workspace, or uses the only one', () => {
+  const { specKitFolder } = require('../dist/spec-kit.js');
+  const app = { name: 'app' };
+  const web = { name: 'web' };
+  assert.equal(specKitFolder([app]), app);
+  assert.equal(specKitFolder([app], '  '), app);
+  assert.equal(specKitFolder([app, web], ' web '), web);
+  assert.throws(() => specKitFolder([]), /Open a local folder/);
+  assert.throws(() => specKitFolder([app, web]), /Name one of them: app, web/);
+  for (const outside of ['../other', 'C:\\Windows', '/etc', 'App']) assert.throws(() => specKitFolder([app, web], outside), /not a folder of this workspace/);
+});
+
+test('spec paths from an AI client stay inside specs/',() => {
   assert.equal(specPathOf('specs/001-health/spec.md'), 'specs/001-health/spec.md');
   assert.equal(specPathOf('specs\\001-health'), 'specs/001-health/spec.md');
   assert.equal(specPathOf('001-health'), 'specs/001-health/spec.md');

@@ -176,3 +176,53 @@ test('the Team section explains how to turn it on, then shows teammates\' cards 
   $('#team-sync').click();
   assert.deepEqual(sent.at(-1), { type: 'teamSync' });
 });
+
+test('clicking a task opens its live view, which follows what the worker does until it is closed', () => {
+  const { window, sent, post, $, $$ } = mount();
+  post({ type: 'board', board: kanbanBoard({ plan: undefined, busyRuns: ['r1'], runs: [run('r1', [step('Implement', 'running')])] }) });
+  const card = $('.card[data-id]');
+  const id = card.dataset.id;
+  assert.equal($('#watch').hidden, true);
+
+  // A button on the card keeps its own meaning; the rest of the card opens the view.
+  card.querySelector('button')?.click();
+  assert.equal(sent.some(message => message.type === 'watch'), false);
+  card.querySelector('.brief').click();
+  assert.deepEqual(sent.at(-1), { type: 'watch', id });
+  assert.equal($('#watch').hidden, false);
+  assert.equal($('#watch-state').textContent, 'Loading…');
+
+  const activity = {
+    title: 'Ship it', role: 'Implement', account: 'alex', status: 'running', working: true, brief: 'Build it', source: 'live', since: Date.now() - 5_000,
+    counts: { reads: 1, edits: 1, commands: 0, problems: 0 }, total: 2,
+    items: [{ n: 1, kind: 'read', text: 'src/a.ts', time: Date.now() }, { n: 2, kind: 'edit', text: '<img src=x onerror=1>' }]
+  };
+  post({ type: 'watch', id, activity });
+  assert.equal($('#watch-title').textContent, 'Implement · working');
+  assert.match($('#watch-state').textContent, /^Working for \d+ s · 1 reads · 1 edits · 0 commands$/);
+  assert.equal($('#watch').classList.contains('live'), true);
+  assert.deepEqual($$('#watch-log .line-kind').map(node => node.textContent), ['read', 'edit']);
+  // What a worker wrote is shown as text, never as markup.
+  assert.equal($$('#watch-log .line-text')[1].textContent, '<img src=x onerror=1>');
+  assert.equal($('#watch-log img'), null);
+  assert.equal(card.classList.contains('watched'), true);
+
+  // An update for another task is ignored; the ended step shows its result.
+  post({ type: 'watch', id: 'step:other:0', activity: { ...activity, role: 'Review' } });
+  assert.equal($('#watch-title').textContent, 'Implement · working');
+  post({ type: 'watch', id, activity: { ...activity, status: 'done', working: false, source: 'session', total: 7, items: [{ n: 7, kind: 'text', text: 'All done.' }], summary: 'Built it' } });
+  assert.equal($('#watch-state').textContent, 'What the worker did in its last session (7 entries).');
+  assert.equal($('#watch-note').textContent, 'Result: Built it');
+  assert.equal($('#watch').classList.contains('live'), false);
+  post({ type: 'watch', id, error: 'This run is no longer available.' });
+  assert.equal($('#watch-state').textContent, 'This run is no longer available.');
+
+  // Escape closes it and tells the extension to stop sending.
+  window.document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal($('#watch').hidden, true);
+  assert.deepEqual(sent.at(-1), { type: 'unwatch' });
+  $('.card[data-id]').dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  assert.deepEqual(sent.at(-1), { type: 'watch', id });
+  $('#watch-close').click();
+  assert.deepEqual(sent.at(-1), { type: 'unwatch' });
+});

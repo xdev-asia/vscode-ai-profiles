@@ -9,7 +9,7 @@ import {
 } from './terminal-profiles';
 import { chat, providers } from './core';
 import { isRole, noteLimit, readTask, roles, SquadStore, type Role } from './squad';
-import { approvalSettings, disposableRun, limitActions, poolModes, runName, settledAt, SquadChat, type DeliveryPlan, type RunRecord, type RunTree, type SquadDelivery, type SquadOptions, type WorkerHost } from './squad-chat';
+import { approvalSettings, disposableRun, limitActions, poolModes, runName, settledAt, SquadChat, type DeliveryPlan, type RunRecord, type RunTree, type SquadDelivery, type SquadOptions, type SquadStorage, type WorkerHost, type SkillSyncResult, type SquadMcpServers } from './squad-chat';
 import { readClaudeQuota } from './account-usage';
 import { highestUse, type UsageStatus } from './usage-status';
 import { allEnvFiles, envFilesFor, loadEnv } from './squad-env';
@@ -25,7 +25,7 @@ import { registerXdevParticipant } from './xdev-participant';
 import type { AuditLog } from './audit';
 import { memberId, type TeamAction } from './team-board';
 import { poolTermsMessage, poolTermsWarning } from './terms';
-import { detectCommands, gitHost, parseSetupValue, presetChanges, setupField, setupFields, setupPreset, type DetectedCommands, type GitHost } from './project-setup';
+import { detectCommands, gitHost, parseSetupValue, presetChanges, setupField, setupFields, setupPreset, showSetupValue, type DetectedCommands, type GitHost, type PresetChange } from './project-setup';
 import { gitIn, TeamBranch } from './team-git';
 import { TeamSync, type TeammateApprovals } from './team-sync';
 import { findCard, kanbanBoard, kanbanMove, kanbanPage, remainingSteps, type KanbanColumn } from './kanban';
@@ -33,7 +33,7 @@ import { memoryTextLimit } from './squad-memory';
 import { exploreCode, findRepositories, hasCodegraph } from './squad-codegraph';
 import { codexWindowsSandboxes, runWorker, sessionIdPattern } from './squad-codex';
 import { commandText, launch, readCommands, terminalArguments, workerSummary, type DroppedCommand, type WorkerSettings } from './squad-worker';
-import { git, validBranch, Worktrees, type MergeRequestMode } from './squad-worktree';
+import { git, validBranch, Worktrees, type LeftoverWorktree, type MergeRequestMode } from './squad-worktree';
 import { mergeSkills, readSyncFolder, syncProfileSkills, writeSyncFolder } from './skill-sync';
 import { execCli, runCheck, writeChangelog } from './sdlc-check';
 import { commentIssue, fetchIssue, parseIssueRef, type IssueClis, type IssueRef } from './sdlc-issues';
@@ -582,21 +582,37 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     await vscode.workspace.getConfiguration().update(field.key, parseSetupValue(field, raw), vscode.ConfigurationTarget.Workspace);
   }
 
-  /** Shows what the recommended settings change, and saves them after a confirmation. */
-  private async applySetupPreset(): Promise<string> {
+  /** The recommended settings for this project against the current ones. Nothing is saved. */
+  private async setupPresetChanges(): Promise<{ intro: string; changes: PresetChange[] }> {
     if (!workspaceFolder()) throw new Error('Open a folder to save project settings.');
     this.setupCache = undefined;
     const setup = await this.projectSetup();
     const config = vscode.workspace.getConfiguration();
-    const changes = presetChanges(setupPreset(setup.host, setup.detected, setup.defaultBranch), key => config.get(key));
+    return {
+      intro: `${setup.host === 'gitlab' ? 'For a GitLab project' : 'For this project'}${setup.detected ? `, with commands from ${setup.detected.source}` : ', no build or test commands were found'}`,
+      changes: presetChanges(setupPreset(setup.host, setup.detected, setup.defaultBranch), key => config.get(key))
+    };
+  }
+
+  /** Saves preset changes to the workspace settings. Only fields of the Project setup form are written. */
+  private async saveSetupPreset(changes: readonly { key: string; to: unknown }[]): Promise<number> {
+    if (!workspaceFolder()) throw new Error('Open a folder to save project settings.');
+    if (changes.some(change => !setupField(change.key))) throw new Error('This setting cannot be changed here.');
+    const config = vscode.workspace.getConfiguration();
+    for (const change of changes) await config.update(change.key, change.to, vscode.ConfigurationTarget.Workspace);
+    return changes.length;
+  }
+
+  /** Shows what the recommended settings change, and saves them after a confirmation. */
+  private async applySetupPreset(): Promise<string> {
+    const { intro, changes } = await this.setupPresetChanges();
     if (!changes.length) return 'This project already uses the recommended settings.';
-    const show = (value: unknown) => Array.isArray(value) ? (value.length ? value.join(', ') : 'none') : value === '' || value === undefined ? '(empty)' : String(value);
     const apply = 'Save settings';
-    const detail = `${setup.host === 'gitlab' ? 'For a GitLab project' : 'For this project'}${setup.detected ? `, with commands from ${setup.detected.source}` : ', no build or test commands were found'}:\n\n`
-      + changes.map(change => `${change.label}: ${show(change.from)} → ${show(change.to)}`).join('\n')
+    const detail = `${intro}:\n\n`
+      + changes.map(change => `${change.label}: ${showSetupValue(change.from)} → ${showSetupValue(change.to)}`).join('\n')
       + '\n\nSaved to .vscode/settings.json.';
     if (await vscode.window.showInformationMessage(`Save ${changes.length} recommended setting${changes.length === 1 ? '' : 's'}?`, { modal: true, detail }, apply) !== apply) return '';
-    for (const change of changes) await config.update(change.key, change.to, vscode.ConfigurationTarget.Workspace);
+    await this.saveSetupPreset(changes);
     return `Saved ${changes.length} setting${changes.length === 1 ? '' : 's'}.`;
   }
 
@@ -715,11 +731,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
 
   /** Lets the user pick what to delete: runs whose work is merged or pushed, unused worktree folders, and old transcripts. */
   async cleanStorage(): Promise<void> {
-    // While a run is being prepared its new worktrees are not recorded yet and would look unused.
-    const busy = () => {
-      const chat = this.teamChat.snapshot();
-      if (chat.busy || chat.remote) throw new Error('Wait until Squad finishes preparing the run or running the step, then clean up.');
-    };
+    const busy = () => this.requireIdleForCleanup();
     busy();
     await this.checkStorage();
     busy();
@@ -758,6 +770,19 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     const picked = await vscode.window.showQuickPick(items, { canPickMany: true, title: 'Clean up Squad storage', placeHolder: 'Pick what to delete' });
     if (!picked?.length) return;
     busy();
+    const { freed, kept } = await this.applyStorageClean(report, picked);
+    void vscode.window.showInformationMessage(`Freed about ${formatBytes(freed)}.${kept.length ? ` Kept unmerged branch${kept.length === 1 ? '' : 'es'}: ${kept.join(', ')}.` : ''}`);
+    void this.checkStorage();
+  }
+
+  /** While a run is being prepared its new worktrees are not recorded yet and would look unused. */
+  private requireIdleForCleanup(): void {
+    const chat = this.teamChat.snapshot();
+    if (chat.busy || chat.remote) throw new Error('Wait until Squad finishes preparing the run or running the step, then clean up.');
+  }
+
+  /** Deletes the picked parts of a storage report. Returns the bytes freed and the unmerged branches that were kept. */
+  private async applyStorageClean(report: StorageReport, picked: readonly { run?: string; leftover?: string; transcripts?: boolean }[]): Promise<{ freed: number; kept: string[] }> {
     let freed = 0;
     const kept: string[] = [];
     for (const item of picked) {
@@ -775,8 +800,46 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     }
     await removeFolders(this.subfolders(this.worktreeRoot).filter(path => !this.subfolders(path).length && !readdirSync(path).length));
     this.storage = undefined;
-    void vscode.window.showInformationMessage(`Freed about ${formatBytes(freed)}.${kept.length ? ` Kept unmerged branch${kept.length === 1 ? '' : 'es'}: ${kept.join(', ')}.` : ''}`);
+    return { freed, kept };
+  }
+
+  /** A measurement made now, for MCP clients. Waits for one that is already running. */
+  private async measureStorage(): Promise<StorageReport> {
+    while (this.storageBusy) await new Promise(resolve => setTimeout(resolve, 200));
+    await this.checkStorage();
+    if (!this.storage) throw new Error('The storage could not be measured. Try again.');
+    return this.storage;
+  }
+
+  /** The Project tab's storage numbers for MCP clients. Transcripts sit in account folders, so only their count and size leave. */
+  private async storageView(): Promise<SquadStorage> {
+    const report = await this.measureStorage();
+    return {
+      time: report.time, partial: report.partial,
+      freeBytes: await freeBytes(this.worktreeRoot).catch(() => undefined), minimumFreeBytes: minFreeBytes(), cleanupAfterDays: cleanupDays(),
+      stateBytes: report.stateBytes, runs: report.runs,
+      folders: report.leftovers.map(item => ({ name: relative(this.worktreeRoot, item.path), bytes: item.bytes })),
+      transcripts: { folders: report.transcripts.paths.length, bytes: report.transcripts.bytes, keptBytes: report.transcripts.keptBytes }
+    };
+  }
+
+  /** Cleaning for MCP clients, which asked the user first: the same deleting as the Clean up button, without its picker. */
+  private async cleanStoragePicked(pick: { runs: string[]; folders: string[]; transcripts: boolean }) {
+    this.requireIdleForCleanup();
+    const report = await this.measureStorage();
+    this.requireIdleForCleanup();
+    // Only what this measurement still offers: things may have changed while the request waited for the user.
+    const runs = report.runs.filter(run => run.disposable && pick.runs.includes(run.id));
+    const leftovers = report.leftovers.filter(item => pick.folders.includes(relative(this.worktreeRoot, item.path)));
+    const transcripts = pick.transcripts && report.transcripts.paths.length > 0;
+    const { freed, kept } = await this.applyStorageClean(report, [
+      ...runs.map(run => ({ run: run.id })), ...leftovers.map(item => ({ leftover: item.path })), ...(transcripts ? [{ transcripts: true }] : [])
+    ]);
     void this.checkStorage();
+    return {
+      freedBytes: freed, runs: runs.map(run => run.id), folders: leftovers.map(item => relative(this.worktreeRoot, item.path)),
+      transcriptFolders: transcripts ? report.transcripts.paths.length : 0, keptBranches: kept
+    };
   }
 
   /** Removes a worktree folder no run uses. Returns its branch when the branch is kept because it is not merged. */
@@ -836,18 +899,60 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     }, vscode.ConfigurationTarget.Workspace);
   }
 
-  async removeMcp(name: unknown): Promise<void> {
-    const config = vscode.workspace.getConfiguration('xdevAi.squad');
-    const current = { ...(config.inspect<Record<string, unknown>>('mcpServers')?.workspaceValue ?? {}) };
+  /** The Squad grants set in this project's settings; throws when `name` is not one of them. */
+  private projectMcpGrants(name: unknown): Record<string, unknown> {
+    const current = { ...(vscode.workspace.getConfiguration('xdevAi.squad').inspect<Record<string, unknown>>('mcpServers')?.workspaceValue ?? {}) };
     if (typeof name !== 'string' || !Object.hasOwn(current, name)) {
       throw new Error('This server is not set in the project settings. Remove it where it is defined (user settings).');
     }
+    return current;
+  }
+
+  /** Removes one Squad grant from this project's settings, without asking. */
+  private async removeMcpGrant(name: string): Promise<void> {
+    const current = this.projectMcpGrants(name);
+    delete current[name];
+    await vscode.workspace.getConfiguration('xdevAi.squad').update('mcpServers', Object.keys(current).length ? current : undefined, vscode.ConfigurationTarget.Workspace);
+  }
+
+  async removeMcp(name: unknown): Promise<void> {
+    this.projectMcpGrants(name);
     const remove = 'Remove';
     if (await vscode.window.showWarningMessage(`Stop giving Squad workers the MCP server “${name}”?`, {
       modal: true, detail: 'The server stays in .mcp.json; only the Squad grant is removed from this project\'s settings.'
     }, remove) !== remove) return;
-    delete current[name];
-    await config.update('mcpServers', Object.keys(current).length ? current : undefined, vscode.ConfigurationTarget.Workspace);
+    await this.removeMcpGrant(name as string);
+  }
+
+  /** The MCP tab for MCP clients: grants and unused servers. Arguments, addresses, env, and headers may hold secrets, so only their shape is given. */
+  private mcpServerList(): SquadMcpServers {
+    const folder = workspaceFolder();
+    const grants = mcpGrants();
+    const project = vscode.workspace.getConfiguration('xdevAi.squad').inspect<Record<string, unknown>>('mcpServers')?.workspaceValue ?? {};
+    const host = (url: string) => {
+      try {
+        return new URL(url).host;
+      } catch {
+        return undefined;
+      }
+    };
+    return {
+      servers: grants.map(({ name, source, tools, roles: granted, problem, server }) => ({
+        name, source, tools, roles: granted, ...(problem ? { problem } : {}), removable: Object.hasOwn(project, name),
+        ...(server ? {
+          server: {
+            type: server.type,
+            ...(server.command ? { command: basename(server.command), arguments: server.args?.length ?? 0 } : {}),
+            ...(server.url ? { host: host(server.url) } : {}),
+            ...(server.env ? { env: Object.keys(server.env) } : {}),
+            ...(server.headers ? { headers: Object.keys(server.headers) } : {})
+          }
+        } : {})
+      })),
+      available: folder && vscode.workspace.isTrusted
+        ? Object.keys(readProjectMcp(folder)).filter(name => name !== mcpServerName && !grants.some(grant => grant.name === name)) : [],
+      mcpFile: Boolean(folder && existsSync(join(folder, '.mcp.json')))
+    };
   }
 
   private async editMcpSettings(): Promise<void> {
@@ -855,12 +960,24 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     void vscode.window.showInformationMessage('Add an entry under "xdevAi.squad.mcpServers": {"name": {"command": "…", "args": [], "tools": ["…"], "roles": ["Implement"]}}.');
   }
 
-  async cleanWorktrees(): Promise<void> {
+  /** Squad worktrees of the workspace's repositories that no run in this window uses. */
+  private async leftoverWorktrees(): Promise<{ folder: string; leftovers: LeftoverWorktree[] }> {
     const folder = workspaceFolder();
     if (!folder) throw new Error('Open a workspace folder first.');
     const known = new Set(this.teamChat.snapshot().runs.flatMap(run => (run.trees ?? []).map(tree => tree.path)));
     const repos = [...new Set(await Promise.all((await this.repositories()).map(repo => git(['rev-parse', '--show-toplevel'], repo === '.' ? folder : join(folder, repo)).then(top => top.trim(), () => ''))))].filter(Boolean);
-    const leftovers = (await Promise.all(repos.map(repo => this.worktrees.leftovers(repo, known)))).flat();
+    return { folder, leftovers: (await Promise.all(repos.map(repo => this.worktrees.leftovers(repo, known)))).flat() };
+  }
+
+  /** Removes leftover worktrees. Returns the branches that were kept because they are not merged. */
+  private async removeWorktrees(items: readonly LeftoverWorktree[]): Promise<string[]> {
+    const kept: string[] = [];
+    for (const item of items) if ((await this.worktrees.clean(item)).branchKept) kept.push(item.branch);
+    return kept;
+  }
+
+  async cleanWorktrees(): Promise<void> {
+    const { folder, leftovers } = await this.leftoverWorktrees();
     if (!leftovers.length) {
       void vscode.window.showInformationMessage('No leftover Squad worktrees in this workspace.');
       return;
@@ -877,8 +994,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       placeHolder: 'Uncommitted files in a removed worktree are deleted. Another window may still use a recent one.'
     });
     if (!picked?.length) return;
-    const kept: string[] = [];
-    for (const { item } of picked) if ((await this.worktrees.clean(item)).branchKept) kept.push(item.branch);
+    const kept = await this.removeWorktrees(picked.map(({ item }) => item));
     void vscode.window.showInformationMessage(`Removed ${picked.length} worktree${picked.length === 1 ? '' : 's'}.${kept.length ? ` Kept unmerged branch${kept.length === 1 ? '' : 'es'}: ${kept.join(', ')}.` : ''}`);
   }
 
@@ -925,6 +1041,24 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       await vscode.workspace.getConfiguration('xdevAi.squad').update('syncFolder', folder,
         vscode.workspace.workspaceFolders ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global);
     }
+    const { summary, committed, record } = await this.syncWithFolder(folder);
+    if (committed) {
+      const push = 'Push';
+      const choice = await vscode.window.showInformationMessage('Skills and memory were committed in the sync folder. Push them to the remote?', {
+        modal: true, detail: `${folder}\nTeammates receive the change on their next sync.`
+      }, push);
+      if (choice === push) {
+        await git(['push', '-q'], folder);
+        await record(`${summary} · pushed`);
+      }
+    }
+  }
+
+  /**
+   * The sync itself, without a dialog: pulls, merges skills and memory both ways, commits locally, and shares
+   * the skills with the Claude Code accounts. `record` saves a new summary, for example after a push.
+   */
+  private async syncWithFolder(folder: string): Promise<{ summary: string; committed: boolean; accounts: number; record(summary: string): Promise<void> }> {
     const repository = await git(['rev-parse', '--show-toplevel'], folder).then(() => true, () => false);
     const notes: string[] = [];
     if (repository) {
@@ -953,18 +1087,19 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       merge.conflicts ? `${merge.conflicts} conflict${merge.conflicts === 1 ? '' : 's'} kept as “(sync copy)”` : '',
       memoryAdded ? `${memoryAdded} memory notes added` : '', committed ? 'committed locally' : '', ...notes
     ].filter(Boolean).join(' · ');
-    await customizations.applySync(merge.skills, merge.base, { time: Date.now(), folder, summary });
-    await this.syncProfiles();
-    if (committed) {
-      const push = 'Push';
-      const choice = await vscode.window.showInformationMessage('Skills and memory were committed in the sync folder. Push them to the remote?', {
-        modal: true, detail: `${folder}\nTeammates receive the change on their next sync.`
-      }, push);
-      if (choice === push) {
-        await git(['push', '-q'], folder);
-        await customizations.applySync(merge.skills, merge.base, { time: Date.now(), folder, summary: `${summary} · pushed` });
-      }
-    }
+    const record = (text: string) => customizations.applySync(merge.skills, merge.base, { time: Date.now(), folder, summary: text });
+    await record(summary);
+    const accounts = await this.syncProfiles();
+    return { summary, committed, accounts, record };
+  }
+
+  /** Skill sync for MCP clients: no folder picker and no push, which stay with the user at VS Code. */
+  private async syncSkillsQuietly(): Promise<SkillSyncResult> {
+    const folder = this.syncFolderPath();
+    if (!folder) return { accounts: await this.syncProfiles() };
+    const { summary, committed, accounts } = await this.syncWithFolder(folder);
+    await this.refresh();
+    return { folder: { path: folder, summary, committed }, accounts };
   }
 
   registerChatTools(): void {
@@ -1059,6 +1194,13 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     panel.webview.onDidReceiveMessage(async message => {
       if (message?.type === 'ready') return this.postBoard();
       if (message?.type === 'open') return this.open('chat');
+      if (message?.type === 'watch' || message?.type === 'unwatch') {
+        // The live view of one task: sent again every second while it is open.
+        clearInterval(this.watchTimer);
+        this.watching = message.type === 'watch' && typeof message.id === 'string' ? message.id : undefined;
+        if (this.watching) this.watchTimer = setInterval(() => void this.postWatch(), 1_000);
+        return this.postWatch();
+      }
       if (message?.type === 'teamSettings') return vscode.commands.executeCommand('workbench.action.openSettings', 'xdevAi.squad.team');
       if (!['move', 'teamRequest', 'teamStage', 'teamSync'].includes(message?.type)) return;
       let reply: { error?: string; text?: string };
@@ -1077,8 +1219,41 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       void panel.webview.postMessage({ type: 'moved', ...reply });
     });
     panel.onDidDispose(() => {
-      if (this.board === panel) this.board = undefined;
+      if (this.board !== panel) return;
+      this.board = undefined;
+      this.watching = undefined;
+      clearInterval(this.watchTimer);
     });
+  }
+
+  private watching?: string;
+  private watchTimer?: ReturnType<typeof setInterval>;
+  private watchBusy = false;
+
+  /** Sends what the watched task is doing to the board. A task that is gone closes the view. */
+  private async postWatch(): Promise<void> {
+    const id = this.watching;
+    if (!id || !this.board?.visible || this.watchBusy) return;
+    this.watchBusy = true;
+    try {
+      const snapshot = this.teamChat.snapshot();
+      const card = findCard(kanbanBoard({ runs: snapshot.runs, plan: snapshot.plan, busyRuns: snapshot.busyRuns, workflow: snapshot.workflow }), id);
+      let activity: unknown;
+      if (card?.kind === 'step' && card.runId) {
+        const found = await this.teamChat.stepActivity(card.runId, card.index);
+        activity = { ...found, items: found.items.map(item => ({ ...item, text: item.text.length > 2_000 ? `${item.text.slice(0, 1_999)}…` : item.text })) };
+      } else if (card) {
+        activity = {
+          title: card.title, role: card.role, account: card.profile, status: 'planned', working: false, brief: card.brief, source: 'none', total: 0, items: [],
+          note: 'This task starts after the plan is approved.'
+        };
+      }
+      if (this.watching === id) void this.board?.webview.postMessage({ type: 'watch', id, activity });
+    } catch (error) {
+      if (this.watching === id) void this.board?.webview.postMessage({ type: 'watch', id, error: error instanceof Error ? error.message : 'Could not read this task.' });
+    } finally {
+      this.watchBusy = false;
+    }
   }
 
   /** Approves the pending plan after the user confirms, as the Approve plan button in the @xdev chat asks. */
@@ -1226,7 +1401,10 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       changed: () => this.postBoard(),
       record: (action, ok, details, error) => void this.audit?.record('team', action, ok, details, error)
     });
-    this.teamChat.teamRequests = { waiting: () => team.waiting(), answer: (id, choice) => team.answer(id, choice) };
+    this.teamChat.teamRequests = {
+      waiting: () => team.waiting(), answer: (id, choice) => team.answer(id, choice), summary: () => team.summary(), sync: () => team.sync(),
+      board: () => team.view(), request: target => team.request(target)
+    };
     const tick = () => void team.sync().catch(() => undefined);
     tick();
     this.teamTimer = setInterval(tick, seconds * 1000);
@@ -1797,7 +1975,54 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
   readonly delivery: SquadDelivery = {
     merge: runId => this.mergePlan(runId),
     push: (runId, options) => this.pushPlan(runId, options),
-    deploy: runId => this.deployPlan(runId)
+    deploy: runId => this.deployPlan(runId),
+    health: runId => this.checkHealth(runId, false, true),
+    openStep: (runId, brief) => this.terminalStep(runId, brief),
+    resumeSession: (runId, sessionId) => this.resumeSession(runId, sessionId),
+    assignRole: async (role, account) => {
+      if (this.running.size) throw new Error('Wait for the API responses or cancel them.');
+      const profile = account ? (await this.profilesForBoard()).find(candidate => candidate.id === account || candidate.id === `api:${account}`) : undefined;
+      if (account && !profile) throw new Error('Unknown account id. Call xdev_accounts_list.');
+      if (role === 'all') {
+        if (!profile) throw new Error('Name the account every role gets.');
+        await this.store.assignAll(profile.id, roles);
+      } else {
+        const seat = this.store.seat(role);
+        await this.store.save(role, { account: profile?.id ?? '', brief: seat.brief, status: seat.status, blocker: seat.blocker });
+      }
+      await this.refresh();
+    },
+    leftoverWorktrees: async () => {
+      const { folder, leftovers } = await this.leftoverWorktrees();
+      return leftovers.map(item => ({ ...item, repo: relative(folder, item.repo) || '.' }));
+    },
+    cleanWorktrees: async paths => {
+      // A worktree of a run that is being prepared is not recorded yet and would look leftover.
+      this.requireIdleForCleanup();
+      const { folder, leftovers } = await this.leftoverWorktrees();
+      const picked = leftovers.filter(item => paths.includes(item.path));
+      const keptBranches = await this.removeWorktrees(picked);
+      return { removed: picked.map(item => ({ ...item, repo: relative(folder, item.repo) || '.' })), keptBranches };
+    },
+    storage: () => this.storageView(),
+    cleanStorage: pick => this.cleanStoragePicked(pick),
+    skillsChanged: async () => {
+      await this.syncProfiles();
+      await this.refresh();
+    },
+    refresh: () => this.refresh(),
+    projectPreset: () => this.setupPresetChanges(),
+    applyProjectPreset: async changes => {
+      const saved = await this.saveSetupPreset(changes);
+      await this.refresh();
+      return saved;
+    },
+    mcpServers: () => this.mcpServerList(),
+    removeMcpServer: async name => {
+      await this.removeMcpGrant(name);
+      await this.refresh();
+    },
+    syncSkills: () => this.syncSkillsQuietly()
   };
 
   private async mergeRun(id: unknown): Promise<void> {
@@ -1966,15 +2191,15 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
   }
 
   /** Calls each deployed repository's health address and records the HTTP status (0 when it does not answer). */
-  private async checkHealth(id: unknown, report: boolean): Promise<void> {
+  private async checkHealth(id: unknown, report: boolean, required = report): Promise<string[]> {
     const run = this.requireRun(id);
     const checks = (run.trees ?? []).flatMap(tree => {
       const health = deployFor(tree.target)?.health;
       return health ? [{ tree, health }] : [];
     });
     if (!checks.length) {
-      if (report) throw new Error('Set a "health" address for this repository in xdevAi.squad.deployTargets.');
-      return;
+      if (required) throw new Error('Set a "health" address for this repository in xdevAi.squad.deployTargets.');
+      return [];
     }
     const results: string[] = [];
     for (const { tree, health } of checks) {
@@ -1988,6 +2213,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       results.push(`${tree.target}: ${status || 'no answer'}`);
     }
     if (report) void vscode.window.showInformationMessage(`Health: ${results.join(' · ')}`);
+    return results;
   }
 
   private requireArtifacts(): SquadArtifacts {

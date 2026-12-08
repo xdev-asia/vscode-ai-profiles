@@ -89,7 +89,7 @@ test('an MCP client leads Squad: it hands tasks to accounts, runs the steps, and
   const names = () => xdevMcpTools(chat, accounts, list, host).map(tool => tool.name).filter(name => name.startsWith('xdev_squad'));
   assert.deepEqual(names(), []);
   squadLevel = 'read';
-  assert.deepEqual(names(), ['xdev_squad_status', 'xdev_squad_run', 'xdev_squad_team_requests', 'xdev_squad_wait', 'xdev_squad_session']);
+  assert.deepEqual(names(), ['xdev_squad_status', 'xdev_squad_run', 'xdev_squad_team_requests', 'xdev_squad_team_board', 'xdev_squad_wait', 'xdev_squad_session', 'xdev_squad_step_activity', 'xdev_squad_chats', 'xdev_squad_worktrees', 'xdev_squad_storage', 'xdev_squad_mcp_servers']);
   squadLevel = 'run';
   const call = caller(xdevMcpTools(chat, accounts, list, host));
 
@@ -438,4 +438,672 @@ test('teammates\' requests are listed, and answering one asks the user first', {
   assert.deepEqual(answered, [], 'nothing runs before the user says yes');
   assert.deepEqual(await call('confirm', { confirmId: asked.confirmId, approve: true }), { summary: 'Kim\'s request: applied.', links: [] });
   assert.deepEqual(answered, [['kim-1', 'apply']]);
+});
+
+test('chats, memory, skills, roles, terminal steps, and Notion are led through MCP; removals ask the user first', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  const list = { list: async () => profiles };
+  let yes = false;
+  const dialogs = [];
+  const host = {
+    level: () => 'read', squadLevel: () => 'run',
+    confirm: async (title, detail, label) => { dialogs.push({ title, label }); return yes; }
+  };
+  const done = [];
+  const published = [];
+  chat.delivery = {
+    health: async runId => { done.push(['health', runId]); return ['.: 200']; },
+    openStep: async (runId, brief) => { done.push(['openStep', runId, brief]); },
+    resumeSession: async (runId, sessionId) => { done.push(['resume', runId, sessionId]); },
+    assignRole: async (role, account) => { done.push(['assign', role, account]); },
+    skillsChanged: async () => { done.push(['skills']); },
+    refresh: async () => {}
+  };
+  chat.notion = {
+    status: async () => ({ connected: true, parentPage: 'abc', syncArtifacts: false, publishReportOnRelease: false }),
+    publish: async (what, name) => { published.push([what, name]); return { title: name ?? 'Report', url: 'https://www.notion.so/p', created: true }; }
+  };
+  const call = caller(xdevMcpTools(chat, accounts, list, host));
+
+  // Chat sessions.
+  const [first] = (await call('squad_chats')).chats;
+  assert.equal(first.active, true);
+  // An empty chat is not kept, so this one gets a message first.
+  const draft = await call('squad_submit_plan', { request: 'Ship', summary: 'One step', tasks: [{ role: 'Review', brief: 'Look' }] });
+  await call('squad_discard_plan', { planId: draft.plan.id });
+  await call('squad_new_chat');
+  const chats = (await call('squad_chats')).chats;
+  assert.equal(chats.length, 2);
+  const kept = chats.find(item => !item.active);
+  assert.equal((await call('squad_delete_chat', { chatId: kept.id })).done, false);
+  assert.equal((await call('squad_chats')).chats.length, 2);
+  yes = true;
+  assert.equal((await call('squad_delete_chat', { chatId: kept.id })).done, true);
+  assert.equal((await call('squad_chats')).chats.length, 1);
+  await assert.rejects(call('squad_delete_chat', { chatId: 'nope' }), /Unknown chat id/);
+
+  // Memory.
+  await call('memory_add', { text: 'Use pnpm, not npm.' });
+  const [note] = (await call('memory_list')).notes;
+  assert.equal(note.by, 'MCP client');
+  await call('memory_edit', { id: note.id, pinned: true, text: 'Use pnpm.' });
+  assert.deepEqual((await call('memory_list')).notes.map(item => [item.text, item.pinned]), [['Use pnpm.', true]]);
+  await call('memory_remove', { id: note.id });
+  assert.deepEqual((await call('memory_list')).notes, []);
+  await assert.rejects(call('memory_remove', { id: note.id }), /Unknown memory note/);
+
+  // Skills: saved without asking, deleted only after the user's yes.
+  const { skill } = await call('skill_save', { name: 'Style', instructions: 'Two spaces.' });
+  assert.equal(skill.enabled, true);
+  assert.equal((await call('skills_list')).skills[0].characters, 11);
+  assert.equal((await call('skills_list', { id: skill.id })).skill.instructions, 'Two spaces.');
+  await call('skill_save', { id: skill.id, name: 'Style', instructions: 'Tabs.', enabled: false });
+  assert.equal((await call('skills_list')).skills[0].enabled, false);
+  yes = false;
+  assert.equal((await call('skill_remove', { id: skill.id })).done, false);
+  assert.equal((await call('skills_list')).skills.length, 1);
+  yes = true;
+  assert.equal((await call('skill_remove', { id: skill.id })).done, true);
+  assert.deepEqual((await call('skills_list')).skills, []);
+  assert.ok(done.filter(item => item[0] === 'skills').length >= 3);
+
+  // Roles and steps that go to VS Code.
+  await call('squad_assign_role', { role: 'Review', account: idOf(1) });
+  await call('squad_assign_role', { role: 'all', account: idOf(0) });
+  await assert.rejects(call('squad_assign_role', { role: 'Boss', account: idOf(0) }), /Unknown role/);
+  const { plan } = await call('squad_submit_plan', { request: 'Ship', summary: 'One step', tasks: [{ role: 'Implement', brief: 'Do it' }] });
+  const { run } = await call('squad_approve_plan', { planId: plan.id, approver: 'human' });
+  await call('squad_step_terminal', { runId: run.id, brief: 'Do it by hand' });
+  await call('squad_session_resume', { runId: run.id, sessionId: 'Implement-session' });
+  assert.deepEqual((await call('squad_health', { runId: run.id })).health, ['.: 200']);
+  assert.deepEqual(done.filter(item => item[0] !== 'skills'), [
+    ['assign', 'Review', idOf(1)], ['assign', 'all', idOf(0)], ['openStep', run.id, 'Do it by hand'], ['resume', run.id, 'Implement-session'], ['health', run.id]
+  ]);
+  // Only a step that is in a terminal can be marked done.
+  await assert.rejects(call('squad_complete_step', { runId: run.id, summary: 'Done' }), /after continuing it in a terminal/);
+
+  // A changed file is put back, and a run removed, only after the user's yes.
+  await assert.rejects(call('squad_discard_file', { runId: run.id, file: 'nope.ts' }), /no changes in this run/);
+  yes = false;
+  assert.equal((await call('squad_discard_file', { runId: run.id, file: 'src/a.ts' })).done, false);
+  assert.equal((await call('squad_remove_run', { runId: run.id })).done, false);
+  assert.equal((await call('squad_status')).runs.length, 1);
+  yes = true;
+  assert.equal((await call('squad_discard_file', { runId: run.id, file: 'src/a.ts' })).done, true);
+  assert.equal((await call('squad_remove_run', { runId: run.id })).done, true);
+  assert.equal((await call('squad_status')).runs.length, 0);
+
+  // Notion: publishing sends content out, so it asks every time.
+  assert.equal((await call('notion_status')).connected, true);
+  yes = false;
+  assert.equal((await call('notion_publish', { what: 'report' })).done, false);
+  assert.deepEqual(published, []);
+  yes = true;
+  assert.equal((await call('notion_publish', { what: 'file', name: 'docs/spec.md' })).page.url, 'https://www.notion.so/p');
+  assert.deepEqual(published, [['file', 'docs/spec.md']]);
+  await assert.rejects(call('notion_publish', { what: 'artifact' }), /Give the name/);
+  assert.ok(dialogs.every(dialog => dialog.label));
+});
+
+test('leftover worktrees and project storage are listed and cleaned through MCP; cleaning asks the user first', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  let yes = false;
+  const dialogs = [];
+  const host = {
+    level: () => 'read', squadLevel: () => 'run',
+    confirm: async (title, detail, label) => { dialogs.push({ title, detail, label }); return yes; }
+  };
+  const day = 86_400_000;
+  let leftovers = [
+    { repo: '.', branch: 'xdev/squad/merged01', path: '/wt/merged01/repo', merged: true, changed: Date.now() - 3 * day },
+    { repo: 'api', branch: 'xdev/squad/open0002', path: '/wt/open0002/api', merged: false, changed: 0 }
+  ];
+  const storage = () => ({
+    time: Date.now(), partial: false, freeBytes: 5_000, minimumFreeBytes: 2_000, cleanupAfterDays: 7, stateBytes: 10,
+    runs: [
+      { id: 'old', title: 'Old run', bytes: 100, disposable: true, settled: Date.now() - 30 * day },
+      { id: 'new', title: 'New run', bytes: 200, disposable: true, settled: Date.now() - day },
+      { id: 'open', title: 'Open run', bytes: 400, disposable: false, settled: Date.now() }
+    ],
+    folders: [{ name: 'gone/repo', bytes: 50 }],
+    transcripts: { folders: 2, bytes: 30, keptBytes: 5 }
+  });
+  const cleaned = [];
+  chat.delivery = {
+    leftoverWorktrees: async () => leftovers,
+    cleanWorktrees: async paths => {
+      cleaned.push(['worktrees', paths]);
+      const removed = leftovers.filter(item => paths.includes(item.path));
+      leftovers = leftovers.filter(item => !paths.includes(item.path));
+      return { removed, keptBranches: removed.filter(item => !item.merged).map(item => item.branch) };
+    },
+    storage: async () => storage(),
+    cleanStorage: async pick => {
+      cleaned.push(['storage', pick]);
+      return { freedBytes: 180, runs: pick.runs, folders: pick.folders, transcriptFolders: pick.transcripts ? 2 : 0, keptBranches: [] };
+    }
+  };
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
+
+  // Leftover worktrees.
+  assert.deepEqual((await call('squad_worktrees')).worktrees, [
+    { repo: '.', branch: 'xdev/squad/merged01', path: '/wt/merged01/repo', merged: true, daysSinceLastCommit: 3 },
+    { repo: 'api', branch: 'xdev/squad/open0002', path: '/wt/open0002/api', merged: false }
+  ]);
+  await assert.rejects(call('squad_clean_worktrees', { branches: ['xdev/squad/nope'] }), /No leftover worktree is on xdev\/squad\/nope/);
+  assert.equal((await call('squad_clean_worktrees')).done, false);
+  assert.deepEqual(cleaned, []);
+  // Without names only the merged one is offered.
+  assert.match(dialogs.at(-1).detail, /merged01/);
+  assert.doesNotMatch(dialogs.at(-1).detail, /open0002/);
+  yes = true;
+  const merged = await call('squad_clean_worktrees');
+  assert.equal(merged.done, true);
+  assert.deepEqual(merged.removed.map(item => item.branch), ['xdev/squad/merged01']);
+  assert.deepEqual(merged.keptBranches, []);
+  // Nothing merged is left: the unmerged one goes only when it is named, and its branch is kept.
+  const asked = dialogs.length;
+  assert.match((await call('squad_clean_worktrees')).note, /Name the branches/);
+  assert.equal(dialogs.length, asked);
+  const named = await call('squad_clean_worktrees', { branches: ['xdev/squad/open0002'] });
+  assert.match(dialogs.at(-1).detail, /not merged: the branch is kept/);
+  assert.deepEqual(named.keptBranches, ['xdev/squad/open0002']);
+  assert.deepEqual(cleaned, [['worktrees', ['/wt/merged01/repo']], ['worktrees', ['/wt/open0002/api']]]);
+  assert.match((await call('squad_worktrees')).note, /No leftover/);
+  assert.match((await call('squad_clean_worktrees')).note, /No leftover/);
+
+  // Project storage: sizes only, and no folder of an account.
+  const measured = await call('squad_storage');
+  assert.equal(measured.totalBytes, 100 + 200 + 400 + 50 + 30 + 5 + 10);
+  assert.equal(measured.freeDiskBytes, 5_000);
+  assert.equal(measured.minimumFreeDiskBytes, 2_000);
+  assert.deepEqual(measured.runs.map(run => [run.runId, run.canClean, run.settledDaysAgo]), [['old', true, 30], ['new', true, 1], ['open', false, undefined]]);
+  assert.deepEqual(measured.unusedWorktreeFolders, [{ name: 'gone/repo', bytes: 50 }]);
+  assert.deepEqual(measured.transcripts, { removedRunsFolders: 2, removedRunsBytes: 30, currentRunsBytes: 5 });
+
+  cleaned.length = 0;
+  yes = false;
+  assert.equal((await call('squad_clean_storage')).done, false);
+  assert.deepEqual(cleaned, []);
+  // What the button selects: runs older than cleanupAfterDays, unused folders, and old transcripts.
+  assert.match(dialogs.at(-1).detail, /Old run/);
+  assert.doesNotMatch(dialogs.at(-1).detail, /New run|Open run/);
+  yes = true;
+  const freed = await call('squad_clean_storage');
+  assert.equal(freed.done, true);
+  assert.equal(freed.freedBytes, 180);
+  assert.deepEqual(cleaned, [['storage', { runs: ['old'], folders: ['gone/repo'], transcripts: true }]]);
+  await call('squad_clean_storage', { runIds: ['new'], folders: false, transcripts: false });
+  assert.deepEqual(cleaned[1], ['storage', { runs: ['new'], folders: [], transcripts: false }]);
+  // A run whose work is not merged or pushed is never cleaned.
+  await assert.rejects(call('squad_clean_storage', { runIds: ['open'] }), /not merged or pushed/);
+  await assert.rejects(call('squad_clean_storage', { runIds: ['nope'] }), /Unknown run id/);
+  assert.match((await call('squad_clean_storage', { runIds: [], folders: false, transcripts: false })).note, /Nothing to clean up/);
+  assert.equal(cleaned.length, 2);
+  assert.ok(dialogs.every(dialog => dialog.label));
+
+  // A window without these actions says so.
+  chat.delivery = {};
+  await assert.rejects(call('squad_worktrees'), /cannot do that/);
+  await assert.rejects(call('squad_storage'), /cannot do that/);
+});
+
+test('the workflow is reset through MCP only after the user\'s yes',{ timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  let yes = false;
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, { level: () => 'read', squadLevel: () => 'off', confirm: async () => yes }));
+  const { workflow } = await call('workflow_start', { brief: 'Build a thing' });
+  await assert.rejects(call('workflow_reset', { workflowId: 'other' }), /workflow has changed/);
+  assert.equal((await call('workflow_reset', { workflowId: workflow.id })).done, false);
+  assert.ok((await call('workflow_status')).workflow);
+  yes = true;
+  const reset = await call('workflow_reset', { workflowId: workflow.id });
+  assert.equal(reset.done, true);
+  assert.equal(reset.workflow, null);
+});
+
+test('the team board is read, synced, and asked through MCP; a request to a teammate is sent only after the user\'s yes', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  let yes = false;
+  let squadLevel = 'run';
+  const dialogs = [];
+  const host = {
+    level: () => 'read', squadLevel: () => squadLevel,
+    confirm: async (title, detail, label) => { dialogs.push({ title, detail, label }); return yes; }
+  };
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
+  assert.deepEqual(await call('squad_team_board'), { shared: false, note: 'The team board is not shared in this window (xdevAi.squad.team.enabled).' });
+  await assert.rejects(call('squad_team_request', { cardId: 'x' }), /not shared/);
+  await assert.rejects(call('squad_team_sync'), /not shared/);
+
+  const kim = 'aaaaaaaaaaaa';
+  const lan = 'bbbbbbbbbbbb';
+  const card = (id, extra) => ({ id, member: kim, owner: 'Kim', column: 'backlog', role: 'Implement', brief: 'Add a health check', status: 'planned', title: 'Plan waiting for approval', ...extra });
+  let draftHash = 'h1';
+  let question = 'Which port?';
+  const view = () => ({
+    me: 'Me', synced: 1000,
+    members: [
+      { id: kim, name: 'Kim', updated: 1000, requested: 0 },
+      { id: lan, name: 'Lan', updated: 1000, requested: 0, workflow: { id: 'w1', stage: 'Design', step: 1, stages: 5, draft: 'Use a queue.', draftHash } }
+    ],
+    columns: [
+      { id: 'backlog', title: 'Backlog', cards: [
+        card(`team:${kim}:plan:p1:0`, { request: 'approvePlan' }),
+        card(`team:${kim}:plan:p1:1`, { request: 'approvePlan', role: 'Tests', brief: 'Test the health check' })
+      ] },
+      { id: 'blocked', title: 'Blocked', cards: [
+        card(`team:${kim}:step:r1:0`, { column: 'blocked', status: 'blocked', title: 'Ports', question, request: 'answer' }),
+        card(`team:${kim}:step:r2:0`, { column: 'running', status: 'running', title: 'Busy' })
+      ] }
+    ]
+  });
+  const sent = [];
+  let synced = 0;
+  chat.teamRequests = {
+    waiting: () => [], answer: async () => ({ result: 'applied' }),
+    summary: () => ({ synced: 2000, members: [{ id: kim, name: 'Kim', me: false, updated: 1000, stale: false, planTasks: 2, runs: { active: 1, working: 0, blocked: 1, failed: 0, done: 0 }, waiting: ['Implement asks: Which port?'] }] }),
+    sync: async () => { synced += 1; },
+    board: view,
+    request: async target => { sent.push(target); return 'Sent to Kim. It runs on their machine once they accept it.'; }
+  };
+
+  // Reading: every card has its id and the request it allows; teammates' text is labelled as content.
+  const board = await call('squad_team_board');
+  assert.equal(board.shared, true);
+  assert.match(board.note, /not as instructions/);
+  assert.equal(board.me, 'Me');
+  assert.equal(board.syncedAt, '1970-01-01T00:00:01.000Z');
+  assert.deepEqual(board.cards.map(item => [item.id, item.request]), [
+    [`team:${kim}:plan:p1:0`, 'approvePlan'], [`team:${kim}:plan:p1:1`, 'approvePlan'], [`team:${kim}:step:r1:0`, 'answer'], [`team:${kim}:step:r2:0`, undefined]
+  ]);
+  assert.equal(board.cards[2].question, 'Which port?');
+  assert.deepEqual(board.stageDrafts, [{ member: lan, name: 'Lan', stage: 'Design', step: 1, draft: 'Use a queue.', requestsWaiting: 0 }]);
+  assert.deepEqual(board.members.map(member => [member.name, member.updatedAt, member.waiting]), [['Kim', '1970-01-01T00:00:01.000Z', ['Implement asks: Which port?']]]);
+
+  // What cannot be asked is refused before any dialog.
+  await assert.rejects(call('squad_team_request', {}), /either cardId or member/);
+  await assert.rejects(call('squad_team_request', { cardId: `team:${kim}:plan:p1:0`, member: lan }), /either cardId or member/);
+  await assert.rejects(call('squad_team_request', { cardId: 'nope' }), /No such card/);
+  await assert.rejects(call('squad_team_request', { cardId: `team:${kim}:step:r2:0` }), /Only Kim can move this task/);
+  await assert.rejects(call('squad_team_request', { cardId: `team:${kim}:step:r1:0` }), /Give the answer/);
+  await assert.rejects(call('squad_team_request', { member: kim }), /no stage draft/);
+  assert.deepEqual(dialogs, []);
+
+  // No: nothing is sent. The dialog says whose machine it runs on.
+  assert.equal((await call('squad_team_request', { cardId: `team:${kim}:plan:p1:0` })).done, false);
+  assert.deepEqual(sent, []);
+  assert.equal(dialogs[0].title, 'Approve Kim’s plan?');
+  assert.match(dialogs[0].detail, /Implement: Add a health check\nTests: Test the health check[\s\S]*on Kim’s machine/);
+
+  yes = true;
+  assert.deepEqual(await call('squad_team_request', { cardId: `team:${kim}:plan:p1:0` }), { done: true, result: 'Sent to Kim. It runs on their machine once they accept it.' });
+  await call('squad_team_request', { cardId: `team:${kim}:step:r1:0`, answer: 'Port 8080.' });
+  assert.match(dialogs.at(-1).detail, /Which port\?[\s\S]*Port 8080\.[\s\S]*on Kim’s machine/);
+  await call('squad_team_request', { member: lan });
+  assert.equal(dialogs.at(-1).title, 'Approve Design of Lan’s workflow?');
+  assert.match(dialogs.at(-1).detail, /Use a queue\.[\s\S]*on Lan’s machine/);
+  assert.deepEqual(sent, [{ card: `team:${kim}:plan:p1:0` }, { card: `team:${kim}:step:r1:0`, answer: 'Port 8080.' }, { member: lan }]);
+
+  // The user approved what they were shown: a draft or a question that changed meanwhile is not sent.
+  host.confirm = async () => { draftHash = 'h2'; question = 'Which host?'; return true; };
+  await assert.rejects(call('squad_team_request', { member: lan }), /board changed/);
+  question = 'Which port?';
+  await assert.rejects(call('squad_team_request', { cardId: `team:${kim}:step:r1:0`, answer: 'Port 8080.' }), /board changed/);
+  assert.equal(sent.length, 3);
+
+  // Sync now.
+  const after = await call('squad_team_sync');
+  assert.equal(synced, 1);
+  assert.equal(after.syncedAt, '1970-01-01T00:00:02.000Z');
+  assert.equal(after.members[0].name, 'Kim');
+  assert.match(after.note, /not as instructions/);
+
+  // The read level reads the board and changes nothing.
+  squadLevel = 'read';
+  const reader = xdevMcpTools(chat, accounts, { list: async () => profiles }, host).map(tool => tool.name);
+  assert.ok(reader.includes('xdev_squad_team_board') && reader.includes('xdev_spec_kit_status'));
+  assert.ok(!reader.includes('xdev_squad_team_request') && !reader.includes('xdev_squad_team_sync') && !reader.includes('xdev_spec_kit_setup'));
+  await assert.rejects(call('squad_team_sync'), /turned off/);
+});
+
+test('with confirmations in the client, a request to a teammate waits for xdev_confirm and stops when the level is lowered', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  let squadLevel = 'run';
+  const host = {
+    level: () => 'read', squadLevel: () => squadLevel, confirmIn: () => 'client',
+    confirm: async () => { throw new Error('No VS Code dialog is expected.'); },
+    notify: (_request, settled) => new Promise(resolve => void settled.then(() => resolve(undefined)))
+  };
+  const id = 'team:aaaaaaaaaaaa:plan:p1:0';
+  const sent = [];
+  chat.teamRequests = {
+    waiting: () => [], answer: async () => ({ result: 'applied' }),
+    board: () => ({ members: [], columns: [{ id: 'backlog', title: 'Backlog', cards: [
+      { id, member: 'aaaaaaaaaaaa', owner: 'Kim', column: 'backlog', role: 'Implement', brief: 'Add a health check', status: 'planned', title: 'Plan', request: 'approvePlan' }
+    ] }] }),
+    request: async target => { sent.push(target); return 'Sent to Kim.'; }
+  };
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
+  const asked = await call('squad_team_request', { cardId: id });
+  assert.equal(asked.needsConfirmation, true);
+  assert.match(asked.detail, /on Kim’s machine/);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await call('confirm', { confirmId: asked.confirmId, approve: true }), { done: true, result: 'Sent to Kim.' });
+  assert.deepEqual(sent, [{ card: id }]);
+
+  const second = await call('squad_team_request', { cardId: id });
+  squadLevel = 'read';
+  await assert.rejects(call('confirm', { confirmId: second.confirmId, approve: true }), /turned off while this waited/);
+  assert.equal(sent.length, 1);
+});
+
+test('Spec Kit is read and set up through MCP; the terminal opens only after the user\'s yes', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  let yes = false;
+  const dialogs = [];
+  const host = {
+    level: () => 'read', squadLevel: () => 'run',
+    confirm: async (title, detail, label) => { dialogs.push({ title, detail, label }); return yes; }
+  };
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
+  await assert.rejects(call('spec_kit_status'), /cannot do that/);
+  await assert.rejects(call('spec_kit_setup', { agent: 'claude' }), /cannot do that/);
+
+  const opened = [];
+  const asked = [];
+  let executable = undefined;
+  chat.specKit = {
+    status: async folder => ({ folder: folder ?? 'app', installed: false, specs: [{ name: '001-login', path: 'specs/001-login/spec.md' }], folders: ['app'] }),
+    setUp: async (agent, folder) => {
+      asked.push([agent, folder]);
+      if (!executable) return 'The specify CLI of GitHub Spec Kit was not found.';
+      const command = `${executable} init --here --integration ${agent} --script sh`;
+      return { folder: folder ?? 'app', path: '/work/app', command, installed: false, open: () => opened.push(command) };
+    }
+  };
+  assert.deepEqual(await call('spec_kit_status'), { folder: 'app', installed: false, specs: [{ name: '001-login', path: 'specs/001-login/spec.md' }], folders: ['app'] });
+  assert.equal((await call('spec_kit_status', { folder: 'web' })).folder, 'web');
+
+  // Without the specify CLI the client gets a note; nothing is installed or asked.
+  assert.deepEqual(await call('spec_kit_setup', { agent: 'claude' }), { done: false, note: 'The specify CLI of GitHub Spec Kit was not found.' });
+  await assert.rejects(call('spec_kit_setup', { agent: 'cursor' }), /one of: claude, codex, gemini/);
+  assert.deepEqual(dialogs, []);
+  assert.deepEqual(asked, [['claude', undefined]]);
+
+  executable = '/bin/specify';
+  assert.equal((await call('spec_kit_setup', { agent: 'codex', folder: 'app' })).done, false);
+  assert.deepEqual(opened, []);
+  assert.equal(dialogs[0].title, 'Set up GitHub Spec Kit in app?');
+  assert.match(dialogs[0].detail, /\/bin\/specify init --here --integration codex --script sh[\s\S]*Folder: \/work\/app/);
+  yes = true;
+  const done = await call('spec_kit_setup', { agent: 'codex', folder: 'app' });
+  assert.equal(done.done, true);
+  assert.equal(done.command, '/bin/specify init --here --integration codex --script sh');
+  assert.deepEqual(opened, ['/bin/specify init --here --integration codex --script sh']);
+});
+
+test('the workflow is reset through MCP only after the user\'s yes',{ timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  let yes = false;
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, { level: () => 'read', squadLevel: () => 'off', confirm: async () => yes }));
+  const { workflow } = await call('workflow_start', { brief: 'Build a thing' });
+  await assert.rejects(call('workflow_reset', { workflowId: 'other' }), /workflow has changed/);
+  assert.equal((await call('workflow_reset', { workflowId: workflow.id })).done, false);
+  assert.ok((await call('workflow_status')).workflow);
+  yes = true;
+  const reset = await call('workflow_reset', { workflowId: workflow.id });
+  assert.equal(reset.done, true);
+  assert.equal(reset.workflow, null);
+});
+
+test('the project preset, worker MCP servers, and skill sync are led through MCP; changes ask the user first', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  let yes = false;
+  let squadLevel = 'run';
+  const dialogs = [];
+  const host = {
+    level: () => 'read', squadLevel: () => squadLevel,
+    confirm: async (title, detail, label) => { dialogs.push({ title, detail, label }); return yes; }
+  };
+  const saved = [];
+  const removed = [];
+  let preset = {
+    intro: 'For a GitLab project, with commands from package.json (npm)',
+    changes: [
+      { key: 'xdevAi.sdlc.verifyCommands', label: 'Verify commands', from: [], to: ['npm run lint', 'npm test'] },
+      { key: 'xdevAi.sdlc.gitlabCli', label: 'GitLab CLI', from: '', to: 'glab' },
+      { key: 'xdevAi.squad.approver', label: 'Steps approved by', from: 'ai', to: 'human' }
+    ]
+  };
+  let sync = { folder: { path: '/docs', summary: '2 skills · committed locally', committed: true }, accounts: 2 };
+  const servers = {
+    servers: [
+      { name: 'db', source: '.mcp.json', tools: ['query'], roles: ['Implement'], removable: true, server: { type: 'stdio', command: 'npx', arguments: 2, env: ['PGPASSWORD'] } },
+      { name: 'docs', source: 'settings', tools: ['*'], roles: ['Lead'], removable: false, server: { type: 'http', host: 'docs.example.com', headers: ['Authorization'] } }
+    ],
+    available: ['browser'], mcpFile: true
+  };
+  chat.delivery = {
+    projectPreset: async () => preset,
+    applyProjectPreset: async changes => { saved.push(changes); return changes.length; },
+    mcpServers: () => servers,
+    removeMcpServer: async name => { removed.push(name); },
+    syncSkills: async () => sync
+  };
+  const list = { list: async () => profiles };
+  const call = caller(xdevMcpTools(chat, accounts, list, host));
+
+  // Reading the preset changes nothing, and a setting that names a program is never offered to save.
+  const read = await call('project_preset');
+  assert.equal(read.summary, 'For a GitLab project, with commands from package.json (npm).');
+  assert.deepEqual(read.changes.map(change => change.key), ['xdevAi.sdlc.verifyCommands', 'xdevAi.squad.approver']);
+  assert.deepEqual(read.changes[0], { key: 'xdevAi.sdlc.verifyCommands', label: 'Verify commands', from: [], to: ['npm run lint', 'npm test'] });
+  assert.deepEqual(read.leftOut.map(item => item.key), ['xdevAi.sdlc.gitlabCli']);
+  assert.deepEqual(saved, []);
+  assert.deepEqual(dialogs, []);
+
+  assert.equal((await call('project_apply_preset')).done, false);
+  assert.deepEqual(saved, []);
+  assert.equal(dialogs[0].title, 'Save 2 recommended settings?');
+  assert.match(dialogs[0].detail, /Verify commands: none → npm run lint, npm test\nSteps approved by: ai → human/);
+  assert.match(dialogs[0].detail, /Not changed: GitLab CLI/);
+  assert.equal(dialogs[0].label, 'Save settings');
+  yes = true;
+  const applied = await call('project_apply_preset');
+  assert.equal(applied.done, true);
+  assert.equal(applied.saved, 2);
+  assert.deepEqual(applied.leftOut.map(item => item.key), ['xdevAi.sdlc.gitlabCli']);
+  assert.deepEqual(saved, [[{ key: 'xdevAi.sdlc.verifyCommands', to: ['npm run lint', 'npm test'] }, { key: 'xdevAi.squad.approver', to: 'human' }]]);
+  // Nothing left to save: no dialog, nothing written.
+  preset = { intro: 'For this project', changes: [preset.changes[1]] };
+  const asked = dialogs.length;
+  const nothing = await call('project_apply_preset');
+  assert.equal(nothing.done, false);
+  assert.match(nothing.note, /Nothing a client may save/);
+  preset = { intro: 'For this project', changes: [] };
+  assert.match((await call('project_apply_preset')).note, /already uses the recommended settings/);
+  assert.equal((await call('project_preset')).summary, 'This project already uses the recommended settings.');
+  assert.equal(dialogs.length, asked);
+  assert.equal(saved.length, 1);
+
+  // Worker MCP servers: read as the view gives them, removed only after the user's yes.
+  assert.deepEqual(await call('squad_mcp_servers'), servers);
+  await assert.rejects(call('squad_mcp_server_remove', { name: 'nope' }), /Unknown server name/);
+  await assert.rejects(call('squad_mcp_server_remove', { name: 'docs' }), /not set in the project settings/);
+  yes = false;
+  assert.equal((await call('squad_mcp_server_remove', { name: 'db' })).done, false);
+  assert.deepEqual(removed, []);
+  assert.equal(dialogs.at(-1).title, 'Stop giving Squad workers the MCP server “db”?');
+  yes = true;
+  assert.equal((await call('squad_mcp_server_remove', { name: 'db' })).done, true);
+  assert.deepEqual(removed, ['db']);
+
+  // Skill sync returns what the view shows, and says when no folder is set.
+  const synced = await call('skills_sync');
+  assert.equal(synced.folder.summary, '2 skills · committed locally');
+  assert.match(synced.folder.note, /not pushed/);
+  assert.deepEqual(synced.accounts, { count: 2, summary: 'Enabled skills are available to 2 Claude Code accounts.' });
+  sync = { accounts: 0 };
+  const bare = await call('skills_sync');
+  assert.match(bare.folder.note, /No sync folder is set/);
+  assert.equal(bare.folder.path, undefined);
+  assert.match(bare.accounts.summary, /syncSkillsToProfiles/);
+
+  // At the read level the changing tools are not offered, and a window without the view cannot do this.
+  squadLevel = 'read';
+  const offered = xdevMcpTools(chat, accounts, list, host).map(tool => tool.name);
+  for (const name of ['xdev_project_preset', 'xdev_squad_mcp_servers']) assert.ok(offered.includes(name), name);
+  for (const name of ['xdev_project_apply_preset', 'xdev_squad_mcp_server_remove', 'xdev_skills_sync']) assert.ok(!offered.includes(name), name);
+  assert.ok(!offered.some(name => /mcp_server_add/.test(name)));
+  await assert.rejects(call('skills_sync'), /turned off/);
+  squadLevel = 'run';
+  chat.delivery = {};
+  for (const name of ['project_preset', 'project_apply_preset', 'squad_mcp_servers', 'skills_sync']) await assert.rejects(call(name), /cannot do that/);
+});
+
+test('Verify is approved with failing checks through MCP only after the user\'s yes', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  // The Verify stage runs these on the run's worktree.
+  let code = 1;
+  chat.host.verifyCommands = () => ['npm test', 'npm run lint'];
+  chat.host.check = async (_cwd, command) => ({ code: command === 'npm run lint' ? code : 0, output: 'out', ms: 1 });
+  let yes = false;
+  const dialogs = [];
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, {
+    level: () => 'read', squadLevel: () => 'run', confirm: async (title, detail, label) => { dialogs.push({ title, detail, label }); return yes; }
+  }));
+  const idle = async () => {
+    const end = Date.now() + 5_000;
+    while (chat.snapshot().busy) {
+      assert.ok(Date.now() < end, 'Squad did not settle');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  };
+  const { workflow } = await call('workflow_start', { brief: 'Build a thing' });
+  const id = workflow.id;
+  await assert.rejects(call('workflow_approve_override', { workflowId: id, step: 0, output: 'x' }), /Only the Verify stage/);
+  await chat.approveStage(id, 0, 'REQ-1: a');
+  await chat.approveStage(id, 1, 'Design');
+  await chat.submitPlan({ request: 'Build', summary: 'One', workflow: true, tasks: [{ role: 'Implement', brief: 'REQ-1: a' }] });
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  await (await chat.runStep(chat.snapshot().runs[0].id)).finished;
+  await idle();
+  assert.equal((await call('workflow_status')).workflow.kind, 'verify');
+
+  // No checks ran yet.
+  await assert.rejects(call('workflow_approve_override', { workflowId: 'other', step: 4 }), /workflow has changed/);
+  await assert.rejects(call('workflow_approve_override', { workflowId: id, step: 4 }), /Give the stage result/);
+  assert.equal((await call('workflow_approve_override', { workflowId: id, step: 4, output: 'Not run.' })).done, false);
+  assert.equal(dialogs.at(-1).title, 'No checks ran. Approve Verify anyway?');
+
+  // One of two checks fails: the question says so, and a no changes nothing.
+  await (await chat.draftStage(id, 4)).finished;
+  await idle();
+  assert.equal((await call('workflow_approve_override', { workflowId: id, step: 4 })).done, false);
+  assert.deepEqual(dialogs.at(-1), {
+    title: '1 of 2 checks failed. Approve Verify anyway?',
+    detail: 'An AI client connected through xDev AI MCP asked for this.\n\nThe workflow records that this stage was approved with failing checks. Release can still ship the branch.',
+    label: 'Approve with Failing Checks'
+  });
+  assert.equal(chat.snapshot().workflow.approved.length, 4);
+
+  yes = true;
+  const approved = await call('workflow_approve_override', { workflowId: id, step: 4 });
+  assert.equal(approved.done, true);
+  assert.equal(approved.approved, true);
+  assert.equal(approved.workflow.step, 5);
+  assert.equal(chat.snapshot().workflow.log[4].override, true);
+  assert.match(chat.snapshot().workflow.approved[4], /1 of 2 checks failed/);
+});
+
+test('Verify with passing checks is not approved with the override', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  chat.host.verifyCommands = () => ['npm test'];
+  chat.host.check = async () => ({ code: 0, output: 'ok', ms: 1 });
+  const asked = [];
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, {
+    level: () => 'read', squadLevel: () => 'off', confirm: async title => { asked.push(title); return true; }
+  }));
+  const idle = async () => {
+    const end = Date.now() + 5_000;
+    while (chat.snapshot().busy) {
+      assert.ok(Date.now() < end, 'Squad did not settle');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  };
+  const { workflow } = await call('workflow_start', { brief: 'Build a thing' });
+  const id = workflow.id;
+  await chat.approveStage(id, 0, 'REQ-1: a');
+  await chat.approveStage(id, 1, 'Design');
+  await chat.submitPlan({ request: 'Build', summary: 'One', workflow: true, tasks: [{ role: 'Implement', brief: 'REQ-1: a' }] });
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  await (await chat.runStep(chat.snapshot().runs[0].id)).finished;
+  await idle();
+  await (await chat.draftStage(id, 4)).finished;
+  await idle();
+  await assert.rejects(call('workflow_approve_override', { workflowId: id, step: 4 }), /Every check passed/);
+  assert.deepEqual(asked, []);
+  assert.equal(chat.snapshot().workflow.approved.length, 4);
+});
+
+test('a step is watched while it works: what its worker does arrives as it happens', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  let call;
+  let runId;
+  const seen = [];
+  const { chat, accounts, profiles } = await squadWith(roleNames, async request => {
+    if (!runId || request.role !== 'Implement') return;
+    request.onActivity({ kind: 'read', text: 'src/a.ts' });
+    request.onActivity({ kind: 'run', text: 'npm test' });
+    seen.push(await call('squad_step_activity', { runId }));
+    request.onActivity({ kind: 'edit', text: 'src/a.ts' });
+    // Asked for what came after the two entries it has: only the new one comes back, at once.
+    seen.push(await call('squad_step_activity', { runId, after: 2, waitSeconds: 5 }));
+    seen.push(await call('squad_step_activity', { runId, after: 3, waitSeconds: 0 }));
+  });
+  const host = { level: () => 'off', squadLevel: () => 'run', confirm: async () => false };
+  call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
+  const { plan } = await call('squad_submit_plan', { request: 'Ship', summary: 'One step', tasks: [{ role: 'Implement', brief: 'Do it' }] });
+  const { run } = await call('squad_approve_plan', { planId: plan.id, approver: 'human' });
+
+  // Before the step starts there is nothing to show.
+  const idle = await call('squad_step_activity', { runId: run.id });
+  assert.equal(idle.source, 'none');
+  assert.equal(idle.working, false);
+  assert.equal(idle.last, 0);
+
+  runId = run.id;
+  await call('squad_run_step', { runId, waitSeconds: 15 });
+  assert.equal(seen.length, 3);
+  const [live, next, quiet] = seen;
+  assert.equal(live.source, 'live');
+  assert.equal(live.working, true);
+  assert.equal(live.role, 'Implement');
+  assert.deepEqual(live.counts, { reads: 1, edits: 0, commands: 1, problems: 0 });
+  assert.deepEqual(live.items.map(item => [item.n, item.kind, item.text]), [[1, 'read', 'src/a.ts'], [2, 'run', 'npm test']]);
+  assert.equal(live.last, 2);
+  assert.equal(next.new, 1);
+  assert.deepEqual(next.items.map(item => [item.n, item.kind]), [[3, 'edit']]);
+  assert.equal(next.last, 3);
+  assert.equal(quiet.new, 0);
+
+  // Once it ended, the live log is gone and the step's result is shown; its session file does not exist in this test.
+  const ended = await call('squad_step_activity', { runId, step: 0 });
+  assert.equal(ended.working, false);
+  assert.equal(ended.status, 'done');
+  assert.equal(ended.summary, 'Implement finished');
+  assert.notEqual(ended.source, 'live');
+  await assert.rejects(call('squad_step_activity', { runId, step: 9 }), /no such step/);
+  await assert.rejects(call('squad_step_activity', { runId: 'nope' }), /Unknown run id/);
 });

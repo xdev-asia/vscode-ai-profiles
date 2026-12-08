@@ -1,5 +1,5 @@
 import { readFile, stat, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import * as vscode from 'vscode';
 import { pickWorkspaceFolder } from './ai-terminal';
 import type { AuditLog } from './audit';
@@ -89,23 +89,24 @@ export function registerNotion(context: vscode.ExtensionContext, squad: SquadCha
     return true;
   }
 
-  async function publish(what: string, title: string, blocks: readonly NotionBlock[], show: boolean): Promise<void> {
+  async function publish(what: string, title: string, blocks: readonly NotionBlock[], show: boolean, source: 'user' | 'mcp' = 'user') {
     const notion = await connection(show);
-    if (!notion) return;
+    if (!notion) return undefined;
     try {
       const run = () => notion.client.publish(notion.parent, title, blocks);
       const page = show
         ? await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `Publishing “${title}” to Notion…` }, run)
         : await run();
-      void audit?.record('user', 'notion_publish', true, { what, title: page.title, page: page.id, created: page.created });
+      void audit?.record(source, 'notion_publish', true, { what, title: page.title, page: page.id, created: page.created });
       if (show) {
         const openPage = 'Open in Notion';
         if (await vscode.window.showInformationMessage(`${page.created ? 'Published' : 'Updated'} “${page.title}” in Notion.`, openPage) === openPage) {
           void vscode.env.openExternal(vscode.Uri.parse(page.url));
         }
       }
+      return page;
     } catch (error) {
-      void audit?.record('user', 'notion_publish', false, { what, title }, error);
+      void audit?.record(source, 'notion_publish', false, { what, title }, error);
       throw error;
     }
   }
@@ -130,6 +131,48 @@ export function registerNotion(context: vscode.ExtensionContext, squad: SquadCha
     const report = squad.workflowReport();
     await publish('report', reportTitle(report), documentBlocks(report), show);
   }
+
+  // For MCP clients: the same publishing, without dialogs. The tool asks the user first.
+  squad.notion = {
+    async status() {
+      const parent = parentSetting();
+      return {
+        connected: Boolean(await context.secrets.get(tokenKey)) && Boolean(parent), parentPage: parent,
+        syncArtifacts: settings().get<boolean>('syncArtifacts', false), publishReportOnRelease: settings().get<boolean>('publishReportOnRelease', false)
+      };
+    },
+    async publish(what, name) {
+      if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace to publish to Notion.');
+      let title: string;
+      let blocks: NotionBlock[];
+      if (what === 'report') {
+        const report = squad.workflowReport();
+        title = reportTitle(report);
+        blocks = documentBlocks(report);
+      } else if (what === 'artifact') {
+        if (!squad.artifacts) throw new Error('Shared artifacts are not available in this window.');
+        const artifact = await squad.artifacts.read(name);
+        title = artifact.name;
+        blocks = documentBlocks(artifact.content, artifact.kind);
+      } else {
+        const folder = vscode.workspace.workspaceFolders?.find(candidate => candidate.uri.scheme === 'file');
+        if (!folder || typeof name !== 'string' || !name.trim()) throw new Error('Name a document of the workspace folder.');
+        const file = resolve(folder.uri.fsPath, name);
+        const inside = relative(folder.uri.fsPath, file);
+        if (!inside || inside.startsWith('..') || isAbsolute(inside) || !/\.(md|markdown|mdx|txt|json)$/i.test(file)) {
+          throw new Error('Publish a .md, .txt, or .json document inside the workspace folder.');
+        }
+        if ((await stat(file)).size > fileLimit) throw new Error('Publish a document of up to 1 MB.');
+        const content = await readFile(file, 'utf8');
+        if (!content.trim()) throw new Error('The document is empty.');
+        title = inside.replace(/\\/g, '/');
+        blocks = documentBlocks(content, kindOf(file));
+      }
+      const page = await publish(what, title, blocks, false, 'mcp');
+      if (!page) throw new Error('Notion is not connected. The user runs “xDev AI: Connect Notion for Shared Documents” in VS Code and types the secret there.');
+      return { title: page.title, url: page.url, created: page.created };
+    }
+  };
 
   async function publishArtifacts(): Promise<void> {
     const artifacts = squad.artifacts;

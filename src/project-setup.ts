@@ -178,8 +178,20 @@ export function setupPreset(host: GitHost | 'gitlab', detected: DetectedCommands
   };
 }
 
+export interface PresetChange {
+  key: string;
+  label: string;
+  from: unknown;
+  to: unknown;
+}
+
+/** One value of a preset change as the confirmation shows it. */
+export function showSetupValue(value: unknown): string {
+  return Array.isArray(value) ? (value.length ? value.join(', ') : 'none') : value === '' || value === undefined ? '(empty)' : String(value);
+}
+
 /** The preset's changes against the current values, for the confirmation: only what differs. */
-export function presetChanges(preset: Record<string, unknown>, current: (key: string) => unknown): { key: string; label: string; from: unknown; to: unknown }[] {
+export function presetChanges(preset: Record<string, unknown>, current: (key: string) => unknown): PresetChange[] {
   return Object.entries(preset).flatMap(([key, to]) => {
     const field = setupField(key);
     const from = current(key);
