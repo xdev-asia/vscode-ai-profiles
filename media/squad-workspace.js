@@ -419,10 +419,10 @@ function mountSquadWorkspace(vscode) {
         } else if (field.type === 'enum') {
           control = element('select');
           for (const option of field.options) control.append(Object.assign(element('option', option), { value: option }));
-        } else if (field.type === 'list') {
+        } else if (field.type === 'list' || field.type === 'pairs') {
           control = element('textarea');
           control.rows = 2;
-          control.placeholder = 'One per line';
+          control.placeholder = field.type === 'pairs' ? 'Role: value, one per line' : 'One per line';
         } else {
           control = element('input');
           control.type = field.type === 'number' ? 'number' : 'text';
@@ -447,7 +447,7 @@ function mountSquadWorkspace(vscode) {
       control.disabled = Boolean(pending) || !setup.writable;
       if (document.activeElement !== control) {
         if (field.type === 'boolean') control.checked = Boolean(field.value);
-        else if (field.type === 'list') {
+        else if (field.type === 'list' || field.type === 'pairs') {
           control.value = (field.value ?? []).join('\n');
           control.rows = Math.min(8, Math.max(2, (field.value ?? []).length + 1));
         } else control.value = field.value ?? '';

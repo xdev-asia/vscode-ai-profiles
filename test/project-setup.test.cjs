@@ -5,7 +5,7 @@ const { mkdtempSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { test } = require('node:test');
-const { detectCommands, gitHost, parseSetupValue, presetChanges, setupField, setupFields, setupGroups, setupPreset } = require('../dist/project-setup.js');
+const { detectCommands, gitHost, parseSetupValue, presetChanges, setupField, setupFields, setupGroups, setupPreset, showSetupValue } = require('../dist/project-setup.js');
 
 const manifest = require('../package.json');
 const properties = Object.assign({}, ...[].concat(manifest.contributes.configuration).map(section => section.properties));
@@ -15,9 +15,13 @@ test('every field is a contributed setting of the same type, with the same choic
     const setting = properties[field.key];
     assert.ok(setting, `${field.key} is not contributed`);
     assert.ok(setupGroups.includes(field.group), field.group);
-    const expected = { text: 'string', enum: 'string', list: 'array', boolean: 'boolean', number: 'number' }[field.type];
+    const expected = { text: 'string', enum: 'string', list: 'array', boolean: 'boolean', number: 'number', pairs: 'object' }[field.type];
     assert.equal(setting.type, expected, field.key);
-    if (field.options) assert.deepEqual(setting.enum, [...field.options], field.key);
+    if (field.type === 'pairs') {
+      // The names are the setting's properties, and the values its choices when it has any.
+      assert.deepEqual(Object.keys(setting.properties), [...field.options], field.key);
+      for (const property of Object.values(setting.properties)) assert.deepEqual(property.enum, field.values ? [...field.values] : undefined, field.key);
+    } else if (field.options) assert.deepEqual(setting.enum, [...field.options], field.key);
   }
   assert.equal(new Set(setupFields.map(field => field.key)).size, setupFields.length);
 });
@@ -88,7 +92,9 @@ test('the GitLab preset uses the detected checks, GitLab merge requests, approva
     'xdevAi.squad.approver': 'human',
     'xdevAi.squad.onUsageLimit': 'stop',
     'xdevAi.squad.team.enabled': true,
-    'xdevAi.squad.team.teammateApprovals': 'ask'
+    'xdevAi.squad.team.teammateApprovals': 'ask',
+    'xdevAi.squad.workerModels': { Review: 'sonnet', Tests: 'haiku' },
+    'xdevAi.squad.workerEfforts': { Review: 'medium', Tests: 'low' }
   });
   for (const [key, value] of Object.entries(preset)) assert.deepEqual(parseSetupValue(setupField(key), value), value, key);
   assert.equal(setupPreset('github', undefined)['xdevAi.squad.mergeRequests'], 'auto');
@@ -96,4 +102,25 @@ test('the GitLab preset uses the detected checks, GitLab merge requests, approva
   const current = { 'xdevAi.squad.mergeRequests': 'gitlab', 'xdevAi.squad.approver': 'ai' };
   const changes = presetChanges({ 'xdevAi.squad.mergeRequests': 'gitlab', 'xdevAi.squad.approver': 'human' }, key => current[key]);
   assert.deepEqual(changes, [{ key: 'xdevAi.squad.approver', label: 'Steps approved by', from: 'ai', to: 'human' }]);
+});
+
+test('the preset makes Review and Tests cheaper, and keeps the model or effort a project already chose', () => {
+  const current = { 'xdevAi.squad.workerModels': { Tests: 'sonnet', Implement: 'opus' }, 'xdevAi.squad.workerEfforts': { Tests: 'low', Review: 'medium' } };
+  const preset = setupPreset('github', undefined, undefined, key => current[key]);
+  assert.deepEqual(preset['xdevAi.squad.workerModels'], { Implement: 'opus', Review: 'sonnet', Tests: 'sonnet' });
+  const changes = presetChanges(preset, key => current[key]).filter(change => /worker(Models|Efforts)$/.test(change.key));
+  // The effort is already as recommended, in another order: no change is shown for it.
+  assert.deepEqual(changes.map(change => [change.label, showSetupValue(change.from), showSetupValue(change.to)]),
+    [['Model per role', 'Tests: sonnet, Implement: opus', 'Implement: opus, Review: sonnet, Tests: sonnet']]);
+
+  // The form edits pairs as "Role: value" lines.
+  const models = setupField('xdevAi.squad.workerModels');
+  const efforts = setupField('xdevAi.squad.workerEfforts');
+  assert.deepEqual(parseSetupValue(models, 'tests: haiku\n Review = claude-sonnet-5-5 \n'), { Review: 'claude-sonnet-5-5', Tests: 'haiku' });
+  assert.deepEqual(parseSetupValue(efforts, 'Tests: LOW'), { Tests: 'low' });
+  assert.deepEqual(parseSetupValue(models, ''), {});
+  assert.throws(() => parseSetupValue(models, 'Deploy: haiku'), /a role from Lead, Implement, Review, Tests/);
+  assert.throws(() => parseSetupValue(models, 'Tests: haiku --dangerously-skip-permissions'), /Tests needs a model name/);
+  assert.throws(() => parseSetupValue(efforts, 'Tests: tiny'), /Tests needs one of low, medium, high, xhigh, max/);
+  assert.equal(showSetupValue({}), 'none');
 });

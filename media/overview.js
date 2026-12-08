@@ -103,6 +103,19 @@
       cell(run.branch ?? '', 'mono'), cell(run.costUsd ? `$${run.costUsd.toFixed(2)}` : '', 'number')
     ], 'No Squad runs yet. Ask Lead for a plan in Squad Chat, then approve it.');
 
+    const usage = overview.usage;
+    const amount = tokens => tokens >= 1_000_000 ? `${(tokens / 1_000_000).toFixed(1)}M` : tokens >= 1_000 ? `${Math.round(tokens / 1_000)}k` : String(tokens);
+    const top = usage.groups[0];
+    $('#usage-text').textContent = !usage.groups.length ? ''
+      : `${usage.steps} step${usage.steps === 1 ? '' : 's'} ran in the kept runs${usage.costUsd ? ` for $${usage.costUsd.toFixed(2)}` : usage.tokens ? ` and used ${amount(usage.tokens)} tokens` : ''}.`
+        + (top.share >= 50 && usage.groups.length > 1 ? ` ${top.role} on ${top.model} took ${top.share}%: a cheaper model or a lower effort there saves the most.` : '');
+    rows('usage', usage.groups, group => [
+      cell(group.role), cell(group.model, group.model === 'default' ? 'subtle' : 'mono'), cell(group.effort, group.effort === 'default' ? 'subtle' : ''),
+      cell(group.attempts > group.steps ? `${group.steps} (${group.attempts} tries)` : String(group.steps), 'number'),
+      cell(group.tokens ? amount(group.tokens) : '', 'number'), cell(group.costUsd ? `$${group.costUsd.toFixed(2)}` : '', 'number'),
+      cell(group.minutes ? `${group.minutes} min` : '', 'number'), cell(`${group.share}%`, 'number')
+    ], 'No step has run yet. Once steps run, this shows which role, model, and effort used the most.');
+
     rows('accounts', overview.accounts, account => [
       cell([element('strong', '', account.name), element('span', 'subtle', ` ${account.provider}${account.tags?.length ? ` · ${account.tags.map(tag => `#${tag}`).join(' ')}` : ''}`)]),
       cell(account.plan ?? ''), meter(account.windows.find(window => window.label === '5h')), meter(account.windows.find(window => window.label === '7d')),

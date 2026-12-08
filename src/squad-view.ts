@@ -570,7 +570,9 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
         const value = config.get(field.key);
         // A list is edited as lines of text: a { cwd, command } entry shows as "cd cwd && command", which means the same.
         const shown = field.type === 'list' && Array.isArray(value)
-          ? value.map(item => typeof item === 'string' ? item : commandText(item) ?? JSON.stringify(item)) : value;
+          ? value.map(item => typeof item === 'string' ? item : commandText(item) ?? JSON.stringify(item))
+          // Pairs are edited as lines too: "Role: value".
+          : field.type === 'pairs' ? Object.entries(value && typeof value === 'object' ? value : {}).map(([name, item]) => `${name}: ${String(item)}`) : value;
         return { ...field, value: shown, scope };
       })
     };
@@ -592,7 +594,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     const config = vscode.workspace.getConfiguration();
     return {
       intro: `${setup.host === 'gitlab' ? 'For a GitLab project' : 'For this project'}${setup.detected ? `, with commands from ${setup.detected.source}` : ', no build or test commands were found'}`,
-      changes: presetChanges(setupPreset(setup.host, setup.detected, setup.defaultBranch), key => config.get(key))
+      changes: presetChanges(setupPreset(setup.host, setup.detected, setup.defaultBranch, key => config.get(key)), key => config.get(key))
     };
   }
 

@@ -1,10 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.37.0 - 2026-12-08
 
 ### Added
 
 - **Effort per task.** A task of a plan may name an `effort` (`low`, `medium`, `high`, `xhigh`, `max`) next to its `model`, through `xdev_squad_submit_plan` or from Squad's own Lead, which is told to choose the cheapest model and the lowest effort that can do each task. `xdevAi.squad.workerEfforts` sets the effort of each role. Claude Code workers get it as `--effort`; Codex workers get `low`, `medium`, or `high`. The plan and each step show it.
+- **Where usage went.** The Project Overview and `xdev_overview` group the steps that ran by role, model, and effort, the most expensive first, with steps, tries, tokens, cost, time, and share. When one group took half or more, the page says that a cheaper model or a lower effort there saves the most.
+- **Cheaper Review and Tests in the recommended settings.** **Squad → Project → recommended settings** (and `xdev_project_apply_preset`) set Review to `sonnet` with `medium` effort and Tests to `haiku` with `low` effort. A role the project already chose a model or an effort for keeps it. The Project form edits both as `Role: value` lines.
 - **End-to-end tests** for the Project Overview, a step watched while it works, and AI terminals after VS Code is quit and started again.
 
 ### Fixed

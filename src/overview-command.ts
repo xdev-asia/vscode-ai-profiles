@@ -27,6 +27,12 @@ export function registerOverview(
   let panel: vscode.WebviewPanel | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
 
+  /** A per-role setting of Squad, such as the model of each role; only short plain names are shown. */
+  const roleSetting = (key: string): Record<string, string | undefined> => {
+    const value = vscode.workspace.getConfiguration('xdevAi.squad').get<Record<string, unknown>>(key, {});
+    return Object.fromEntries(Object.entries(value ?? {}).filter(([, item]) => typeof item === 'string' && /^[\w.:[\]-]{1,80}$/.test(item))) as Record<string, string>;
+  };
+
   async function data(): Promise<Overview> {
     const [list, api, roles, artifacts, entries] = await Promise.all([
       profiles.list(), accounts.read(), squad.roster(), squad.artifacts?.list().catch(() => []) ?? [], audit.read(20)
@@ -39,6 +45,7 @@ export function registerOverview(
       terminals: terminals.openTerminals(),
       runs: snapshot.runs, busyRuns: snapshot.busyRuns, currentStep: run => squad.currentStep(run),
       plan: snapshot.plan, workflow: snapshot.workflow, roles,
+      roleModels: roleSetting('workerModels'), roleEfforts: roleSetting('workerEfforts'),
       library: { memory: squad.memory.read().length, skills: squad.customizations.read().skills.length, artifacts: artifacts.length },
       mcp: mcpControl()?.state(), audit: entries,
       team: squad.teamRequests?.summary ? { ...squad.teamRequests.summary(), requests: squad.teamRequests.waiting().map(({ from, summary }) => ({ from, summary })) } : undefined

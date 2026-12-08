@@ -5,7 +5,7 @@ import { join } from 'node:path';
  * The project settings the Squad view's Project tab edits in place, written to the workspace's
  * .vscode/settings.json so the whole team shares them. Kept free of the VS Code API so tests can check every field.
  */
-export type SetupFieldType = 'text' | 'list' | 'enum' | 'boolean' | 'number';
+export type SetupFieldType = 'text' | 'list' | 'enum' | 'boolean' | 'number' | 'pairs';
 
 export interface SetupField {
   /** The full setting key, such as `xdevAi.sdlc.verifyCommands`. */
@@ -14,6 +14,8 @@ export interface SetupField {
   label: string;
   type: SetupFieldType;
   options?: readonly string[];
+  /** For `pairs`: the values a name may get; any model name when absent. */
+  values?: readonly string[];
   min?: number;
   max?: number;
   help: string;
@@ -40,6 +42,8 @@ export const setupFields: readonly SetupField[] = [
   { key: 'xdevAi.squad.team.teammateApprovals', group: 'Team board', label: 'Teammates\' requests', type: 'enum', options: ['ask', 'apply', 'ignore'], help: 'ask: you accept each approval or answer first.' },
   { key: 'xdevAi.squad.workerBudgetUsd', group: 'Workers', label: 'Budget per step (USD)', type: 'number', min: 0, max: 1000, help: 'A Claude Code worker step stops at this cost.' },
   { key: 'xdevAi.squad.workerTimeoutMinutes', group: 'Workers', label: 'Time per step (minutes)', type: 'number', min: 1, max: 600, help: 'A worker step is stopped after this time.' },
+  { key: 'xdevAi.squad.workerModels', group: 'Workers', label: 'Model per role', type: 'pairs', options: ['Lead', 'Implement', 'Review', 'Tests'], help: 'One "Role: model" per line, such as "Tests: haiku". A role without a line uses the account default. A cheaper model for Review and Tests saves usage.' },
+  { key: 'xdevAi.squad.workerEfforts', group: 'Workers', label: 'Effort per role', type: 'pairs', options: ['Lead', 'Implement', 'Review', 'Tests'], values: ['low', 'medium', 'high', 'xhigh', 'max'], help: 'One "Role: effort" per line, such as "Tests: low". Lower effort uses fewer tokens. A role without a line uses the CLI default.' },
   { key: 'xdevAi.squad.worktreeLinks', group: 'Workers', label: 'Linked into worktrees', type: 'list', help: 'Folders shared with each worktree instead of installed again, such as node_modules.' }
 ];
 
@@ -70,6 +74,25 @@ export function parseSetupValue(field: SetupField, raw: unknown): unknown {
       const items = (Array.isArray(raw) ? raw.map(String) : String(raw ?? '').split(/\r?\n/)).map(item => item.trim()).filter(Boolean);
       if (items.length > 50 || items.some(item => item.length > 300)) throw new Error(`${field.label}: at most 50 lines of 300 characters.`);
       return [...new Set(items)];
+    }
+    case 'pairs': {
+      const entries = raw && typeof raw === 'object' && !Array.isArray(raw) ? Object.entries(raw as Record<string, unknown>).map(([name, value]) => [name, String(value ?? '')])
+        : (Array.isArray(raw) ? raw.map(String) : String(raw ?? '').split(/\r?\n/)).map(line => line.trim()).filter(Boolean).map(line => {
+          const at = line.search(/[:=]/);
+          return at < 0 ? [line, ''] : [line.slice(0, at), line.slice(at + 1)];
+        });
+      const result: Record<string, string> = {};
+      for (const [written, given] of entries) {
+        const name = field.options!.find(option => option.toLowerCase() === written.trim().toLowerCase());
+        const value = field.values ? given.trim().toLowerCase() : given.trim();
+        if (!name) throw new Error(`${field.label}: write each line as "Role: value", with a role from ${field.options!.join(', ')}.`);
+        if (field.values ? !field.values.includes(value) : !/^[\w.:[\]-]{1,80}$/.test(value)) {
+          throw new Error(`${field.label}: ${name} needs ${field.values ? `one of ${field.values.join(', ')}` : 'a model name such as haiku, sonnet, or opus'}.`);
+        }
+        result[name] = value;
+      }
+      // In the order of the roles, so the same choice is always stored the same way.
+      return Object.fromEntries(field.options!.filter(option => option in result).map(option => [option, result[option]]));
     }
     case 'text': {
       const value = String(raw ?? '').trim();
@@ -159,7 +182,20 @@ export function gitHost(remoteUrl: string | undefined): GitHost {
  * Recommended values for a project: the detected checks, merge requests for its host, approvals by a person,
  * and the team board. `defaultBranch` is the remote's default branch, such as `develop`.
  */
-export function setupPreset(host: GitHost | 'gitlab', detected: DetectedCommands | undefined, defaultBranch?: string): Record<string, unknown> {
+export function setupPreset(
+  host: GitHost | 'gitlab', detected: DetectedCommands | undefined, defaultBranch?: string, current?: (key: string) => unknown
+): Record<string, unknown> {
+  // Review and Tests cost the least to make cheaper. A role the project already chose something for keeps it.
+  const cheaper = (key: string, recommended: Record<string, string>): Record<string, unknown> => {
+    const field = setupField(key)!;
+    let chosen: Record<string, unknown> = {};
+    try {
+      chosen = parseSetupValue(field, current?.(key) ?? {}) as Record<string, unknown>;
+    } catch {
+      // A value written by hand that does not fit is replaced by the recommended one.
+    }
+    return { [key]: Object.fromEntries(field.options!.filter(role => role in chosen || role in recommended).map(role => [role, chosen[role] ?? recommended[role]])) };
+  };
   const checks = detected ? [...detected.lint, ...detected.test] : [];
   const allowed = detected ? [...new Set([...detected.build, ...detected.test, ...detected.lint])] : [];
   return {
@@ -174,7 +210,9 @@ export function setupPreset(host: GitHost | 'gitlab', detected: DetectedCommands
     'xdevAi.squad.approver': 'human',
     'xdevAi.squad.onUsageLimit': 'stop',
     'xdevAi.squad.team.enabled': true,
-    'xdevAi.squad.team.teammateApprovals': 'ask'
+    'xdevAi.squad.team.teammateApprovals': 'ask',
+    ...cheaper('xdevAi.squad.workerModels', { Review: 'sonnet', Tests: 'haiku' }),
+    ...cheaper('xdevAi.squad.workerEfforts', { Review: 'medium', Tests: 'low' })
   };
 }
 
@@ -187,6 +225,10 @@ export interface PresetChange {
 
 /** One value of a preset change as the confirmation shows it. */
 export function showSetupValue(value: unknown): string {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const entries = Object.entries(value as Record<string, unknown>);
+    return entries.length ? entries.map(([name, item]) => `${name}: ${String(item)}`).join(', ') : 'none';
+  }
   return Array.isArray(value) ? (value.length ? value.join(', ') : 'none') : value === '' || value === undefined ? '(empty)' : String(value);
 }
 
@@ -195,6 +237,9 @@ export function presetChanges(preset: Record<string, unknown>, current: (key: st
   return Object.entries(preset).flatMap(([key, to]) => {
     const field = setupField(key);
     const from = current(key);
-    return field && JSON.stringify(from) !== JSON.stringify(to) ? [{ key, label: field.label, from, to }] : [];
+    // Pairs are the same whatever order they were written in.
+    const same = field?.type === 'pairs' && from && typeof from === 'object' && to && typeof to === 'object'
+      ? JSON.stringify(Object.entries(from).sort()) === JSON.stringify(Object.entries(to).sort()) : JSON.stringify(from) === JSON.stringify(to);
+    return field && !same ? [{ key, label: field.label, from, to }] : [];
   });
 }
