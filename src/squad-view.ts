@@ -32,7 +32,7 @@ import { findCard, kanbanBoard, kanbanMove, kanbanPage, remainingSteps, type Kan
 import { memoryTextLimit } from './squad-memory';
 import { exploreCode, findRepositories, hasCodegraph } from './squad-codegraph';
 import { codexWindowsSandboxes, runWorker, sessionIdPattern } from './squad-codex';
-import { launch, terminalArguments, validCommand, workerSummary, type WorkerSettings } from './squad-worker';
+import { commandText, launch, readCommands, terminalArguments, workerSummary, type DroppedCommand, type WorkerSettings } from './squad-worker';
 import { git, validBranch, Worktrees, type MergeRequestMode } from './squad-worktree';
 import { mergeSkills, readSyncFolder, syncProfileSkills, writeSyncFolder } from './skill-sync';
 import { execCli, runCheck, writeChangelog } from './sdlc-check';
@@ -73,18 +73,83 @@ function workspaceFolder(): string | undefined {
 
 /** Extra allowed commands per repository, keyed by its path in the workspace or by its folder name. */
 function repositoryCommands(): Record<string, string[]> {
+  return Object.fromEntries(Object.entries(repositoryEntries()).map(([repo, entries]) => [repo, readCommands(entries).commands]));
+}
+
+function repositoryEntries(): Record<string, unknown[]> {
   const configured = squadSetting<Record<string, unknown>>('repositoryAllowedCommands', {});
   if (!configured || typeof configured !== 'object' || Array.isArray(configured)) return {};
   return Object.fromEntries(Object.entries(configured).flatMap(([repo, commands]) =>
-    Array.isArray(commands) && repo.trim() ? [[repo.trim().replace(/\/+$/, ''), commands.filter(validCommand)]] : []));
+    Array.isArray(commands) && repo.trim() ? [[repo.trim().replace(/\/+$/, '') || '.', commands]] : []));
 }
 
+/** The entries of the repository's own list in xdevAi.squad.repositoryAllowedCommands, by its path or folder name. */
+function ownEntries(repo: string | undefined): unknown[] {
+  if (!repo) return [];
+  const extra = repositoryEntries();
+  return extra[repo] ?? extra[repo.split('/').at(-1)!] ?? [];
+}
+
+/**
+ * The commands Implement and Tests workers may run in a repository: xdevAi.squad.workerAllowedCommands plus the
+ * repository's own list in repositoryAllowedCommands, which adds to it and replaces nothing.
+ */
 function commandsFor(repo: string | undefined): string[] {
-  const base = squadSetting<unknown[]>('workerAllowedCommands', []).filter(validCommand);
-  if (!repo) return base;
-  const extra = repositoryCommands();
-  const own = extra[repo] ?? extra[repo.split('/').at(-1)!] ?? [];
-  return [...new Set([...base, ...own])];
+  return [...new Set([...readCommands(squadSetting<unknown[]>('workerAllowedCommands', [])).commands, ...readCommands(ownEntries(repo)).commands])];
+}
+
+/** xdevAi.squad.commitTrailers, lines such as "Co-Authored-By: Name <mail>", and xdevAi.squad.commitConvention. */
+function commitOptions(): { trailers: string[]; convention?: string } {
+  const trailers = squadSetting<unknown[]>('commitTrailers', []);
+  const convention = squadSetting<unknown>('commitConvention', '');
+  return {
+    trailers: (Array.isArray(trailers) ? trailers : []).filter((item): item is string => typeof item === 'string' && /^[A-Za-z][\w-]*: \S/.test(item.trim()))
+      .map(item => item.trim().slice(0, 300)).slice(0, 10),
+    ...(typeof convention === 'string' && convention.trim() ? { convention: convention.trim().slice(0, 2_000) } : {})
+  };
+}
+
+/** The entries of both settings that workers do not get, each with its setting and the reason. */
+function droppedCommands(repo?: string): DroppedCommand[] {
+  const base = readCommands(squadSetting<unknown[]>('workerAllowedCommands', [])).dropped.map(item => ({ ...item, setting: 'workerAllowedCommands' }));
+  const lists = repo === undefined ? Object.entries(repositoryEntries()) : [[repo, ownEntries(repo)] as const];
+  return [...base, ...lists.flatMap(([name, entries]) => readCommands(entries).dropped
+    .map(item => ({ ...item, setting: `repositoryAllowedCommands["${name}"]` })))];
+}
+
+/**
+ * The entries of xdevAi.squad.worktreeSetupCommands for a repository: the list itself when the setting is a list, else
+ * the list keyed by the repository's path ('.' for the workspace folder) or folder name. Undefined repo: every list, by key.
+ */
+function setupEntries(): Record<string, unknown[]> {
+  const configured = squadSetting<unknown>('worktreeSetupCommands', []);
+  if (Array.isArray(configured)) return { '*': configured };
+  if (!configured || typeof configured !== 'object') return {};
+  return Object.fromEntries(Object.entries(configured as Record<string, unknown>).flatMap(([repo, commands]) =>
+    Array.isArray(commands) && repo.trim() ? [[repo.trim().replace(/\/+$/, '') || '.', commands]] : []));
+}
+
+function ownSetupEntries(repo: string): unknown[] {
+  const lists = setupEntries();
+  return lists['*'] ?? lists[repo] ?? lists[repo.split('/').at(-1)!] ?? [];
+}
+
+/** Commands that prepare a new worktree of a repository before its first worker. Nothing in an untrusted workspace. */
+function setupCommandsFor(repo: string): string[] {
+  if (!vscode.workspace.isTrusted) return [];
+  return readCommands(ownSetupEntries(repo)).commands.filter(command => command !== '*').slice(0, 12);
+}
+
+/** The setup entries that are not run, with the reason. */
+function droppedSetupCommands(): DroppedCommand[] {
+  return Object.entries(setupEntries()).flatMap(([name, entries]) => {
+    const setting = name === '*' ? 'worktreeSetupCommands' : `worktreeSetupCommands["${name}"]`;
+    const { dropped } = readCommands(entries);
+    return [
+      ...dropped.map(item => ({ ...item, setting })),
+      ...entries.includes('*') ? [{ entry: '*', reason: 'Not a command: list the commands that prepare a worktree, such as "cd api && uv sync".', setting }] : []
+    ];
+  });
 }
 
 /**
@@ -169,6 +234,7 @@ function workerSettings(role: Role, repo?: string): WorkerSettings {
     ...(sandbox ? { codexWindowsSandbox: sandbox } : {}),
     budgetUsd: Number.isFinite(budget) && budget >= 0 ? Math.min(budget, 50) : 1,
     allowedCommands: commandsFor(repo),
+    droppedCommands: droppedCommands(repo),
     timeoutMs: (Number.isFinite(minutes) ? Math.min(Math.max(minutes, 1), 120) : 20) * 60_000,
     mcp: workerMcp(mcpGrants(), role),
     ...workerEnv(role, repo)
@@ -195,7 +261,8 @@ function workerEnv(role: Role, repo?: string): Pick<WorkerSettings, 'env' | 'den
  */
 function verifyCommandsFor(repo?: string): string[] {
   if (!vscode.workspace.isTrusted) return [];
-  const configured = vscode.workspace.getConfiguration('xdevAi.sdlc').get<unknown[]>('verifyCommands', []).filter(validCommand);
+  const entries = vscode.workspace.getConfiguration('xdevAi.sdlc').get<unknown[]>('verifyCommands', []);
+  const configured = readCommands(entries).commands;
   const commands = configured.length ? configured : commandsFor(repo).filter(command => /\b(test|lint|build|check|typecheck|tsc|vet)\b/i.test(command));
   return [...new Set(commands.filter(command => command !== '*'))].slice(0, 12);
 }
@@ -365,6 +432,8 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       repositoryCommands,
       baseBranch: repo => baseBranchFor(repo),
       worktreeLinks: () => squadSetting<unknown[]>('worktreeLinks', ['node_modules']).filter((item): item is string => typeof item === 'string'),
+      setupCommands: setupCommandsFor,
+      commitOptions: commitOptions,
       prepare: async () => { await this.syncProfiles(); },
       repositories: () => this.repositories(),
       codeContext: async (request, signal) => {
@@ -496,7 +565,11 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
         const inspected = config.inspect(field.key);
         const scope = inspected?.workspaceFolderValue !== undefined || inspected?.workspaceValue !== undefined ? 'project'
           : inspected?.globalValue !== undefined ? 'user' : 'default';
-        return { ...field, value: config.get(field.key), scope };
+        const value = config.get(field.key);
+        // A list is edited as lines of text: a { cwd, command } entry shows as "cd cwd && command", which means the same.
+        const shown = field.type === 'list' && Array.isArray(value)
+          ? value.map(item => typeof item === 'string' ? item : commandText(item) ?? JSON.stringify(item)) : value;
+        return { ...field, value: shown, scope };
       })
     };
   }
@@ -532,7 +605,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     const grants = mcpGrants();
     const projectServers = folder && vscode.workspace.isTrusted ? Object.keys(readProjectMcp(folder)).filter(name => name !== mcpServerName) : [];
     const keys = ['baseBranch', 'mergeRequests', 'mergeRequestTarget', 'workerBudgetUsd', 'workerTimeoutMinutes', 'workerAllowedCommands',
-      'repositoryAllowedCommands', 'worktreeLinks', 'codegraph', 'mcpServers', 'cleanupAfterDays', 'minFreeDiskGb', 'workerEnvFiles', 'deployTargets', 'repositoryBaseBranches'];
+      'repositoryAllowedCommands', 'worktreeLinks', 'worktreeSetupCommands', 'commitTrailers', 'commitConvention', 'codegraph', 'mcpServers', 'cleanupAfterDays', 'minFreeDiskGb', 'workerEnvFiles', 'deployTargets', 'repositoryBaseBranches'];
     const free = await freeBytes(this.worktreeRoot).catch(() => undefined);
     return {
       name: vscode.workspace.name ?? (folder ? basename(folder) : ''),
@@ -548,6 +621,10 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
         timeoutMinutes: Math.round(workerSettings('Implement').timeoutMs / 60_000),
         allowedCommands: commandsFor(undefined),
         repositoryCommands: repositoryCommands(),
+        // Entries left out of the lists above, with the setting each is in and why.
+        droppedCommands: [...droppedCommands(), ...droppedSetupCommands()],
+        setupCommands: Object.fromEntries(Object.entries(setupEntries()).map(([repo, entries]) => [repo, readCommands(entries).commands.filter(command => command !== '*')])),
+        commit: commitOptions(),
         worktreeLinks: squadSetting<unknown[]>('worktreeLinks', ['node_modules']).filter(item => typeof item === 'string'),
         codegraph: squadSetting('codegraph', true),
         cleanupAfterDays: cleanupDays(),

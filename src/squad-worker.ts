@@ -21,6 +21,8 @@ export interface WorkerReport {
   memory: string[];
   /** Documents for the project's shared artifacts; checked when they are saved. */
   artifacts: Record<string, unknown>[];
+  /** The commit message an Implement worker wrote for its change, without trailers. */
+  commitMessage?: string;
 }
 
 export interface WorkerResult extends WorkerReport {
@@ -70,6 +72,8 @@ export interface WorkerSettings {
   model?: string;
   budgetUsd: number;
   allowedCommands: readonly string[];
+  /** Entries of the allowed-commands settings that were left out, and why. Shown to the user, never to workers. */
+  droppedCommands?: readonly DroppedCommand[];
   timeoutMs: number;
   /** Lets workers query a CodeGraph index with `codegraph explore|node|query`. */
   codegraph?: boolean;
@@ -140,6 +144,10 @@ const reportSchema = {
     question: { type: 'string', description: 'Only with status "blocked": the one question whose answer lets you continue. The answer comes back into this session.' },
     files_changed: { type: 'array', items: { type: 'string' } },
     tests: { type: 'string', description: 'Commands run and their outcome, or empty.' },
+    commit_message: {
+      type: 'string',
+      description: 'Only when you changed files: the commit message for your change. Follow commit_convention when the task gives one, else the convention in CLAUDE.md, CONTRIBUTING or "git log". A subject line of at most 72 characters, a blank line, then a body when the change needs one. No trailers such as Co-Authored-By: Squad adds them.'
+    },
     memory: {
       type: 'array', maxItems: 5, items: { type: 'string' },
       description: 'Durable facts teammates need later (conventions, decisions, pitfalls). Empty if none.'
@@ -226,7 +234,9 @@ export function workerTools(
     return { tools: [...readTools, 'Bash'], allowed: reads };
   }
   // "*" lets Implement and Tests run any shell command without asking.
-  const commands = allowedCommands.includes('*') ? ['Bash'] : allowedCommands.map(command => `Bash(${command}:*)`);
+  // Claude Code checks each part of `cd api && uv run pytest` on its own and lets `cd` into a folder of the working
+  // directory pass, so a command for a folder is allowed by the rule for the command itself.
+  const commands = allowedCommands.includes('*') ? ['Bash'] : [...new Set(allowedCommands.map(command => `Bash(${splitCommand(command).command}:*)`))];
   return {
     tools: [...readTools, 'Edit', 'Write', 'Bash'],
     allowed: [...reads, editHere, ...commands]
@@ -252,8 +262,87 @@ export function workerModel(input: unknown): string | undefined {
   return /^[\w.:[\]-]{1,80}$/.test(model) ? model : undefined;
 }
 
+const plainCommand = /^[\w./@:+=-]+(?: [\w./@:+=-]+)*$/;
+/** A command that runs in a folder of the repository: `cd api && python -m uv run pytest`. */
+const folderCommand = /^cd (\S+) && (.+)$/;
+
+/** A folder inside the repository, written with forward slashes: api, packages/web. */
+function validFolder(folder: string): boolean {
+  return /^[\w.@+-]+(?:\/[\w.@+-]+)*$/.test(folder) && !folder.split('/').some(part => part === '..' || part === '.');
+}
+
+/**
+ * Why an entry of an allowed-commands setting cannot be used, or nothing when it can. An entry is a command prefix
+ * such as `npm test`, `{ "cwd": "api", "command": "uv run pytest" }`, or the same as `cd api && uv run pytest`.
+ */
+export function commandProblem(entry: unknown): string | undefined {
+  if (entry === '*') return undefined;
+  if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+    const { cwd, command, ...rest } = entry as Record<string, unknown>;
+    if (Object.keys(rest).length) return `Unknown field ${Object.keys(rest)[0]}: an entry has "command" and optionally "cwd".`;
+    if (typeof command !== 'string' || !command.trim()) return 'The entry has no "command".';
+    if (cwd !== undefined && typeof cwd !== 'string') return '"cwd" must be a folder name such as "api".';
+    const folder = typeof cwd === 'string' ? cwd.trim().replace(/\/+$/, '') : '';
+    return folder && folder !== '.' ? commandProblem(`cd ${folder} && ${command.trim()}`) : commandProblem(command.trim());
+  }
+  if (typeof entry !== 'string') return 'Not a command: write it as text, or as { "cwd": "api", "command": "..." }.';
+  if (!entry.trim()) return 'The command is empty.';
+  if (entry.length > 160) return 'The command is longer than 160 characters.';
+  const folder = folderCommand.exec(entry);
+  if (folder) {
+    if (!validFolder(folder[1])) return `"${folder[1]}" is not a folder inside the repository: use a relative path with forward slashes and no "..".`;
+    if (folderCommand.test(folder[2])) return 'Only one "cd FOLDER &&" can start a command.';
+    if (folder[2] === '*') return '"*" allows every command everywhere; it cannot be limited to a folder.';
+    return commandProblem(folder[2]);
+  }
+  if (/^& |\$env:|\$\(|^\$/.test(entry)) return 'PowerShell syntax: workers run commands in bash. Write the program and its arguments, such as python -m uv run pytest.';
+  if (/^cd( |$)/.test(entry) || /&&|\|\||[;|&<>]/.test(entry)) {
+    return 'Pipes, redirects, and chained commands are not allowed. For a command in a folder, write { "cwd": "api", "command": "..." } or "cd api && ...".';
+  }
+  if (/\\/.test(entry)) return 'Use forward slashes in paths.';
+  if (/["'`]/.test(entry)) return 'Quotes are not allowed: write a path without spaces, or put the program on PATH.';
+  if (!plainCommand.test(entry)) return 'Only letters, digits, spaces between words, and . / @ : + = - are allowed.';
+  return undefined;
+}
+
+/** The text of a usable allowed-commands entry: an object becomes `cd FOLDER && COMMAND`. */
+export function commandText(entry: unknown): string | undefined {
+  if (commandProblem(entry)) return undefined;
+  if (typeof entry === 'string') return entry;
+  const { cwd, command } = entry as { cwd?: string; command: string };
+  const folder = (cwd ?? '').trim().replace(/\/+$/, '');
+  return folder && folder !== '.' ? `cd ${folder} && ${command.trim()}` : command.trim();
+}
+
+/** The folder a command runs in, relative to the repository, and the command itself. */
+export function splitCommand(command: string): { cwd?: string; command: string } {
+  const folder = folderCommand.exec(command);
+  return folder ? { cwd: folder[1], command: folder[2] } : { command };
+}
+
+/** An entry of an allowed-commands setting that workers do not get. */
+export interface DroppedCommand {
+  entry: string;
+  reason: string;
+  /** The setting it is in, such as workerAllowedCommands. */
+  setting?: string;
+}
+
+/** The usable commands of an allowed-commands setting, and each entry that was left out with the reason. */
+export function readCommands(entries: unknown): { commands: string[]; dropped: DroppedCommand[] } {
+  const list = Array.isArray(entries) ? entries : [];
+  const commands: string[] = [];
+  const dropped: DroppedCommand[] = [];
+  for (const entry of list) {
+    const text = commandText(entry);
+    if (text !== undefined) commands.push(text);
+    else dropped.push({ entry: (typeof entry === 'string' ? entry : JSON.stringify(entry) ?? String(entry)).slice(0, 200), reason: commandProblem(entry)! });
+  }
+  return { commands: [...new Set(commands)], dropped };
+}
+
 export function validCommand(command: unknown): command is string {
-  return command === '*' || typeof command === 'string' && /^[\w./@:+=-]+(?: [\w./@:+=-]+)*$/.test(command) && command.length <= 120;
+  return typeof command === 'string' && !commandProblem(command);
 }
 
 /** The MCP servers a run starts: none for AI gates, which judge the work only from what they are given. */
@@ -459,6 +548,36 @@ function deniedTools(value: unknown): string[] {
   }))].slice(0, 10);
 }
 
+/**
+ * A commit message as a worker wrote it: control characters other than line breaks and tabs are removed, lines lose
+ * trailing spaces, the subject is at most 100 characters and the whole message at most 4000. Undefined when the
+ * subject is empty.
+ */
+export function cleanCommitMessage(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const lines = value.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')
+    .split('\n').map(line => line.trimEnd());
+  while (lines.length && !lines[0].trim()) lines.shift();
+  const subject = (lines.shift() ?? '').trim().slice(0, 100);
+  if (!subject) return undefined;
+  const body = lines.join('\n').trim();
+  return (body ? `${subject}\n\n${body}` : subject).slice(0, 4_000).trimEnd();
+}
+
+const trailerLine = /^[A-Za-z][\w-]*: \S/;
+
+/** Trailers such as "Co-Authored-By: Name <mail>" put after a commit message, each once. */
+export function withTrailers(message: string, trailers: readonly string[]): string {
+  const text = message.trimEnd();
+  const present = new Set(text.split('\n').map(line => line.trim().toLowerCase()));
+  const added = [...new Set(trailers.map(line => line.trim()).filter(line => trailerLine.test(line)))]
+    .filter(line => !present.has(line.toLowerCase()));
+  if (!added.length) return text;
+  const paragraphs = text.split(/\n\s*\n/);
+  const endsInTrailers = paragraphs.length > 1 && paragraphs[paragraphs.length - 1].split('\n').every(line => trailerLine.test(line.trim()));
+  return `${text}${endsInTrailers ? '\n' : '\n\n'}${added.join('\n')}`;
+}
+
 export function parseWorkerOutput(stdout: string): WorkerResult {
   const message = readResult(stdout);
   const error = failure(message);
@@ -468,12 +587,14 @@ export function parseWorkerOutput(stdout: string): WorkerResult {
   const summary = typeof report.summary === 'string' ? report.summary.trim().slice(0, summaryLimit) : '';
   if (!status || !summary) throw new Error('The worker did not return a structured report.');
   const question = status === 'blocked' && typeof report.question === 'string' ? report.question.trim().slice(0, 1_000) : '';
+  const commitMessage = cleanCommitMessage(report.commit_message);
   return {
     status,
     summary,
     ...(question ? { question } : {}),
     filesChanged: strings(report.files_changed, 300, 100),
     tests: typeof report.tests === 'string' ? report.tests.trim().slice(0, 1_000) : '',
+    ...(commitMessage ? { commitMessage } : {}),
     memory: strings(report.memory, memoryNoteLimit, 5),
     artifacts: Array.isArray(report.artifacts)
       ? report.artifacts.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object' && !Array.isArray(item)).slice(0, 3) : [],

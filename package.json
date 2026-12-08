@@ -942,19 +942,59 @@
         "xdevAi.squad.workerAllowedCommands": {
           "type": "array",
           "items": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cwd": {
+                    "type": "string",
+                    "description": "Folder of the repository the command runs in, such as api."
+                  },
+                  "command": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false
+              }
+            ]
           },
           "default": [
             "npm test",
             "npm run build",
             "npm run lint"
           ],
-          "markdownDescription": "Command prefixes that headless Claude Code workers (Implement and Tests) may run without asking, for example `npm test` or `dotnet test`. Other shell commands are denied and reported in the chat. Read-only git commands are always allowed. Use `\"*\"` to let them run any shell command without asking."
+          "markdownDescription": "Command prefixes that headless Claude Code workers (Implement and Tests) may run without asking, for example `npm test` or `dotnet test`. Other shell commands are denied and reported in the chat. Read-only git commands are always allowed. For a folder of a monorepo, write `{ \"cwd\": \"api\", \"command\": \"python -m uv run pytest\" }` or `\"cd api && python -m uv run pytest\"`. Entries with pipes, redirects, quotes, backslashes, or PowerShell syntax are left out; **Squad → Project** and the MCP plan tools (`effectiveAllowedCommands`, `droppedCommands`) show what was left out and why. Use `\"*\"` to let them run any shell command without asking."
         },
         "xdevAi.sdlc.verifyCommands": {
           "type": "array",
           "items": {
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cwd": {
+                    "type": "string",
+                    "description": "Folder of the repository the command runs in, such as api."
+                  },
+                  "command": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false
+              }
+            ]
           },
           "default": [],
           "markdownDescription": "Commands the SDLC **Verify** stage runs in each worktree of the workflow's runs, for example `npm test`, `npm run lint`, `npm run build`. Every command must exit with 0 to approve Verify without an override. When empty, Verify uses the commands from `#xdevAi.squad.workerAllowedCommands#` that look like checks (test, lint, build, typecheck). Runs only in a trusted workspace."
@@ -1044,11 +1084,31 @@
           "additionalProperties": {
             "type": "array",
             "items": {
-              "type": "string"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "cwd": {
+                      "type": "string",
+                      "description": "Folder of the repository the command runs in, such as api."
+                    },
+                    "command": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "command"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
             }
           },
           "default": {},
-          "markdownDescription": "Extra command prefixes per repository, added to `xdevAi.squad.workerAllowedCommands` for steps in that repository. Key by the repository's path in the workspace or by its folder name, for example `{ \"services/billing-api\": [\"dotnet build\", \"dotnet test\"], \"web-portal\": [\"npx vitest run\", \"npx tsc\"] }`."
+          "markdownDescription": "Extra command prefixes per repository, added to `xdevAi.squad.workerAllowedCommands` for steps in that repository: the two lists are merged, and neither replaces the other. Key by the repository's path in the workspace or by its folder name, for example `{ \"services/billing-api\": [\"dotnet build\", \"dotnet test\"], \"web-portal\": [\"npx vitest run\", \"npx tsc\"] }`."
         },
         "xdevAi.squad.mergeRequests": {
           "type": "string",
@@ -1087,6 +1147,29 @@
             "node_modules"
           ],
           "markdownDescription": "Paths, relative to a repository, linked from your checkout into each new Squad worktree so builds and tests work without reinstalling, for example `node_modules` or `packages/ui-component/node_modules`. Submodules are initialized in every new worktree. Workers share these folders with your checkout, so keep install commands out of the allowed commands."
+        },
+        "xdevAi.squad.worktreeSetupCommands": {
+          "type": [
+            "array",
+            "object"
+          ],
+          "default": [],
+          "markdownDescription": "Commands that prepare each new Squad worktree, run once before its first worker, for example `[{ \"cwd\": \"api\", \"command\": \"python -m uv sync\" }, { \"cwd\": \"web\", \"command\": \"npm ci\" }]`. A list applies to every repository; an object lists them per repository, keyed like `#xdevAi.squad.repositoryAllowedCommands#`. They run in the worktree with the project's `.env` variables, one after another; a command that fails stops the step with its exit code and output, and the next run of the step runs the commands that have not passed. Use this, not `#xdevAi.squad.worktreeLinks#`, for a Python virtual environment: a linked `.venv` imports your checkout's code. Runs only in a trusted workspace."
+        },
+        "xdevAi.squad.commitTrailers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z][\\w-]*: \\S"
+          },
+          "default": [],
+          "markdownDescription": "Trailer lines added once at the end of every commit Squad makes for a run, for example `[\"Co-Authored-By: Claude <noreply@anthropic.com>\"]`. A line the message already has is not added again."
+        },
+        "xdevAi.squad.commitConvention": {
+          "type": "string",
+          "default": "",
+          "editPresentationMarkdown": "multilineText",
+          "markdownDescription": "How Implement workers write the commit message of their change, for example `Conventional Commits: type(scope): subject`. Empty: workers follow the project's CLAUDE.md, CONTRIBUTING or `git log`. Squad commits a run with the message of its last Implement step in that repository, followed by `#xdevAi.squad.commitTrailers#`; without one, it uses the run's request."
         },
         "xdevAi.squad.mergeRequestTarget": {
           "type": "string",
@@ -1238,7 +1321,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/bundle-mcp.cjs",
     "test": "npm run build && node --test",
-    "test:host": "npm run build && node e2e/run.cjs && node e2e/run.cjs busy && node e2e/run.cjs sdlc",
+    "test:host": "npm run build && node e2e/run.cjs && node e2e/run.cjs commands && node e2e/run.cjs busy && node e2e/run.cjs sdlc",
     "vscode:prepublish": "npm run build",
     "prepack": "npm run build",
     "package": "vsce package --no-dependencies"

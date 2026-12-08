@@ -9,6 +9,11 @@ exports.run = async () => {
   const account = process.env.XDEV_E2E_ACCOUNT;
   const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   const { step, finish } = steps();
+  // `node e2e/run.cjs commands` runs the setup steps, then only the worker-commands steps, in a project of its own:
+  // Squad keeps 10 runs, and the other Squad steps fill them.
+  const part = process.env.XDEV_E2E_PART === 'commands' ? 'commands' : 'main';
+  const mainStep = (name, run) => part === 'main' ? step(name, run) : undefined;
+  const commandsStep = (name, run) => part === 'commands' ? step(name, run) : undefined;
   const config = () => vscode.workspace.getConfiguration('xdevAi.mcp');
   const levels = () => Object.fromEntries(['accountControl', 'squadControl', 'confirmIn', 'autoStart', 'port'].map(key => [key, config().get(key)]));
   const setting = async (key, value) => {
@@ -155,7 +160,7 @@ exports.run = async () => {
     }
   });
 
-  await step('the client leads Squad: a plan for an account with a model, approval, a real git worktree, finish', async () => {
+  await mainStep('the client leads Squad: a plan for an account with a model, approval, a real git worktree, finish', async () => {
     const { client: session, call } = await client();
     try {
       const { plan } = await call('xdev_squad_submit_plan', {
@@ -173,7 +178,7 @@ exports.run = async () => {
     }
   });
 
-  await step('a parallel plan becomes one run per task, and their steps work at the same time, each committing to its own branch', async () => {
+  await mainStep('a parallel plan becomes one run per task, and their steps work at the same time, each committing to its own branch', async () => {
     const { client: session, call } = await client();
     try {
       const { plan } = await call('xdev_squad_submit_plan', {
@@ -207,7 +212,7 @@ exports.run = async () => {
     }
   });
 
-  await step('the finished parallel runs combine into one run on a new branch', async () => {
+  await mainStep('the finished parallel runs combine into one run on a new branch', async () => {
     if (parallelRuns.length !== 2) throw new Error('the parallel runs of the step before are missing');
     const { client: session, call } = await client();
     try {
@@ -225,7 +230,7 @@ exports.run = async () => {
     }
   });
 
-  await step('a run left out of a combined run is merged by a worker that resolves the conflict', async () => {
+  await mainStep('a run left out of a combined run is merged by a worker that resolves the conflict', async () => {
     const { client: session, call } = await client();
     try {
       const { plan } = await call('xdev_squad_submit_plan', {
@@ -258,7 +263,7 @@ exports.run = async () => {
     }
   });
 
-  await step('a blocked worker asks a question, and the answer continues its session', async () => {
+  await mainStep('a blocked worker asks a question, and the answer continues its session', async () => {
     const { client: session, call } = await client();
     try {
       const { plan } = await call('xdev_squad_submit_plan', {
@@ -280,7 +285,7 @@ exports.run = async () => {
     }
   });
 
-  await step('an account at its usage limit hands its step to another account when the setting says "switch"', async () => {
+  await mainStep('an account at its usage limit hands its step to another account when the setting says "switch"', async () => {
     const squadConfig = () => vscode.workspace.getConfiguration('xdevAi.squad');
     const { client: session, call } = await client();
     const submit = async file => {
@@ -311,7 +316,141 @@ exports.run = async () => {
     }
   });
 
-  await step('a client shares artifacts, and the Memory & Artifacts tab opens', async () => {
+  // What each headless run of the stand-in worker was given: arguments, folder, prompt, and whether api/ was set up.
+  const workerRuns = file => (existsSync(process.env.XDEV_E2E_WORKER_LOG) ? readFileSync(process.env.XDEV_E2E_WORKER_LOG, 'utf8') : '')
+    .split('\n').filter(Boolean).map(line => JSON.parse(line)).filter(entry => String(entry.prompt?.task ?? '').includes(file));
+  const squadConfig = () => vscode.workspace.getConfiguration('xdevAi.squad');
+  const squadSettings = async values => {
+    for (const [key, value] of Object.entries(values)) await squadConfig().update(key, value, vscode.ConfigurationTarget.Global);
+  };
+  const samePath = (a, b) => require('node:path').resolve(a).toLowerCase() === require('node:path').resolve(b).toLowerCase();
+  let monorepoRun;
+
+  await commandsStep('folder commands reach the worker, dropped entries are named, the worktree is set up first, and the commit has the worker\'s message and the trailers', async () => {
+    await squadSettings({
+      workerAllowedCommands: [{ cwd: 'api', command: 'node check.cjs' }, 'cd api && node setup.cjs', 'npm test | tee log', 'C:\\tools\\python.exe -m pytest'],
+      worktreeSetupCommands: [{ cwd: 'api', command: 'node setup.cjs' }],
+      commitConvention: 'Conventional Commits', commitTrailers: ['Co-Authored-By: E2E Bot <e2e@example.invalid>']
+    });
+    const { client: session, call } = await client();
+    try {
+      const wanted = ['cd api && node check.cjs', 'cd api && node setup.cjs'];
+      const effective = (where, list) => {
+        if (!Array.isArray(list) || wanted.some(command => !list.includes(command))) throw new Error(`${where}: effectiveAllowedCommands is ${JSON.stringify(list)}`);
+        if (list.some(command => /tee|python/.test(command))) throw new Error(`${where}: a dropped entry is listed: ${JSON.stringify(list)}`);
+      };
+      const dropped = (where, list) => {
+        const reason = entry => list?.find(item => item.entry === entry)?.reason ?? '';
+        if (!/Pipes/.test(reason('npm test | tee log')) || !/forward slashes/.test(reason('C:\\tools\\python.exe -m pytest'))) {
+          throw new Error(`${where}: droppedCommands is ${JSON.stringify(list)}`);
+        }
+      };
+      const { plan } = await call('xdev_squad_submit_plan', {
+        request: 'Trial: a change in a monorepo', summary: 'One task with folder commands',
+        tasks: [{ role: 'Implement', brief: 'Create MONO.md.', account }]
+      });
+      effective('submit_plan', plan.tasks[0].effectiveAllowedCommands);
+      dropped('submit_plan', plan.droppedCommands);
+      const { run } = await within(call('xdev_squad_approve_plan', { planId: plan.id }), 60_000, 'Approving the plan');
+      effective('approve_plan', run.steps[0].effectiveAllowedCommands);
+      dropped('approve_plan', run.droppedCommands);
+      const read = await call('xdev_squad_run', { runId: run.id });
+      effective('xdev_squad_run', read.steps[0].effectiveAllowedCommands);
+      monorepoRun = run.id;
+
+      const state = await within(call('xdev_squad_run_step', { runId: run.id, waitSeconds: 60 }), 70_000, 'The step');
+      if (state.run.steps[0].status !== 'done') throw new Error(`the step did not finish: ${JSON.stringify(state.run.steps[0])}`);
+      const closed = state.run.status === 'active'
+        ? (await within(call('xdev_squad_finish_run', { runId: run.id }), 60_000, 'Finishing the run')).run : state.run;
+      const tree = closed.repositories[0];
+
+      // What the worker received.
+      const [received] = workerRuns('MONO.md');
+      if (!received) throw new Error('the worker did not run');
+      const rules = received.argv[received.argv.indexOf('--allowedTools') + 1] ?? '';
+      if (!rules.split(',').includes('Bash(node check.cjs:*)') || /cd api/.test(rules)) throw new Error(`--allowedTools is ${rules}`);
+      for (const command of wanted) if (!received.prompt.allowed_commands?.includes(command)) throw new Error(`allowed_commands is ${JSON.stringify(received.prompt.allowed_commands)}`);
+      if (received.prompt.allowed_commands.some(command => /tee|python/.test(command))) throw new Error(`a dropped entry reached the worker: ${JSON.stringify(received.prompt.allowed_commands)}`);
+      if (received.prompt.commit_convention !== 'Conventional Commits') throw new Error(`commit_convention is ${received.prompt.commit_convention}`);
+      if (!samePath(received.cwd, tree.worktree)) throw new Error(`the worker ran in ${received.cwd}, not ${tree.worktree}`);
+      if (!received.setupRan) throw new Error('the worker started before the worktree setup ran');
+
+      const setup = tree.setup;
+      if (!setup?.done || setup.commands[0]?.exitCode !== 0 || !/set up in .*api/.test(setup.commands[0].output)) throw new Error(`setup is ${JSON.stringify(setup)}`);
+      const message = require('node:child_process').execFileSync('git', ['log', '-1', '--format=%B', tree.commit], { cwd: tree.worktree, encoding: 'utf8' }).trim();
+      const expected = 'docs: add MONO.md\n\nWritten per: Conventional Commits\n\nCo-Authored-By: E2E Bot <e2e@example.invalid>';
+      if (message !== expected) throw new Error(`the commit message is ${JSON.stringify(message)}`);
+      return `${rules.split(',').filter(rule => rule.startsWith('Bash(node')).join(', ')}; commit "${message.split('\n')[0]}"`;
+    } finally {
+      await squadSettings({ workerAllowedCommands: undefined, commitConvention: undefined, commitTrailers: undefined });
+      await session.close();
+    }
+  });
+
+  await commandsStep('xdev_squad_verify runs each check in its folder of the worktree and returns exit codes and output', async () => {
+    if (!monorepoRun) throw new Error('the run of the step before is missing');
+    const sdlc = vscode.workspace.getConfiguration('xdevAi.sdlc');
+    await sdlc.update('verifyCommands', [{ cwd: 'api', command: 'node check.cjs' }, { cwd: 'api', command: 'node broken.cjs' }], vscode.ConfigurationTarget.Global);
+    const { client: session, call } = await client();
+    try {
+      const result = await within(call('xdev_squad_verify', { runId: monorepoRun, waitSeconds: 60 }), 70_000, 'The checks');
+      if (!result.finished || result.passed !== false) throw new Error(JSON.stringify(result));
+      const [ok, broken] = result.checks;
+      if (ok?.exitCode !== 0 || !/checked in .*api\s*$/m.test(ok.output)) throw new Error(`the first check: ${JSON.stringify(ok)}`);
+      if (broken?.exitCode !== 3 || !/the setup is broken/.test(broken.output)) throw new Error(`the second check: ${JSON.stringify(broken)}`);
+      return result.checks.map(check => `${check.command} → ${check.exitCode}`).join('; ');
+    } finally {
+      await sdlc.update('verifyCommands', undefined, vscode.ConfigurationTarget.Global);
+      await session.close();
+    }
+  });
+
+  await commandsStep('a failing worktree setup stops the step before the worker, and running the step again sets it up', async () => {
+    await squadSettings({ worktreeSetupCommands: [{ cwd: 'api', command: 'node broken.cjs' }] });
+    const { client: session, call } = await client();
+    try {
+      const { plan } = await call('xdev_squad_submit_plan', {
+        request: 'Trial: a worktree that cannot be set up', summary: 'One task', tasks: [{ role: 'Implement', brief: 'Create SETUP.md.', account }]
+      });
+      const { run } = await within(call('xdev_squad_approve_plan', { planId: plan.id }), 60_000, 'Approving the plan');
+      const failed = (await within(call('xdev_squad_run_step', { runId: run.id, waitSeconds: 60 }), 70_000, 'The step')).run;
+      const summary = failed.steps[0].summary ?? '';
+      if (failed.steps[0].status !== 'failed' || !/Worktree setup failed: "cd api && node broken\.cjs" exited with 3\..*the setup is broken/.test(summary)) {
+        throw new Error(`the step did not stop on the setup: ${JSON.stringify(failed.steps[0])}`);
+      }
+      if (workerRuns('SETUP.md').length) throw new Error('the worker ran although the setup failed');
+
+      await squadSettings({ worktreeSetupCommands: [{ cwd: 'api', command: 'node setup.cjs' }] });
+      const done = (await within(call('xdev_squad_run_step', { runId: run.id, waitSeconds: 60 }), 70_000, 'The step again')).run;
+      if (done.steps[0].status !== 'done') throw new Error(`the step did not finish: ${JSON.stringify(done.steps[0])}`);
+      const received = workerRuns('SETUP.md');
+      if (received.length !== 1 || !received[0].setupRan) throw new Error(`the worker runs: ${JSON.stringify(received.map(entry => entry.setupRan))}`);
+      if (done.status === 'active') await within(call('xdev_squad_finish_run', { runId: run.id }), 60_000, 'Finishing the run');
+      return summary.slice(0, 120);
+    } finally {
+      await squadSettings({ worktreeSetupCommands: undefined });
+      await session.close();
+    }
+  });
+
+  await commandsStep('xdev_squad_wait takes waitSeconds, and a wrong argument is named with the valid ones', async () => {
+    if (!monorepoRun) throw new Error('the run of the earlier step is missing');
+    const { client: session, call } = await client();
+    try {
+      const state = await within(call('xdev_squad_wait', { runId: monorepoRun, waitSeconds: 1 }), 10_000, 'xdev_squad_wait');
+      if (state.run?.id !== monorepoRun) throw new Error(JSON.stringify(state).slice(0, 300));
+      const refused = async args => call('xdev_squad_wait', args).then(result => `accepted: ${JSON.stringify(result).slice(0, 200)}`, error => error.message);
+      const unknown = await refused({ runId: monorepoRun, waitSecs: 1 });
+      if (!/xdev_squad_wait does not take the argument "waitSecs"\. Valid arguments: .*waitSeconds/.test(unknown)) throw new Error(unknown);
+      const both = await refused({ runId: monorepoRun, waitSeconds: 1, seconds: 5 });
+      if (!/Give only waitSeconds/.test(both)) throw new Error(both);
+      return unknown;
+    } finally {
+      await session.close();
+    }
+  });
+
+  await mainStep('a client shares artifacts, and the Memory & Artifacts tab opens', async () => {
     const { client: session, call } = await client();
     try {
       await call('xdev_artifact_save', {
@@ -329,12 +468,12 @@ exports.run = async () => {
     }
   });
 
-  await step('the MCP tab opens', async () => {
+  await mainStep('the MCP tab opens', async () => {
     await vscode.commands.executeCommand('xdevAi.squad.mcp');
     await sleep(1_500);
   });
 
-  await step('lowering Squad control restarts the server with fewer tools on the same address', async () => {
+  await mainStep('lowering Squad control restarts the server with fewer tools on the same address', async () => {
     await setting('squadControl', 'read');
     const { client: session } = await client();
     try {
@@ -364,7 +503,7 @@ exports.run = async () => {
   const remoteArgs = join(folder, '.fake-claude-remote.json');
   let review;
 
-  await step('the remote review refuses to start while a permission rule approves xDev AI requests without asking', async () => {
+  await mainStep('the remote review refuses to start while a permission rule approves xDev AI requests without asking', async () => {
     const local = join(folder, '.claude', 'settings.local.json');
     mkdirSync(join(folder, '.claude'), { recursive: true });
     writeFileSync(local, JSON.stringify({ permissions: { allow: ['Bash(npm test)', 'mcp__xdev_ai'] } }));
@@ -380,7 +519,7 @@ exports.run = async () => {
     }
   });
 
-  await step('the remote review sets up MCP and opens Claude Code with Remote Control in the asking mode', async () => {
+  await mainStep('the remote review sets up MCP and opens Claude Code with Remote Control in the asking mode', async () => {
     const dialogs = reviewDialogs();
     try {
       const opened = new Promise(resolve => {
@@ -406,7 +545,7 @@ exports.run = async () => {
     }
   });
 
-  await step('starting the review again offers the open session instead of a second one', async () => {
+  await mainStep('starting the review again offers the open session instead of a second one', async () => {
     const dialogs = reviewDialogs();
     let second = false;
     const listener = vscode.window.onDidOpenTerminal(() => { second = true; });

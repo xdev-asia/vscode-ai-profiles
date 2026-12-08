@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Commands in a folder.** An allowed command can name its folder: `{ "cwd": "api", "command": "python -m uv run pytest" }` or `"cd api && python -m uv run pytest"`. The worker gets the `cd` form, and Claude Code's permission rule covers the command part.
+- **What each worker gets.** Every task of `xdev_squad_submit_plan` and `xdev_squad_approve_plan`, and every step of `xdev_squad_run`, carries `effectiveAllowedCommands` and `droppedCommands` (the entry, its setting, and why it was left out). **Squad → Project** lists left-out entries under **Not given to workers** and shows that a repository's list adds to `workerAllowedCommands`.
+- **`xdevAi.squad.worktreeSetupCommands`.** Commands such as `uv sync` or `npm ci` run once in each new worktree before its first worker. The run shows their exit codes and output; a failing command fails the step and no worker starts.
+- **Commit messages.** Implement writes the commit message, following `xdevAi.squad.commitConvention` or the repository's own convention. `xdevAi.squad.commitTrailers` adds lines such as `Co-Authored-By:` to the commit of each run and the release commit. A commit message is no longer cut at 200 characters.
+- **`xdev_squad_verify`.** Runs the verify commands in every worktree of a run and returns each exit code and the end of its output.
+
+### Changed
+
+- **MCP arguments.** `xdev_squad_wait` takes `waitSeconds`, like the other tools; `seconds` still works. A tool refuses an unknown argument, naming it and listing the valid ones.
+
 ## 0.35.0 - 2026-12-08
 
 ### Added

@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { launch } from './squad-worker';
+import { launch, splitCommand } from './squad-worker';
 import { checkOutput, insertChangelog } from './workflow';
 
 export interface CheckResult {
@@ -26,8 +26,10 @@ export function runCheck(cwd: string, command: string, signal: AbortSignal, time
       output += chunk.toString('utf8');
       if (output.length > outputCap) output = output.slice(-outputCap);
     };
-    const child = spawn(command, {
-      cwd, shell: true, env: { ...env, CI: env.CI ?? '1', FORCE_COLOR: '0' },
+    // "cd api && pytest" runs pytest in api: the folder becomes the working directory, so cmd.exe and bash agree.
+    const folder = splitCommand(command);
+    const child = spawn(folder.command, {
+      cwd: folder.cwd ? join(cwd, folder.cwd) : cwd, shell: true, env: { ...env, CI: env.CI ?? '1', FORCE_COLOR: '0' },
       stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32'
     });
     const stop = () => {

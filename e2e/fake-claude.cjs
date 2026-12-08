@@ -5,11 +5,13 @@
 // - a prompt with "merge" resolves the open merge by keeping both sides of each conflicting file;
 // - a task with "Ask first" reports "blocked" with a question, and the answer creates ANSWER.md;
 // - a task with "No usage for ACCOUNT-FOLDER" ends as Claude Code does when that account has reached its usage
-//   limit; under any other account the rest of the task is done.
+//   limit; under any other account the rest of the task is done;
+// - a prompt with "commit_convention" gets a "commit_message" that quotes it.
+// With XDEV_E2E_WORKER_LOG set, each headless run adds its arguments, folder, and prompt to that file.
 // Without `-p` it is the interactive CLI: it prints a line and ends. With `--remote-control` it first writes its
 // arguments to .fake-claude-remote.json in its folder, so the suite can check what the session was started with.
 // `--help` prints the options xDev AI looks for.
-const { readFileSync, writeFileSync } = require('node:fs');
+const { appendFileSync, existsSync, readFileSync, writeFileSync } = require('node:fs');
 const { basename, join } = require('node:path');
 
 if (process.argv.includes('--help')) {
@@ -40,6 +42,13 @@ process.stdin.on('end', () => {
     // Not a worker prompt; report without a file.
   }
   const task = String(prompt.task ?? '');
+  // What this run was given, for the suite to check: the arguments, the folder, the prompt, and whether the
+  // worktree setup command had run in api/ before the worker started.
+  if (process.env.XDEV_E2E_WORKER_LOG) {
+    appendFileSync(process.env.XDEV_E2E_WORKER_LOG, `${JSON.stringify({
+      argv: process.argv.slice(2), cwd: process.cwd(), prompt, setupRan: existsSync(join(process.cwd(), 'api', '.setup-ran'))
+    })}\n`);
+  }
   const emit = line => console.log(JSON.stringify(line));
   const report = (output, delay) => setTimeout(() => emit({
     type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0, num_turns: 1, session_id: `fake-${process.pid}`,
@@ -83,5 +92,7 @@ process.stdin.on('end', () => {
   const file = /Create ([\w.-]+\.md)/.exec(task)?.[1];
   if (file) create(file, file);
   const summary = `${file ? `Created ${file}.` : 'Nothing to do.'}${prompt.taken_over ? ' Took the task over.' : ''}`;
-  report({ status: 'done', summary, files_changed: file ? [file] : [] }, Number(process.env.XDEV_E2E_WORK_MS ?? 3_000));
+  // With a commit convention in the prompt, the change gets a commit message in it.
+  const commit = file && prompt.commit_convention ? { commit_message: `docs: add ${file}\n\nWritten per: ${prompt.commit_convention}` } : {};
+  report({ status: 'done', summary, files_changed: file ? [file] : [], ...commit }, Number(process.env.XDEV_E2E_WORK_MS ?? 3_000));
 });
