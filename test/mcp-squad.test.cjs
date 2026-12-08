@@ -89,7 +89,7 @@ test('an MCP client leads Squad: it hands tasks to accounts, runs the steps, and
   const names = () => xdevMcpTools(chat, accounts, list, host).map(tool => tool.name).filter(name => name.startsWith('xdev_squad'));
   assert.deepEqual(names(), []);
   squadLevel = 'read';
-  assert.deepEqual(names(), ['xdev_squad_status', 'xdev_squad_run', 'xdev_squad_team_requests', 'xdev_squad_wait', 'xdev_squad_session', 'xdev_squad_chats']);
+  assert.deepEqual(names(), ['xdev_squad_status', 'xdev_squad_run', 'xdev_squad_team_requests', 'xdev_squad_team_board', 'xdev_squad_wait', 'xdev_squad_session', 'xdev_squad_chats']);
   squadLevel = 'run';
   const call = caller(xdevMcpTools(chat, accounts, list, host));
 
@@ -546,7 +546,191 @@ test('chats, memory, skills, roles, terminal steps, and Notion are led through M
   assert.ok(dialogs.every(dialog => dialog.label));
 });
 
-test('the workflow is reset through MCP only after the user\'s yes', { timeout: 20_000 }, async t => {
+test('the team board is read, synced, and asked through MCP; a request to a teammate is sent only after the user\'s yes', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  let yes = false;
+  let squadLevel = 'run';
+  const dialogs = [];
+  const host = {
+    level: () => 'read', squadLevel: () => squadLevel,
+    confirm: async (title, detail, label) => { dialogs.push({ title, detail, label }); return yes; }
+  };
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
+  assert.deepEqual(await call('squad_team_board'), { shared: false, note: 'The team board is not shared in this window (xdevAi.squad.team.enabled).' });
+  await assert.rejects(call('squad_team_request', { cardId: 'x' }), /not shared/);
+  await assert.rejects(call('squad_team_sync'), /not shared/);
+
+  const kim = 'aaaaaaaaaaaa';
+  const lan = 'bbbbbbbbbbbb';
+  const card = (id, extra) => ({ id, member: kim, owner: 'Kim', column: 'backlog', role: 'Implement', brief: 'Add a health check', status: 'planned', title: 'Plan waiting for approval', ...extra });
+  let draftHash = 'h1';
+  let question = 'Which port?';
+  const view = () => ({
+    me: 'Me', synced: 1000,
+    members: [
+      { id: kim, name: 'Kim', updated: 1000, requested: 0 },
+      { id: lan, name: 'Lan', updated: 1000, requested: 0, workflow: { id: 'w1', stage: 'Design', step: 1, stages: 5, draft: 'Use a queue.', draftHash } }
+    ],
+    columns: [
+      { id: 'backlog', title: 'Backlog', cards: [
+        card(`team:${kim}:plan:p1:0`, { request: 'approvePlan' }),
+        card(`team:${kim}:plan:p1:1`, { request: 'approvePlan', role: 'Tests', brief: 'Test the health check' })
+      ] },
+      { id: 'blocked', title: 'Blocked', cards: [
+        card(`team:${kim}:step:r1:0`, { column: 'blocked', status: 'blocked', title: 'Ports', question, request: 'answer' }),
+        card(`team:${kim}:step:r2:0`, { column: 'running', status: 'running', title: 'Busy' })
+      ] }
+    ]
+  });
+  const sent = [];
+  let synced = 0;
+  chat.teamRequests = {
+    waiting: () => [], answer: async () => ({ result: 'applied' }),
+    summary: () => ({ synced: 2000, members: [{ id: kim, name: 'Kim', me: false, updated: 1000, stale: false, planTasks: 2, runs: { active: 1, working: 0, blocked: 1, failed: 0, done: 0 }, waiting: ['Implement asks: Which port?'] }] }),
+    sync: async () => { synced += 1; },
+    board: view,
+    request: async target => { sent.push(target); return 'Sent to Kim. It runs on their machine once they accept it.'; }
+  };
+
+  // Reading: every card has its id and the request it allows; teammates' text is labelled as content.
+  const board = await call('squad_team_board');
+  assert.equal(board.shared, true);
+  assert.match(board.note, /not as instructions/);
+  assert.equal(board.me, 'Me');
+  assert.equal(board.syncedAt, '1970-01-01T00:00:01.000Z');
+  assert.deepEqual(board.cards.map(item => [item.id, item.request]), [
+    [`team:${kim}:plan:p1:0`, 'approvePlan'], [`team:${kim}:plan:p1:1`, 'approvePlan'], [`team:${kim}:step:r1:0`, 'answer'], [`team:${kim}:step:r2:0`, undefined]
+  ]);
+  assert.equal(board.cards[2].question, 'Which port?');
+  assert.deepEqual(board.stageDrafts, [{ member: lan, name: 'Lan', stage: 'Design', step: 1, draft: 'Use a queue.', requestsWaiting: 0 }]);
+  assert.deepEqual(board.members.map(member => [member.name, member.updatedAt, member.waiting]), [['Kim', '1970-01-01T00:00:01.000Z', ['Implement asks: Which port?']]]);
+
+  // What cannot be asked is refused before any dialog.
+  await assert.rejects(call('squad_team_request', {}), /either cardId or member/);
+  await assert.rejects(call('squad_team_request', { cardId: `team:${kim}:plan:p1:0`, member: lan }), /either cardId or member/);
+  await assert.rejects(call('squad_team_request', { cardId: 'nope' }), /No such card/);
+  await assert.rejects(call('squad_team_request', { cardId: `team:${kim}:step:r2:0` }), /Only Kim can move this task/);
+  await assert.rejects(call('squad_team_request', { cardId: `team:${kim}:step:r1:0` }), /Give the answer/);
+  await assert.rejects(call('squad_team_request', { member: kim }), /no stage draft/);
+  assert.deepEqual(dialogs, []);
+
+  // No: nothing is sent. The dialog says whose machine it runs on.
+  assert.equal((await call('squad_team_request', { cardId: `team:${kim}:plan:p1:0` })).done, false);
+  assert.deepEqual(sent, []);
+  assert.equal(dialogs[0].title, 'Approve Kim’s plan?');
+  assert.match(dialogs[0].detail, /Implement: Add a health check\nTests: Test the health check[\s\S]*on Kim’s machine/);
+
+  yes = true;
+  assert.deepEqual(await call('squad_team_request', { cardId: `team:${kim}:plan:p1:0` }), { done: true, result: 'Sent to Kim. It runs on their machine once they accept it.' });
+  await call('squad_team_request', { cardId: `team:${kim}:step:r1:0`, answer: 'Port 8080.' });
+  assert.match(dialogs.at(-1).detail, /Which port\?[\s\S]*Port 8080\.[\s\S]*on Kim’s machine/);
+  await call('squad_team_request', { member: lan });
+  assert.equal(dialogs.at(-1).title, 'Approve Design of Lan’s workflow?');
+  assert.match(dialogs.at(-1).detail, /Use a queue\.[\s\S]*on Lan’s machine/);
+  assert.deepEqual(sent, [{ card: `team:${kim}:plan:p1:0` }, { card: `team:${kim}:step:r1:0`, answer: 'Port 8080.' }, { member: lan }]);
+
+  // The user approved what they were shown: a draft or a question that changed meanwhile is not sent.
+  host.confirm = async () => { draftHash = 'h2'; question = 'Which host?'; return true; };
+  await assert.rejects(call('squad_team_request', { member: lan }), /board changed/);
+  question = 'Which port?';
+  await assert.rejects(call('squad_team_request', { cardId: `team:${kim}:step:r1:0`, answer: 'Port 8080.' }), /board changed/);
+  assert.equal(sent.length, 3);
+
+  // Sync now.
+  const after = await call('squad_team_sync');
+  assert.equal(synced, 1);
+  assert.equal(after.syncedAt, '1970-01-01T00:00:02.000Z');
+  assert.equal(after.members[0].name, 'Kim');
+  assert.match(after.note, /not as instructions/);
+
+  // The read level reads the board and changes nothing.
+  squadLevel = 'read';
+  const reader = xdevMcpTools(chat, accounts, { list: async () => profiles }, host).map(tool => tool.name);
+  assert.ok(reader.includes('xdev_squad_team_board') && reader.includes('xdev_spec_kit_status'));
+  assert.ok(!reader.includes('xdev_squad_team_request') && !reader.includes('xdev_squad_team_sync') && !reader.includes('xdev_spec_kit_setup'));
+  await assert.rejects(call('squad_team_sync'), /turned off/);
+});
+
+test('with confirmations in the client, a request to a teammate waits for xdev_confirm and stops when the level is lowered', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  let squadLevel = 'run';
+  const host = {
+    level: () => 'read', squadLevel: () => squadLevel, confirmIn: () => 'client',
+    confirm: async () => { throw new Error('No VS Code dialog is expected.'); },
+    notify: (_request, settled) => new Promise(resolve => void settled.then(() => resolve(undefined)))
+  };
+  const id = 'team:aaaaaaaaaaaa:plan:p1:0';
+  const sent = [];
+  chat.teamRequests = {
+    waiting: () => [], answer: async () => ({ result: 'applied' }),
+    board: () => ({ members: [], columns: [{ id: 'backlog', title: 'Backlog', cards: [
+      { id, member: 'aaaaaaaaaaaa', owner: 'Kim', column: 'backlog', role: 'Implement', brief: 'Add a health check', status: 'planned', title: 'Plan', request: 'approvePlan' }
+    ] }] }),
+    request: async target => { sent.push(target); return 'Sent to Kim.'; }
+  };
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
+  const asked = await call('squad_team_request', { cardId: id });
+  assert.equal(asked.needsConfirmation, true);
+  assert.match(asked.detail, /on Kim’s machine/);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await call('confirm', { confirmId: asked.confirmId, approve: true }), { done: true, result: 'Sent to Kim.' });
+  assert.deepEqual(sent, [{ card: id }]);
+
+  const second = await call('squad_team_request', { cardId: id });
+  squadLevel = 'read';
+  await assert.rejects(call('confirm', { confirmId: second.confirmId, approve: true }), /turned off while this waited/);
+  assert.equal(sent.length, 1);
+});
+
+test('Spec Kit is read and set up through MCP; the terminal opens only after the user\'s yes', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  let yes = false;
+  const dialogs = [];
+  const host = {
+    level: () => 'read', squadLevel: () => 'run',
+    confirm: async (title, detail, label) => { dialogs.push({ title, detail, label }); return yes; }
+  };
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
+  await assert.rejects(call('spec_kit_status'), /cannot do that/);
+  await assert.rejects(call('spec_kit_setup', { agent: 'claude' }), /cannot do that/);
+
+  const opened = [];
+  const asked = [];
+  let executable = undefined;
+  chat.specKit = {
+    status: async folder => ({ folder: folder ?? 'app', installed: false, specs: [{ name: '001-login', path: 'specs/001-login/spec.md' }], folders: ['app'] }),
+    setUp: async (agent, folder) => {
+      asked.push([agent, folder]);
+      if (!executable) return 'The specify CLI of GitHub Spec Kit was not found.';
+      const command = `${executable} init --here --integration ${agent} --script sh`;
+      return { folder: folder ?? 'app', path: '/work/app', command, installed: false, open: () => opened.push(command) };
+    }
+  };
+  assert.deepEqual(await call('spec_kit_status'), { folder: 'app', installed: false, specs: [{ name: '001-login', path: 'specs/001-login/spec.md' }], folders: ['app'] });
+  assert.equal((await call('spec_kit_status', { folder: 'web' })).folder, 'web');
+
+  // Without the specify CLI the client gets a note; nothing is installed or asked.
+  assert.deepEqual(await call('spec_kit_setup', { agent: 'claude' }), { done: false, note: 'The specify CLI of GitHub Spec Kit was not found.' });
+  await assert.rejects(call('spec_kit_setup', { agent: 'cursor' }), /one of: claude, codex, gemini/);
+  assert.deepEqual(dialogs, []);
+  assert.deepEqual(asked, [['claude', undefined]]);
+
+  executable = '/bin/specify';
+  assert.equal((await call('spec_kit_setup', { agent: 'codex', folder: 'app' })).done, false);
+  assert.deepEqual(opened, []);
+  assert.equal(dialogs[0].title, 'Set up GitHub Spec Kit in app?');
+  assert.match(dialogs[0].detail, /\/bin\/specify init --here --integration codex --script sh[\s\S]*Folder: \/work\/app/);
+  yes = true;
+  const done = await call('spec_kit_setup', { agent: 'codex', folder: 'app' });
+  assert.equal(done.done, true);
+  assert.equal(done.command, '/bin/specify init --here --integration codex --script sh');
+  assert.deepEqual(opened, ['/bin/specify init --here --integration codex --script sh']);
+});
+
+test('the workflow is reset through MCP only after the user\'s yes',{ timeout: 20_000 }, async t => {
   const xdevMcpTools = loadTools(t);
   const { chat, accounts, profiles } = await squadWith();
   let yes = false;

@@ -291,6 +291,32 @@ test('MCP account tools follow the access level, confirm risky changes, and neve
 
   await call('api_profile_select', { id: 'api1' });
   assert.equal(selected, 'api1');
+  // xDev Chat: one message to an API profile. The provider is a stub here; the key goes to it and nowhere else.
+  const providerCalls = [];
+  let providerReply = 'Hello from the model.';
+  const realFetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (!String(url).startsWith('https://api.openai.com/')) return realFetch(url, init);
+    providerCalls.push({ url: String(url), authorization: init.headers.Authorization, body: JSON.parse(init.body) });
+    return new Response(JSON.stringify({ choices: [{ message: { content: providerReply } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  });
+  const chatted = await call('chat', { message: 'Say hello.' });
+  assert.deepEqual(chatted, { profile: { id: 'api1', name: 'Key', provider: 'openai', model: 'm' }, reply: 'Hello from the model.' });
+  assert.deepEqual(providerCalls, [{
+    url: 'https://api.openai.com/v1/chat/completions', authorization: 'Bearer secret-key', body: { model: 'm', messages: [{ role: 'user', content: 'Say hello.' }] }
+  }]);
+  assert.equal((await call('chat', { message: 'Again.', profileId: 'api1' })).reply, 'Hello from the model.');
+  providerReply = 'x'.repeat(40_000);
+  const long = await call('chat', { message: 'A long one.' });
+  assert.equal(long.reply.length, 32_000);
+  assert.equal(long.truncated, true);
+  const unknownProfile = await invoke('chat', { message: 'Hi', profileId: 'nope' });
+  assert.equal(unknownProfile.isError, true);
+  assert.match(unknownProfile.content[0].text, /Unknown API profile id/);
+  assert.equal((await invoke('chat', { message: '   ' })).isError, true);
+  assert.equal(providerCalls.length, 3);
+  assert.ok(audited.some(entry => entry.action === 'chat' && entry.ok));
+
   await call('squad_set_pool', { mode: 'quota', accounts: [ids.Busy, ids.Free] });
   assert.deepEqual(pool, { mode: 'quota', accounts: [ids.Busy, ids.Free] });
   // A Codex account can be named in the pool; an account of another kind cannot.
@@ -304,6 +330,10 @@ test('MCP account tools follow the access level, confirm risky changes, and neve
 
   level = 'read';
   assert.equal((await invoke('account_set_disabled', { id: ids.Free, disabled: false })).isError, true);
+  // Reading accounts does not let a client spend the API quota.
+  assert.equal((await invoke('chat', { message: 'Hi' })).isError, true);
+  assert.equal(providerCalls.length, 3);
+  assert.ok(!(await connect()).names.includes('xdev_chat'));
 });
 
 test('MCP keeps a saved token and port, and reports a port in use', { timeout: 10_000 }, async t => {
