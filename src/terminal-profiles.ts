@@ -34,6 +34,11 @@ export function terminalArguments(provider: TerminalProvider, launch: 'open' | '
   return args;
 }
 
+/** The workspace folders a terminal can start in, the active editor's folder first. */
+export function terminalFolderChoices<T>(folders: readonly T[], active: T | undefined): T[] {
+  return active !== undefined && folders.includes(active) ? [active, ...folders.filter(folder => folder !== active)] : [...folders];
+}
+
 /** Management details kept in each account's manifest next to its name. */
 export interface TerminalProfileMetadata {
   /** Short labels for grouping and filtering, for example `work` or `team-a`. */

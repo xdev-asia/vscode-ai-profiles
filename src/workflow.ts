@@ -96,6 +96,8 @@ export interface Workflow {
   released?: { repo: string; commit?: string; error?: string }[];
   /** The GitHub or GitLab issue the workflow started from. */
   issue?: IssueRef & { title: string };
+  /** The GitHub Spec Kit spec the workflow started from, as specs/<feature>/spec.md. */
+  spec?: { path: string; title: string };
   /** Comments written back to the issue, newest last. */
   issueComments?: { time: number; kind: 'release' | 'mergeRequest'; error?: string }[];
 }
@@ -193,6 +195,7 @@ export function workflowReport(workflow: Workflow, runs: readonly TraceRun[], no
     '',
     `Generated ${new Date(now).toISOString()} · workflow ${workflow.id}`,
     ...(workflow.issue ? ['', `Issue: [${workflow.issue.repo}#${workflow.issue.number}](${workflow.issue.url}) · ${workflow.issue.title}`] : []),
+    ...(workflow.spec ? ['', `Spec: ${workflow.spec.path} · ${workflow.spec.title}`] : []),
     '',
     '## Brief',
     '',

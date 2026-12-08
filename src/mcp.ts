@@ -332,11 +332,17 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
 
   const workflowTools = [
     workflowTool('workflow_status', 'Get the ID and current step of the xDev SDLC workflow for this workspace.', true, {}, status),
-    workflowTool('workflow_start', 'Start an xDev workflow at the user’s request, from a project brief, a GitHub or GitLab issue, or both. An issue’s title and body become the brief and its task list or acceptance criteria the first Requirements draft; at Release the issue gets a summary comment and the release commit closes it on merge. An existing workflow is preserved.', false, {
+    workflowTool('workflow_start', 'Start an xDev workflow at the user’s request, from a project brief, a GitHub or GitLab issue, a GitHub Spec Kit spec, or a brief with one of them. An issue’s title and body become the brief and its task list or acceptance criteria the first Requirements draft; at Release the issue gets a summary comment and the release commit closes it on merge. A spec’s text becomes the brief and its FR and SC items the first Requirements draft. An existing workflow is preserved.', false, {
       brief: { type: 'string', maxLength: workflowBriefLimit },
-      issue: { type: 'string', maxLength: 500, description: 'An issue URL, owner/repo#number, or #number for the workspace’s origin remote.' }
-    }, async ({ brief, issue }) => {
-      await squad.startWorkflow(brief, issue);
+      issue: { type: 'string', maxLength: 500, description: 'An issue URL, owner/repo#number, or #number for the workspace’s origin remote.' },
+      spec: { type: 'string', maxLength: 300, description: 'A Spec Kit spec in the workspace folder: specs/<feature>/spec.md or the feature folder name.' }
+    }, async ({ brief, issue, spec }) => {
+      if (typeof spec === 'string' && spec.trim()) {
+        if (typeof issue === 'string' && issue.trim()) throw new Error('Start from an issue or a spec, not both.');
+        await squad.startWorkflowFromSpec(spec, brief);
+      } else {
+        await squad.startWorkflow(brief, issue);
+      }
       return status();
     }),
     workflowTool('workflow_stage_context', 'Read the current stage instructions, project brief, approved results, and enabled workspace skills.', true,

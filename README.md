@@ -27,7 +27,7 @@ The extension ID changed to `xdev-asia.xdev-ai` in v0.2.1. If you installed the 
 Open **xDev AI** in the Activity Bar. The sidebar contains **Terminal Accounts** and **API Profiles**. To move a view to the right, run **View: Move View** from the Command Palette, select the view, and choose **New Secondary Side Bar Entry**.
 
 1. Click **Add AI Account (+)** next to **Terminal Accounts**. Choose **Claude Code**, **Codex**, **Gemini CLI**, or **API Profile**. For a terminal account, give the profile a name and complete sign-in with the provider. Gemini opens its authentication menu in the terminal; since 18 June 2026 Google serves Gemini CLI only to paid Gemini API keys, Vertex AI, and Gemini Code Assist Standard or Enterprise, so a free, AI Pro, or AI Ultra Google account can no longer sign in (Google moved those to Antigravity CLI, which xDev AI does not manage yet). Codex uses device code sign-in on remote hosts and code-server, which requires device code sign-in to be enabled for the account.
-2. Select an account to open its terminal. Use the **xDev AI** status bar item, **Open AI Terminal** on the Terminal toolbar, or **xDev AI: Choose Account** in the terminal profile menu to pick an account without opening the sidebar.
+2. Select an account to open its terminal. In a multi-root workspace, choose the folder it starts in; the active editor's folder is listed first. Use the **xDev AI** status bar item, **Open AI Terminal** on the Terminal toolbar, or **xDev AI: Choose Account** in the terminal profile menu to pick an account without opening the sidebar.
 3. Right-click a terminal account to rename it or sign in again. Click **Check AI Usage** next to a terminal account to open its session and see the provider's usage command.
 4. In **API Profiles**, click **+** to add a profile. Select a profile to open xDev Chat with it, or right-click it to make it active or edit it.
 5. Click the trash icon next to a terminal account or API profile, or use its right-click **Delete** command. Deleting a terminal account closes its matching terminals in the current window and removes the profile directory, including saved sign-in data and CLI history. Deleting an API profile removes its saved key from xDev AI.
@@ -187,7 +187,7 @@ xDev AI never touches your working tree, index, or current branch when it reads 
 
 A workflow takes one change from requirements to a release commit: **Requirements → Design → Plan → Build → Verify → Release**. Plan, Build, Verify, and Release do real work in Squad: a Squad plan, worker runs on a git worktree, check commands, and a commit of the release notes. They do not stop at text.
 
-1. Open **xDev Squad → Workflow** or run **xDev AI: Open SDLC Workflow**. Enter the project brief, an issue, or both, and click **Start workflow**. An issue can be a GitHub or GitLab issue URL, `owner/repo#12`, or `#12` for the workspace's `origin` remote. Its title, link, labels, and body become the brief, and its task list or "Acceptance criteria" bullets become the first Requirements draft.
+1. Open **xDev Squad → Workflow** or run **xDev AI: Open SDLC Workflow**. Enter the project brief, an issue, or both, and click **Start workflow**. To start from a spec, see [Write specs with GitHub Spec Kit](#write-specs-with-github-spec-kit). An issue can be a GitHub or GitLab issue URL, `owner/repo#12`, or `#12` for the workspace's `origin` remote. Its title, link, labels, and body become the brief, and its task list or "Acceptance criteria" bullets become the first Requirements draft.
 2. **Requirements.** Click **Draft with AI**, or write the result yourself, with one requirement per line in the form `REQ-1: …`. Click **Approve stage**. xDev reads the requirement ids for traceability.
 3. **Design.** Draft and approve in the same way. A Claude Code or Codex account on Lead reads the repository (read-only) to draft. An API profile drafts from the text alone.
 4. **Plan.** Click **Plan with Lead**. Lead receives the brief, requirements, and design, and proposes Squad tasks that start with the requirement ids they cover. Review the plan in **Chat** and approve it there. This completes the Plan stage and links the run to the workflow. An AI client can do the same with `xdev_squad_submit_plan` and `"workflow": true`.
@@ -202,6 +202,17 @@ A Plan or Build result made outside Squad can be approved by hand with **Approve
 Each AI draft sends the project brief, excerpts of earlier approved results, the requirements, and enabled workspace skills to the role's account or API provider. In Copilot Chat, `#xdevSdlc` shows the current stage or advances it. Over MCP, `xdev_workflow_status`, `xdev_workflow_advance`, `xdev_workflow_report`, and `xdev_workflow_request_approval` drive the same workflow. Each workspace keeps one current workflow, with a reset action to start another.
 
 If VS Code reports that the workflow command is missing after an update, check **Extensions** for the installed xDev AI version on the workspace host, then run **Developer: Reload Window**. To diagnose a failed activation, open **Output** and select **Log (Extension Host)** or **Log (Remote Extension Host)**.
+
+### Write specs with GitHub Spec Kit
+
+[GitHub Spec Kit](https://github.com/github/spec-kit) writes a spec, a plan, and tasks for each feature under `specs/<feature>/`. xDev AI sets it up and starts a workflow from its spec.
+
+1. Install the `specify` CLI on the workspace host: `uv tool install specify-cli` ([installation](https://github.github.io/spec-kit/installation.html)).
+2. Run **xDev AI: Set Up GitHub Spec Kit**. Choose the folder and the agent: Claude Code, Codex, or Gemini CLI. A terminal runs `specify init --here --integration <agent> --script ps|sh`, or `specify integration install <agent>` when the folder has `.specify` already. Answer its questions there; it asks before it writes into a folder that has files.
+3. In an AI terminal, write the spec with `/speckit.specify <what to build>`. Optionally run `/speckit.clarify`, `/speckit.plan`, and `/speckit.tasks`. The exact command names depend on the Spec Kit version and the agent.
+4. Run **xDev AI: Start SDLC Workflow from Spec** and pick a spec from the first workspace folder, the one Squad works in. The spec becomes the brief, with `plan.md`, `tasks.md`, and other files of the feature folder named, so agents can read them. Its `FR-###` and `SC-###` items become the first Requirements draft (`REQ-1: FR-001 …`). Review the draft and approve it as usual. When the spec still has `[NEEDS CLARIFICATION]` markers, the draft says how many.
+
+Over MCP, `xdev_workflow_start` with `"spec": "specs/001-feature/spec.md"` (or `"001-feature"`) does the same. The spec path must stay inside `specs/`.
 
 ### Run Claude Code workers on the repository
 
@@ -390,6 +401,24 @@ Saving under an existing name replaces that artifact and records who saved it la
 
 Workers and clients that can read artifacts see everything in them, so do not put secrets in an artifact.
 
+### Share documents with the team in Notion
+
+xDev AI keeps shared artifacts on the workspace host. To give the whole project team one place to read specs, reports, and designs, publish them to Notion.
+
+1. In Notion, create an internal integration at [notion.so/profile/integrations](https://www.notion.so/profile/integrations) and copy its secret. Open the page that will hold the project's documents and add the integration under **••• › Connections**.
+2. Run **xDev AI: Connect Notion for Shared Documents**. Paste the secret and the page's link. xDev AI checks that it can open the page. The secret stays in VS Code secret storage on this computer. The page link is saved as `xdevAi.notion.parentPage` in the workspace settings, so teammates who share `.vscode/settings.json` publish to the same page with their own secret.
+3. Publish:
+   - **xDev AI: Publish Document to Notion** publishes the active file, or a Markdown file you pick, such as `specs/001-feature/spec.md`. It is also in the Explorer menu of `.md` files. The page title is the file's workspace path.
+   - **xDev AI: Publish SDLC Report to Notion** publishes the current workflow's report as `SDLC report · <spec, issue, or brief>`.
+   - **xDev AI: Publish Shared Artifacts to Notion** publishes the artifacts you pick, each under its name.
+   - `xdevAi.notion.syncArtifacts` publishes each shared artifact when it is saved in this window. `xdevAi.notion.publishReportOnRelease` publishes the report when you approve Release. Both are off by default and work only in a trusted workspace.
+
+Each document becomes a page under the documents page. Publishing again finds the page with the same title and replaces its content, so its link does not change, and pages that someone added under it are kept. Markdown headings, lists, to-dos, quotes, code, and dividers become Notion blocks; tables and HTML are kept as code blocks. Edits made in Notion are replaced the next time the document is published, so edit the source instead.
+
+**Agents in Notion.** **xDev AI: Add Notion MCP Server to .mcp.json** adds the hosted Notion MCP server (`https://mcp.notion.com/mcp`) to a folder's `.mcp.json` and keeps the other servers. The file holds no secret: each agent signs in to Notion with OAuth, in Claude Code with `/mcp`. To let Squad workers use it, grant it in **xDev Squad → MCP** with the tools they may call. Workers run without a browser, so they can use it only under accounts that are already signed in to Notion.
+
+**Disconnect Notion** removes the secret from this computer. Anything you publish is sent to Notion and readable by everyone the page is shared with there, so do not publish secrets.
+
 ### Manage Skills and Tools
 
 - Under **xDev Squad → Skills & Tools**, add, edit, disable, or delete workspace skills. A skill is a named set of instructions with an optional one-line **When to use** description. Enabled skills are included in SDLC drafting.
@@ -493,6 +522,8 @@ claude --remote-control "SDLC · <folder>" --permission-mode manual --append-sys
 The instructions tell the lead to ask you, with a short summary, before every approval: plans, stage results, answers, finishing a run, merging, pushing, deploying, teammates' requests, account pools, and every `xdev_confirm`. It may approve only after your yes to that exact request, and it never asks for bypass mode. Its first message reads the Squad board and summarizes what waits for you.
 
 Before you leave VS Code, answer the first prompts in the terminal (trust the folder, use the `xdev_ai` server). Waiting confirmations also show in the VS Code status bar. The start is written to the audit log.
+
+**xDev AI: Start Remote SDLC Review (Bypass Permissions)** runs the same checks and starts the session with `--permission-mode bypassPermissions` instead, so file edits and commands run without prompts. Each xDev AI approval tool still asks: the session gets a `permissions.ask` rule for every one of them, passed with `--settings` for this session only, and Claude Code keeps ask rules in bypass mode. The dialog warns before it starts. Use it only in a folder and with a lead you trust to work without prompts. It needs a CLI that lists `bypassPermissions`.
 
 Limits: the permission prompts are Claude Code's own; whether a prompt reaches the Claude app depends on Claude Code's Remote Control. Instructions guide the lead but do not bind it; the permission mode and your answers are the check. Managed settings and hooks outside these three files are not checked.
 

@@ -19,6 +19,7 @@ import {
 import type { FileChange, PushResult, RunWorktree, Worktrees } from './squad-worktree';
 import { terminalProfileId, terminalProviders, type TerminalProfile, type TerminalProvider } from './terminal-profiles';
 import { closingReference, issueBrief, requirementsDraft, type Issue, type IssueRef } from './sdlc-issues';
+import { parseSpec, specBrief, specPathOf, specRequirementsDraft, type SpecSource } from './spec-kit';
 import {
   parseRequirements, releaseComment, stagesOf, verifyReport, workflowBriefLimit, workflowOutputLimit, workflowReport, workflowStage, workflowText,
   type StageKind, type TraceRun, type VerifyCheck, type Workflow, type WorkflowStage
@@ -363,6 +364,8 @@ export interface WorkerHost {
   issue?(reference: string): Promise<Issue>;
   /** Writes a comment on an issue. */
   commentIssue?(issue: IssueRef, body: string): Promise<void>;
+  /** Reads a GitHub Spec Kit spec, specs/<feature>/spec.md, from the workspace folder. */
+  readSpec?(path: string): Promise<SpecSource>;
   /** How the workflow writes back to its issue; both on unless the user turns them off. */
   issueSettings?(): { comments: boolean; closeOnMerge: boolean };
 }
@@ -574,6 +577,7 @@ export interface SquadTeamRequests {
 }
 
 export class SquadChat {
+  private readonly released = new Set<(workflowId: string) => void>();
   /** Work in flight in this window: at most one chat request (key '') and one step per run (key: the run id). */
   private readonly working = new Map<string, ActiveRun>();
   /** The work the panel shows first. */
@@ -2146,6 +2150,41 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     });
   }
 
+  /**
+   * Starts a workflow from a GitHub Spec Kit spec, given as its text or as a path the host reads. The spec becomes the
+   * brief, after the user's own words if any, and its FR and SC items become the first Requirements draft.
+   */
+  async startWorkflowFromSpec(source: SpecSource | string, input?: unknown): Promise<void> {
+    this.requireIdle();
+    const own = typeof input === 'string' ? input.trim() : '';
+    if (own.length > workflowBriefLimit) throw new Error(`Enter a project brief up to ${workflowBriefLimit.toLocaleString('en')} characters.`);
+    if (this.read().workflow) throw new Error('A workflow is already open in this workspace.');
+    let spec: SpecSource;
+    if (typeof source === 'string') {
+      if (!this.host?.readSpec) throw new Error('Specs can be read only in a VS Code window with a workspace folder.');
+      spec = await this.host.readSpec(specPathOf(source));
+    } else {
+      spec = source;
+    }
+    const path = specPathOf(spec.path);
+    if (typeof spec.text !== 'string' || !spec.text.trim()) throw new Error(`${path} is empty. Write the spec first (Spec Kit: /speckit.specify).`);
+    const parsed = parseSpec(spec.text, path);
+    const files = (spec.files ?? []).filter(name => typeof name === 'string').slice(0, 20);
+    const fromSpec = specBrief(parsed, path, spec.text, files, workflowBriefLimit - (own ? own.length + 2 : 0));
+    const brief = (own ? `${own}
+
+${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
+    const draft = specRequirementsDraft(parsed, path);
+    await this.write(state => {
+      if (state.workflow) throw new Error('A workflow is already open in this workspace.');
+      state.workflow = {
+        id: randomUUID(), brief, approved: [], version: 2, time: Date.now(),
+        spec: { path, title: parsed.title }, ...(draft ? { draft } : {})
+      };
+      state.entries.push({ author: 'Squad', text: `SDLC workflow started from ${path} · ${shorten(parsed.title, 120)}` });
+    });
+  }
+
   submitStageDraft(id: unknown, step: unknown, input: unknown): Promise<void> {
     this.requireIdle();
     const output = workflowText(input, workflowOutputLimit, 'a stage draft');
@@ -2235,6 +2274,13 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     if (current.stage.kind === 'release') {
       const workflow = this.read().workflow;
       if (workflow?.id === current.workflow.id) await this.commentOnIssue(workflow.id, 'release', releaseComment(workflow, this.traceRuns(workflow)));
+      for (const listener of this.released) {
+        try {
+          listener(current.workflow.id);
+        } catch {
+          // A listener never fails the approval.
+        }
+      }
     }
   }
 
@@ -2429,6 +2475,12 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       }, run);
     });
     return this.withIssue(run, workflow);
+  }
+
+  /** Calls the listener after the user approves the Release stage of a workflow in this window. */
+  onDidRelease(listener: (workflowId: string) => void): { dispose(): void } {
+    this.released.add(listener);
+    return { dispose: () => this.released.delete(listener) };
   }
 
   /** A Markdown report of the current workflow with requirement traceability. */

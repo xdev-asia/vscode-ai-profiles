@@ -7,6 +7,8 @@ import { ChatPanel } from './panel';
 import { registerChatModels } from './chat-model-provider';
 import { registerSquad } from './squad-view';
 import { registerRemoteReview } from './remote-review-command';
+import { registerSpecKit } from './spec-kit-command';
+import { registerNotion } from './notion-command';
 import { registerXdevMcp } from './mcp';
 import { AuditLog } from './audit';
 import { chat, normalizeBaseUrl, providers, type ChatMessage, type ChatOptions, type Provider } from './core';
@@ -172,6 +174,8 @@ export function activate(context: vscode.ExtensionContext): XDevAI {
   const terminals = registerAiTerminals(context, profiles, audit);
   const squad = registerSquad(context, accounts, profiles, terminals.onDidChange, terminals.usage, audit);
   registerRemoteReview(context, profiles, terminals, audit);
+  registerSpecKit(context, squad, audit);
+  registerNotion(context, squad, audit);
   const apiProfilesChanged = new vscode.EventEmitter<void>();
   const apiProfiles = vscode.window.createTreeView<ApiAccountItem>('xdevAi.apiAccounts', {
     treeDataProvider: {

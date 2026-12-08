@@ -2,11 +2,11 @@ import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import * as vscode from 'vscode';
-import type { TerminalAccounts } from './ai-terminal';
+import { pickWorkspaceFolder, type TerminalAccounts } from './ai-terminal';
 import type { AuditLog } from './audit';
 import { mcpControl } from './mcp-control';
 import {
-  checkClaudeSettings, cliSupport, launchArguments, mcpChanges, mcpChangeValue, sessionName, type McpState, type SettingsFinding
+  approvalAskSettings, checkClaudeSettings, cliSupport, launchArguments, mcpChanges, mcpChangeValue, sessionName, type McpState, type SettingsFinding
 } from './remote-review';
 import {
   findTerminalExecutable, terminalProfileEnv, terminalProfileId, type TerminalProfile, type TerminalProfiles
@@ -86,18 +86,19 @@ export function registerRemoteReview(
     return found;
   }
 
-  async function start(): Promise<void> {
+  async function start(bypass: boolean): Promise<void> {
     if (busy) return;
     busy = true;
     try {
-      await run();
+      await run(bypass);
     } finally {
       busy = false;
     }
   }
 
-  async function run(): Promise<void> {
-    const folder = vscode.workspace.workspaceFolders?.[0];
+  async function run(bypass: boolean): Promise<void> {
+    const folder = await pickWorkspaceFolder('Start Remote SDLC Review in which folder?');
+    if (folder === null) return;
     if (!folder) {
       void vscode.window.showErrorMessage('Open the project folder before starting a remote SDLC review.');
       return;
@@ -156,6 +157,11 @@ export function registerRemoteReview(
         `This Claude Code CLI has no ${support.remoteControl ? '--permission-mode' : '--remote-control'} option. Run “claude update” in a terminal, then try again.`);
       return;
     }
+    if (bypass && !support.bypassMode) {
+      void vscode.window.showErrorMessage('This Claude Code CLI has no bypassPermissions mode. Run “claude update” in a terminal, then try again.');
+      return;
+    }
+    const mode = bypass ? support.bypassMode! : support.askMode;
 
     const problems = await settingsProblems(profile, folder.uri.fsPath);
     const blocking = problems.filter(({ finding }) => finding.allowRules.length || finding.unreadable);
@@ -176,15 +182,18 @@ export function registerRemoteReview(
     const name = sessionName(folder.name);
     const notes = [
       ...problems.filter(({ finding }) => finding.skipsPrompts).map(({ file, finding }) =>
-        `• ${file} sets defaultMode ${finding.skipsPrompts}. This session starts in ${support.askMode} mode instead.`),
+        `• ${file} sets defaultMode ${finding.skipsPrompts}. This session starts in ${mode} mode instead.`),
       ...problems.filter(({ finding }) => finding.hooks).map(({ file }) =>
         `• ${file} has PreToolUse hooks that see xDev AI tools. Check that none of them approves on your behalf.`)
     ];
-    const begin = 'Start Review';
-    const choice = await vscode.window.showInformationMessage(`Start a remote SDLC review of ${folder.name}?`, {
+    const begin = bypass ? 'Start with Bypass' : 'Start Review';
+    const ask = (message: string, options: vscode.MessageOptions, item: string) => bypass
+      ? vscode.window.showWarningMessage(message, options, item) : vscode.window.showInformationMessage(message, options, item);
+    const choice = await ask(`Start a remote SDLC review of ${folder.name}${bypass ? ' with bypass permissions' : ''}?`, {
       modal: true,
       detail: [
-        `Claude Code opens with “${profile.name}” as Remote Control session “${name}”, in ${support.askMode} permission mode. Open it from claude.ai/code or the Claude app and review from there.`,
+        `Claude Code opens with “${profile.name}” as Remote Control session “${name}”, in ${mode} permission mode. Open it from claude.ai/code or the Claude app and review from there.`,
+        ...(bypass ? ['File edits and commands run on this machine without asking. Approving plans, stages, merges, pushes, and deploys still asks you: the session adds an ask rule for each xDev AI approval tool, which bypass mode keeps.'] : []),
         changes.length
           ? `xDev AI MCP settings that change:\n${changes.map(change => `• ${change.label}: ${change.from} → ${change.to}`).join('\n')}`
           : 'xDev AI MCP is already set up for this.',
@@ -199,13 +208,14 @@ export function registerRemoteReview(
       for (const change of changes) values[change.key] = mcpChangeValue(change, 0);
       const port = await control.configureFolder(values, 'Remote SDLC review');
       const terminal = await terminals.launch(id, {
-        args: launchArguments(name, support.askMode, folder.name),
-        name: `Claude Code · ${name}`,
-        cwd: folder.uri
+        args: launchArguments(name, mode, folder.name, bypass),
+        name: `Claude Code · ${name}${bypass ? ' · Bypass' : ''}`,
+        cwd: folder.uri,
+        ...(bypass ? { settings: approvalAskSettings() } : {})
       });
       if (!terminal) return;
       session = { terminal, name, folder: folder.name };
-      void audit?.record('user', 'remote_review_start', true, { folder: folder.name, account: profile.name, port, changes: changes.map(change => change.key) });
+      void audit?.record('user', 'remote_review_start', true, { folder: folder.name, account: profile.name, port, bypass, changes: changes.map(change => change.key) });
       const how = 'How to Connect';
       void vscode.window.showInformationMessage(
         `Remote SDLC review started: “${name}”. In the terminal, answer the first prompts (trust this folder, use the xdev_ai server). Then open the session in claude.ai/code or the Claude app.`, how
@@ -213,13 +223,14 @@ export function registerRemoteReview(
         if (picked === how) return vscode.env.openExternal(vscode.Uri.parse('https://code.claude.com/docs/en/remote-control'));
       });
     } catch (error) {
-      void audit?.record('user', 'remote_review_start', false, { folder: folder.name }, error);
+      void audit?.record('user', 'remote_review_start', false, { folder: folder.name, bypass }, error);
       void vscode.window.showErrorMessage(`The remote SDLC review did not start. ${error instanceof Error ? error.message : ''}`);
     }
   }
 
   context.subscriptions.push(
-    vscode.commands.registerCommand('xdevAi.startRemoteReview', () => start()),
+    vscode.commands.registerCommand('xdevAi.startRemoteReview', () => start(false)),
+    vscode.commands.registerCommand('xdevAi.startRemoteReviewBypass', () => start(true)),
     vscode.window.onDidCloseTerminal(terminal => {
       if (terminal === session?.terminal) session = undefined;
     })

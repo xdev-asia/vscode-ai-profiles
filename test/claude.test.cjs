@@ -170,3 +170,12 @@ test('remote Claude login opens the account only after status confirms sign-in',
   assert.match(unconfirmed.stdout, /Fallback shell is still open/);
   assert.doesNotMatch(unconfirmed.stdout, /Interactive Claude opened/);
 });
+
+test('a multi-root workspace offers every folder, the active editor’s folder first', () => {
+  const { terminalFolderChoices } = require('../dist/terminal-profiles.js');
+  const folders = [{ name: 'api' }, { name: 'web' }, { name: 'docs' }];
+  assert.deepEqual(terminalFolderChoices(folders, folders[1]), [folders[1], folders[0], folders[2]]);
+  assert.deepEqual(terminalFolderChoices(folders, undefined), folders);
+  assert.deepEqual(terminalFolderChoices([folders[0]], folders[0]), [folders[0]]);
+  assert.deepEqual(terminalFolderChoices([], undefined), []);
+});

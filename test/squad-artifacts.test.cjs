@@ -76,6 +76,19 @@ test('a project keeps a fixed number of artifacts and refuses more', async t => 
   assert.equal((await artifacts.save({ name: 'Doc 0', content: 'y' }, 'b')).version, 2);
 });
 
+test('a save tells its listeners what was saved; a failing listener never fails the save', async t => {
+  const { artifacts } = await store(t);
+  const seen = [];
+  artifacts.onDidSave(() => { throw new Error('listener failed'); });
+  const listener = artifacts.onDidSave((artifact, content) => seen.push([artifact.name, artifact.version, content]));
+  await artifacts.save({ name: 'Design', content: 'v1' }, 'a');
+  await artifacts.save({ name: 'design', content: 'v2' }, 'b');
+  await assert.rejects(artifacts.save({ name: '', content: 'x' }, 'a'));
+  listener.dispose();
+  await artifacts.save({ name: 'Design', content: 'v3' }, 'a');
+  assert.deepEqual(seen, [['Design', 1, 'v1'], ['design', 2, 'v2']]);
+});
+
 const roleNames = ['Lead', 'Implement', 'Review', 'Tests'];
 const idOf = index => `claude:0000000${index}-0000-0000-0000-000000000000`;
 function memento() {
