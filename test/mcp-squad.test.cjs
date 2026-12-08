@@ -89,7 +89,7 @@ test('an MCP client leads Squad: it hands tasks to accounts, runs the steps, and
   const names = () => xdevMcpTools(chat, accounts, list, host).map(tool => tool.name).filter(name => name.startsWith('xdev_squad'));
   assert.deepEqual(names(), []);
   squadLevel = 'read';
-  assert.deepEqual(names(), ['xdev_squad_status', 'xdev_squad_run', 'xdev_squad_team_requests', 'xdev_squad_team_board', 'xdev_squad_wait', 'xdev_squad_session', 'xdev_squad_chats', 'xdev_squad_worktrees', 'xdev_squad_storage']);
+  assert.deepEqual(names(), ['xdev_squad_status', 'xdev_squad_run', 'xdev_squad_team_requests', 'xdev_squad_team_board', 'xdev_squad_wait', 'xdev_squad_session', 'xdev_squad_chats', 'xdev_squad_worktrees', 'xdev_squad_storage', 'xdev_squad_mcp_servers']);
   squadLevel = 'run';
   const call = caller(xdevMcpTools(chat, accounts, list, host));
 
@@ -862,4 +862,197 @@ test('the workflow is reset through MCP only after the user\'s yes',{ timeout: 2
   const reset = await call('workflow_reset', { workflowId: workflow.id });
   assert.equal(reset.done, true);
   assert.equal(reset.workflow, null);
+});
+
+test('the project preset, worker MCP servers, and skill sync are led through MCP; changes ask the user first', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  let yes = false;
+  let squadLevel = 'run';
+  const dialogs = [];
+  const host = {
+    level: () => 'read', squadLevel: () => squadLevel,
+    confirm: async (title, detail, label) => { dialogs.push({ title, detail, label }); return yes; }
+  };
+  const saved = [];
+  const removed = [];
+  let preset = {
+    intro: 'For a GitLab project, with commands from package.json (npm)',
+    changes: [
+      { key: 'xdevAi.sdlc.verifyCommands', label: 'Verify commands', from: [], to: ['npm run lint', 'npm test'] },
+      { key: 'xdevAi.sdlc.gitlabCli', label: 'GitLab CLI', from: '', to: 'glab' },
+      { key: 'xdevAi.squad.approver', label: 'Steps approved by', from: 'ai', to: 'human' }
+    ]
+  };
+  let sync = { folder: { path: '/docs', summary: '2 skills · committed locally', committed: true }, accounts: 2 };
+  const servers = {
+    servers: [
+      { name: 'db', source: '.mcp.json', tools: ['query'], roles: ['Implement'], removable: true, server: { type: 'stdio', command: 'npx', arguments: 2, env: ['PGPASSWORD'] } },
+      { name: 'docs', source: 'settings', tools: ['*'], roles: ['Lead'], removable: false, server: { type: 'http', host: 'docs.example.com', headers: ['Authorization'] } }
+    ],
+    available: ['browser'], mcpFile: true
+  };
+  chat.delivery = {
+    projectPreset: async () => preset,
+    applyProjectPreset: async changes => { saved.push(changes); return changes.length; },
+    mcpServers: () => servers,
+    removeMcpServer: async name => { removed.push(name); },
+    syncSkills: async () => sync
+  };
+  const list = { list: async () => profiles };
+  const call = caller(xdevMcpTools(chat, accounts, list, host));
+
+  // Reading the preset changes nothing, and a setting that names a program is never offered to save.
+  const read = await call('project_preset');
+  assert.equal(read.summary, 'For a GitLab project, with commands from package.json (npm).');
+  assert.deepEqual(read.changes.map(change => change.key), ['xdevAi.sdlc.verifyCommands', 'xdevAi.squad.approver']);
+  assert.deepEqual(read.changes[0], { key: 'xdevAi.sdlc.verifyCommands', label: 'Verify commands', from: [], to: ['npm run lint', 'npm test'] });
+  assert.deepEqual(read.leftOut.map(item => item.key), ['xdevAi.sdlc.gitlabCli']);
+  assert.deepEqual(saved, []);
+  assert.deepEqual(dialogs, []);
+
+  assert.equal((await call('project_apply_preset')).done, false);
+  assert.deepEqual(saved, []);
+  assert.equal(dialogs[0].title, 'Save 2 recommended settings?');
+  assert.match(dialogs[0].detail, /Verify commands: none → npm run lint, npm test\nSteps approved by: ai → human/);
+  assert.match(dialogs[0].detail, /Not changed: GitLab CLI/);
+  assert.equal(dialogs[0].label, 'Save settings');
+  yes = true;
+  const applied = await call('project_apply_preset');
+  assert.equal(applied.done, true);
+  assert.equal(applied.saved, 2);
+  assert.deepEqual(applied.leftOut.map(item => item.key), ['xdevAi.sdlc.gitlabCli']);
+  assert.deepEqual(saved, [[{ key: 'xdevAi.sdlc.verifyCommands', to: ['npm run lint', 'npm test'] }, { key: 'xdevAi.squad.approver', to: 'human' }]]);
+  // Nothing left to save: no dialog, nothing written.
+  preset = { intro: 'For this project', changes: [preset.changes[1]] };
+  const asked = dialogs.length;
+  const nothing = await call('project_apply_preset');
+  assert.equal(nothing.done, false);
+  assert.match(nothing.note, /Nothing a client may save/);
+  preset = { intro: 'For this project', changes: [] };
+  assert.match((await call('project_apply_preset')).note, /already uses the recommended settings/);
+  assert.equal((await call('project_preset')).summary, 'This project already uses the recommended settings.');
+  assert.equal(dialogs.length, asked);
+  assert.equal(saved.length, 1);
+
+  // Worker MCP servers: read as the view gives them, removed only after the user's yes.
+  assert.deepEqual(await call('squad_mcp_servers'), servers);
+  await assert.rejects(call('squad_mcp_server_remove', { name: 'nope' }), /Unknown server name/);
+  await assert.rejects(call('squad_mcp_server_remove', { name: 'docs' }), /not set in the project settings/);
+  yes = false;
+  assert.equal((await call('squad_mcp_server_remove', { name: 'db' })).done, false);
+  assert.deepEqual(removed, []);
+  assert.equal(dialogs.at(-1).title, 'Stop giving Squad workers the MCP server “db”?');
+  yes = true;
+  assert.equal((await call('squad_mcp_server_remove', { name: 'db' })).done, true);
+  assert.deepEqual(removed, ['db']);
+
+  // Skill sync returns what the view shows, and says when no folder is set.
+  const synced = await call('skills_sync');
+  assert.equal(synced.folder.summary, '2 skills · committed locally');
+  assert.match(synced.folder.note, /not pushed/);
+  assert.deepEqual(synced.accounts, { count: 2, summary: 'Enabled skills are available to 2 Claude Code accounts.' });
+  sync = { accounts: 0 };
+  const bare = await call('skills_sync');
+  assert.match(bare.folder.note, /No sync folder is set/);
+  assert.equal(bare.folder.path, undefined);
+  assert.match(bare.accounts.summary, /syncSkillsToProfiles/);
+
+  // At the read level the changing tools are not offered, and a window without the view cannot do this.
+  squadLevel = 'read';
+  const offered = xdevMcpTools(chat, accounts, list, host).map(tool => tool.name);
+  for (const name of ['xdev_project_preset', 'xdev_squad_mcp_servers']) assert.ok(offered.includes(name), name);
+  for (const name of ['xdev_project_apply_preset', 'xdev_squad_mcp_server_remove', 'xdev_skills_sync']) assert.ok(!offered.includes(name), name);
+  assert.ok(!offered.some(name => /mcp_server_add/.test(name)));
+  await assert.rejects(call('skills_sync'), /turned off/);
+  squadLevel = 'run';
+  chat.delivery = {};
+  for (const name of ['project_preset', 'project_apply_preset', 'squad_mcp_servers', 'skills_sync']) await assert.rejects(call(name), /cannot do that/);
+});
+
+test('Verify is approved with failing checks through MCP only after the user\'s yes', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  // The Verify stage runs these on the run's worktree.
+  let code = 1;
+  chat.host.verifyCommands = () => ['npm test', 'npm run lint'];
+  chat.host.check = async (_cwd, command) => ({ code: command === 'npm run lint' ? code : 0, output: 'out', ms: 1 });
+  let yes = false;
+  const dialogs = [];
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, {
+    level: () => 'read', squadLevel: () => 'run', confirm: async (title, detail, label) => { dialogs.push({ title, detail, label }); return yes; }
+  }));
+  const idle = async () => {
+    const end = Date.now() + 5_000;
+    while (chat.snapshot().busy) {
+      assert.ok(Date.now() < end, 'Squad did not settle');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  };
+  const { workflow } = await call('workflow_start', { brief: 'Build a thing' });
+  const id = workflow.id;
+  await assert.rejects(call('workflow_approve_override', { workflowId: id, step: 0, output: 'x' }), /Only the Verify stage/);
+  await chat.approveStage(id, 0, 'REQ-1: a');
+  await chat.approveStage(id, 1, 'Design');
+  await chat.submitPlan({ request: 'Build', summary: 'One', workflow: true, tasks: [{ role: 'Implement', brief: 'REQ-1: a' }] });
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  await (await chat.runStep(chat.snapshot().runs[0].id)).finished;
+  await idle();
+  assert.equal((await call('workflow_status')).workflow.kind, 'verify');
+
+  // No checks ran yet.
+  await assert.rejects(call('workflow_approve_override', { workflowId: 'other', step: 4 }), /workflow has changed/);
+  await assert.rejects(call('workflow_approve_override', { workflowId: id, step: 4 }), /Give the stage result/);
+  assert.equal((await call('workflow_approve_override', { workflowId: id, step: 4, output: 'Not run.' })).done, false);
+  assert.equal(dialogs.at(-1).title, 'No checks ran. Approve Verify anyway?');
+
+  // One of two checks fails: the question says so, and a no changes nothing.
+  await (await chat.draftStage(id, 4)).finished;
+  await idle();
+  assert.equal((await call('workflow_approve_override', { workflowId: id, step: 4 })).done, false);
+  assert.deepEqual(dialogs.at(-1), {
+    title: '1 of 2 checks failed. Approve Verify anyway?',
+    detail: 'An AI client connected through xDev AI MCP asked for this.\n\nThe workflow records that this stage was approved with failing checks. Release can still ship the branch.',
+    label: 'Approve with Failing Checks'
+  });
+  assert.equal(chat.snapshot().workflow.approved.length, 4);
+
+  yes = true;
+  const approved = await call('workflow_approve_override', { workflowId: id, step: 4 });
+  assert.equal(approved.done, true);
+  assert.equal(approved.approved, true);
+  assert.equal(approved.workflow.step, 5);
+  assert.equal(chat.snapshot().workflow.log[4].override, true);
+  assert.match(chat.snapshot().workflow.approved[4], /1 of 2 checks failed/);
+});
+
+test('Verify with passing checks is not approved with the override', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  chat.host.verifyCommands = () => ['npm test'];
+  chat.host.check = async () => ({ code: 0, output: 'ok', ms: 1 });
+  const asked = [];
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, {
+    level: () => 'read', squadLevel: () => 'off', confirm: async title => { asked.push(title); return true; }
+  }));
+  const idle = async () => {
+    const end = Date.now() + 5_000;
+    while (chat.snapshot().busy) {
+      assert.ok(Date.now() < end, 'Squad did not settle');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  };
+  const { workflow } = await call('workflow_start', { brief: 'Build a thing' });
+  const id = workflow.id;
+  await chat.approveStage(id, 0, 'REQ-1: a');
+  await chat.approveStage(id, 1, 'Design');
+  await chat.submitPlan({ request: 'Build', summary: 'One', workflow: true, tasks: [{ role: 'Implement', brief: 'REQ-1: a' }] });
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  await (await chat.runStep(chat.snapshot().runs[0].id)).finished;
+  await idle();
+  await (await chat.draftStage(id, 4)).finished;
+  await idle();
+  await assert.rejects(call('workflow_approve_override', { workflowId: id, step: 4 }), /Every check passed/);
+  assert.deepEqual(asked, []);
+  assert.equal(chat.snapshot().workflow.approved.length, 4);
 });

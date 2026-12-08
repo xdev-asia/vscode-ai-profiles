@@ -641,6 +641,35 @@ export interface SquadDelivery {
   skillsChanged?(): Promise<void>;
   /** Shows a change made outside the view. */
   refresh?(): Promise<void>;
+  /** The recommended project settings against the current ones: what they are for and what would change. Nothing is saved. */
+  projectPreset?(): Promise<{ intro: string; changes: { key: string; label: string; from: unknown; to: unknown }[] }>;
+  /** Saves preset changes to the project settings and returns how many were saved. */
+  applyProjectPreset?(changes: readonly { key: string; to: unknown }[]): Promise<number>;
+  /** The MCP servers workers are given and those of .mcp.json they could be given. Never the values of env or headers. */
+  mcpServers?(): SquadMcpServers;
+  /** Stops giving workers a server that is granted in the project settings. */
+  removeMcpServer?(name: string): Promise<void>;
+  /** Syncs skills and memory with the sync folder when one is set, and shares enabled skills with the Claude Code accounts. Never pushes. */
+  syncSkills?(): Promise<SkillSyncResult>;
+}
+
+export interface SquadMcpServers {
+  servers: {
+    name: string; source: string; tools: string[]; roles: string[]; problem?: string;
+    /** Set in this project's settings, so it can be removed there. */
+    removable: boolean;
+    server?: { type?: string; command?: string; arguments?: number; host?: string; env?: string[]; headers?: string[] };
+  }[];
+  /** Servers in the project's .mcp.json that workers are not given. */
+  available: string[];
+  mcpFile: boolean;
+}
+
+export interface SkillSyncResult {
+  /** Absent when xdevAi.squad.syncFolder is not set. */
+  folder?: { path: string; summary: string; committed: boolean };
+  /** Claude Code accounts the enabled skills were copied to. */
+  accounts: number;
 }
 
 /** Notion for shared documents, in a window where it is registered. */

@@ -25,6 +25,7 @@ import type { OpenTerminalInfo } from './terminal-restore';
 import type { Overview } from './overview';
 import { roles, type Role } from './squad';
 import { memoryTextLimit } from './squad-memory';
+import { showSetupValue } from './project-setup';
 import { skillDescriptionLimit, skillInstructionsLimit, skillNameLimit } from './squad-customizations';
 import type { TranscriptItem } from './squad-transcript';
 import { highestUse } from './usage-status';
@@ -211,7 +212,7 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
     } : null, busy };
   };
   const workflowTool = (name: string, description: string, readOnly: boolean,
-    properties: Properties, run: McpTool['run']): McpTool =>
+    properties: Properties, run: McpTool['run'], required?: string[]): McpTool =>
     tool(`xdev_${name}`, description, readOnly, properties, async (args, signal) => {
       squad.customizations.requireTool('xdev_sdlc');
       if (readOnly) return run(args, signal);
@@ -224,7 +225,7 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
         host?.audit?.(name, false, args, error);
         throw error;
       }
-    });
+    }, required);
 
   const findTerminal = async (id: unknown): Promise<TerminalProfile> => {
     const profile = (await profiles.list()).find(candidate => terminalProfileId(candidate) === id);
@@ -410,6 +411,26 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
           return status();
         });
     }),
+    workflowTool('workflow_approve_override', 'Approve the Verify stage of the SDLC workflow although checks failed or none ran. The workflow records that the stage was approved with failing checks. Always asks the user first, with how many checks failed. Use only when the user asks.', false, {
+      ...stageArgs, output: { type: 'string', maxLength: workflowOutputLimit, description: 'The stage result to record. The saved draft when omitted.' }
+    }, async ({ workflowId, step, output }, signal) => {
+      const { workflow } = squad.snapshot();
+      const stage = workflowStage(workflow);
+      if (!workflow || !stage || workflow.id !== workflowId || workflow.approved.length !== step) throw new Error('The workflow has changed. Get the current workflow status.');
+      if (stage.kind !== 'verify') throw new Error('Only the Verify stage can be approved with failing checks.');
+      const checks = workflow.checks ?? [];
+      const failed = checks.filter(check => !check.ok).length;
+      if (checks.length && !failed) throw new Error('Every check passed. Approve the stage with xdev_workflow_request_approval.');
+      const result = typeof output === 'string' && output.trim() ? output : workflow.draft;
+      if (!result) throw new Error('Give the stage result in output, or save a draft first.');
+      return afterYes('workflow_approve_override', { workflowId, step },
+        checks.length ? `${failed} of ${checks.length} checks failed. Approve Verify anyway?` : 'No checks ran. Approve Verify anyway?',
+        'The workflow records that this stage was approved with failing checks. Release can still ship the branch.', 'Approve with Failing Checks', signal, async () => {
+          squad.customizations.requireTool('xdev_sdlc');
+          await squad.approveStage(workflowId, step, result, undefined, { override: true });
+          return { approved: true, ...status() };
+        });
+    }, ['workflowId', 'step']),
     workflowTool('workflow_report', 'Read a Markdown report of the SDLC workflow: stages, requirement traceability, runs, branches, checks, and release commits.', true,
       {}, () => ({ report: squad.workflowReport() })),
     workflowTool('workflow_request_approval', 'Ask a human to approve the saved draft in VS Code. Call only when expressly requested by the user. If declined or cancelled, do not retry.', false,
@@ -876,6 +897,18 @@ ${item.entry}`, item);
     if (!await confirm(plan.title, plan.detail, plan.label, signal)) return declinedByUser;
     return { done: true, ...await plan.apply() };
   };
+  /** The recommended project settings, split into what a client may save and what only the user sets. */
+  const projectPreset = async () => {
+    const { intro, changes } = await needs(delivery().projectPreset)();
+    return {
+      intro,
+      changes: changes.filter(change => !lockedSetting(change.key)),
+      // A preset value that names a program to run is never saved for a client.
+      leftOut: changes.filter(change => lockedSetting(change.key)).map(({ key, label, to }) => ({
+        key, label, to, reason: 'This setting decides which program runs. Only the user changes it, in VS Code (Project tab, Apply recommended settings).'
+      }))
+    };
+  };
   const squadReadTools = [
     squadReadTool('squad_status', 'See xDev Squad: whether a worker is running and what it is doing, the pending plan, the account each role uses, the account pool mode, and every kept run with the status of its steps (active, done, or stopped).', {}, async () => {
       const snapshot = squad.snapshot();
@@ -976,6 +1009,15 @@ ${item.entry}`, item);
       }
       return { skills: skills.map(({ id: skillId, name, description, enabled, instructions }) => ({ id: skillId, name, description: description || undefined, enabled, characters: instructions.length })) };
     }, []),
+    squadReadTool('project_preset', 'See the recommended project settings for this workspace and what they would change: the checks and worker commands its manifests declare, merge requests for its git host, approvals by a person, and the shared team board. Returns each setting that differs (key, from, to). Nothing is changed; xdev_project_apply_preset saves them.', {}, async () => {
+      const { intro, changes, leftOut } = await projectPreset();
+      return {
+        summary: changes.length || leftOut.length ? `${intro}.` : 'This project already uses the recommended settings.',
+        changes: changes.map(({ key, label, from, to }) => ({ key, label, from, to })),
+        ...(leftOut.length ? { leftOut } : {})
+      };
+    }),
+    squadReadTool('squad_mcp_servers', 'List the MCP servers Squad workers are given (xdevAi.squad.mcpServers): the tools and roles each is granted to, where it is defined, and any problem that keeps it from workers, and the servers in the project’s .mcp.json that are not given. Values of arguments, addresses, env, and headers are never returned, only the command name, the host, and the env and header names. There is no tool to add a server, because a server is a program that runs on this machine: the user adds it in VS Code (Squad view, Project tab, MCP). Remove one with xdev_squad_mcp_server_remove.', {}, () => needs(delivery().mcpServers)()),
     squadReadTool('notion_status', 'See whether Notion is connected for shared documents in this window, the documents page, and the automatic publishing settings. Connecting needs the user at VS Code, who types the integration secret there.', {},
       async () => squad.notion ? squad.notion.status() : { connected: false, note: 'Notion is not available in this window.' }),
     squadReadTool('artifacts_list', 'List the documents every account of this project shares, such as designs, reports, and specs: name, kind, description, who saved each one last, and its claude.ai page if it has one. Read one with xdev_artifact_read.', {}, async () => ({
@@ -1347,6 +1389,46 @@ ${item.entry}`, item);
         await squad.customizations.removeSkill(id);
         await squad.delivery?.skillsChanged?.();
       }, squadStillRuns);
+    }),
+    squadRunTool('skills_sync', 'Sync workspace skills now: with the sync folder (xdevAi.squad.syncFolder) when one is set, which pulls it, merges skills and Squad memory both ways, and commits locally, and then copies the enabled skills to every Claude Code account. Returns the summary of each. Nothing is pushed; the user pushes from VS Code.', {}, async () => {
+      const { folder, accounts: count } = await needs(delivery().syncSkills)();
+      return {
+        folder: folder
+          ? { path: folder.path, summary: folder.summary, ...(folder.committed ? { note: 'Committed locally in the sync folder and not pushed. The user pushes with Sync in the Squad view.' } : {}) }
+          : { note: 'No sync folder is set, so no folder was synced. The user chooses one in VS Code, in the Squad view or in xdevAi.squad.syncFolder.' },
+        accounts: {
+          count,
+          summary: count ? `Enabled skills are available to ${count} Claude Code account${count === 1 ? '' : 's'}.`
+            : 'Turn on xdevAi.squad.syncSkillsToProfiles and add a Claude Code account to share skills with workers.'
+        }
+      };
+    }),
+    squadRunTool('project_apply_preset', 'Save the recommended project settings from xdev_project_preset to the workspace’s .vscode/settings.json. Always asks the user first, showing every change. Settings that name a program to run are left out and returned as leftOut. Use only when the user asks.', {}, async (_args, signal) => {
+      const { intro, changes, leftOut } = await projectPreset();
+      const apply = needs(delivery().applyProjectPreset);
+      if (!changes.length) {
+        return { done: false, note: leftOut.length ? 'Nothing a client may save differs from the recommended settings.' : 'This project already uses the recommended settings.', ...(leftOut.length ? { leftOut } : {}) };
+      }
+      const detail = `${intro}:\n\n`
+        + changes.map(change => `${change.label}: ${showSetupValue(change.from)} → ${showSetupValue(change.to)}`).join('\n')
+        + '\n\nSaved to .vscode/settings.json.'
+        + (leftOut.length ? `\n\nNot changed: ${leftOut.map(item => item.label).join(', ')}. You set which program runs yourself, in the Project tab.` : '');
+      return afterYes('project_apply_preset', { keys: changes.map(change => change.key) }, `Save ${changes.length} recommended setting${changes.length === 1 ? '' : 's'}?`, detail, 'Save settings', signal, async () => ({
+        // Exactly the changes the user saw.
+        saved: await apply(changes.map(({ key, to }) => ({ key, to }))),
+        changes: changes.map(({ key, from, to }) => ({ key, from, to })),
+        ...(leftOut.length ? { leftOut } : {})
+      }), squadStillRuns);
+    }),
+    squadRunTool('squad_mcp_server_remove', 'Stop giving Squad workers an MCP server from xdev_squad_mcp_servers: its grant is removed from this project’s settings. The server stays in .mcp.json. Always asks the user first.', {
+      name: { type: 'string', maxLength: 40, description: 'The server name from xdev_squad_mcp_servers.' }
+    }, async ({ name }, signal) => {
+      const server = needs(delivery().mcpServers)().servers.find(candidate => candidate.name === name);
+      if (!server) throw new Error('Unknown server name. Call xdev_squad_mcp_servers.');
+      if (!server.removable) throw new Error('This server is not set in the project settings. The user removes it where it is defined (user settings).');
+      const remove = needs(delivery().removeMcpServer);
+      return afterYes('squad_mcp_server_remove', { name }, `Stop giving Squad workers the MCP server “${server.name}”?`,
+        'The server stays in .mcp.json; only the Squad grant is removed from this project\'s settings.', 'Remove', signal, () => remove(server.name), squadStillRuns);
     }),
     squadRunTool('artifact_remove', 'Remove a shared artifact for every account of this project. A page on claude.ai is not changed. Always asks the user first.', {
       name: { type: 'string', maxLength: artifactNameLimit, description: 'The artifact’s name or id.' }
