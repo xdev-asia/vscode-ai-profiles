@@ -89,7 +89,7 @@ test('an MCP client leads Squad: it hands tasks to accounts, runs the steps, and
   const names = () => xdevMcpTools(chat, accounts, list, host).map(tool => tool.name).filter(name => name.startsWith('xdev_squad'));
   assert.deepEqual(names(), []);
   squadLevel = 'read';
-  assert.deepEqual(names(), ['xdev_squad_status', 'xdev_squad_run', 'xdev_squad_team_requests', 'xdev_squad_team_board', 'xdev_squad_wait', 'xdev_squad_session', 'xdev_squad_chats', 'xdev_squad_worktrees', 'xdev_squad_storage', 'xdev_squad_mcp_servers']);
+  assert.deepEqual(names(), ['xdev_squad_status', 'xdev_squad_run', 'xdev_squad_team_requests', 'xdev_squad_team_board', 'xdev_squad_wait', 'xdev_squad_session', 'xdev_squad_step_activity', 'xdev_squad_chats', 'xdev_squad_worktrees', 'xdev_squad_storage', 'xdev_squad_mcp_servers']);
   squadLevel = 'run';
   const call = caller(xdevMcpTools(chat, accounts, list, host));
 
@@ -1055,4 +1055,55 @@ test('Verify with passing checks is not approved with the override', { timeout: 
   await assert.rejects(call('workflow_approve_override', { workflowId: id, step: 4 }), /Every check passed/);
   assert.deepEqual(asked, []);
   assert.equal(chat.snapshot().workflow.approved.length, 4);
+});
+
+test('a step is watched while it works: what its worker does arrives as it happens', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  let call;
+  let runId;
+  const seen = [];
+  const { chat, accounts, profiles } = await squadWith(roleNames, async request => {
+    if (!runId || request.role !== 'Implement') return;
+    request.onActivity({ kind: 'read', text: 'src/a.ts' });
+    request.onActivity({ kind: 'run', text: 'npm test' });
+    seen.push(await call('squad_step_activity', { runId }));
+    request.onActivity({ kind: 'edit', text: 'src/a.ts' });
+    // Asked for what came after the two entries it has: only the new one comes back, at once.
+    seen.push(await call('squad_step_activity', { runId, after: 2, waitSeconds: 5 }));
+    seen.push(await call('squad_step_activity', { runId, after: 3, waitSeconds: 0 }));
+  });
+  const host = { level: () => 'off', squadLevel: () => 'run', confirm: async () => false };
+  call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
+  const { plan } = await call('squad_submit_plan', { request: 'Ship', summary: 'One step', tasks: [{ role: 'Implement', brief: 'Do it' }] });
+  const { run } = await call('squad_approve_plan', { planId: plan.id, approver: 'human' });
+
+  // Before the step starts there is nothing to show.
+  const idle = await call('squad_step_activity', { runId: run.id });
+  assert.equal(idle.source, 'none');
+  assert.equal(idle.working, false);
+  assert.equal(idle.last, 0);
+
+  runId = run.id;
+  await call('squad_run_step', { runId, waitSeconds: 15 });
+  assert.equal(seen.length, 3);
+  const [live, next, quiet] = seen;
+  assert.equal(live.source, 'live');
+  assert.equal(live.working, true);
+  assert.equal(live.role, 'Implement');
+  assert.deepEqual(live.counts, { reads: 1, edits: 0, commands: 1, problems: 0 });
+  assert.deepEqual(live.items.map(item => [item.n, item.kind, item.text]), [[1, 'read', 'src/a.ts'], [2, 'run', 'npm test']]);
+  assert.equal(live.last, 2);
+  assert.equal(next.new, 1);
+  assert.deepEqual(next.items.map(item => [item.n, item.kind]), [[3, 'edit']]);
+  assert.equal(next.last, 3);
+  assert.equal(quiet.new, 0);
+
+  // Once it ended, the live log is gone and the step's result is shown; its session file does not exist in this test.
+  const ended = await call('squad_step_activity', { runId, step: 0 });
+  assert.equal(ended.working, false);
+  assert.equal(ended.status, 'done');
+  assert.equal(ended.summary, 'Implement finished');
+  assert.notEqual(ended.source, 'live');
+  await assert.rejects(call('squad_step_activity', { runId, step: 9 }), /no such step/);
+  await assert.rejects(call('squad_step_activity', { runId: 'nope' }), /Unknown run id/);
 });

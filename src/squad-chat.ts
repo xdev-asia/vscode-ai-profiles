@@ -312,7 +312,45 @@ interface ActiveRun {
   entries: SquadChatEntry[];
   status: string;
   live?: LiveActivity;
+  /** Everything the worker did in this piece of work, newest last, for watching it; `n` counts from 1. */
+  log?: StepActivityItem[];
+  logged?: number;
 }
+
+/** One thing a worker did or said, as shown when a step is watched. */
+export interface StepActivityItem {
+  /** Counts up from 1 within one source, so a watcher can ask for what came after the last one it has. */
+  n: number;
+  kind: string;
+  text: string;
+  time?: number;
+}
+
+/** What a step of a run is doing, or did. */
+export interface StepActivity {
+  runId: string;
+  step: number;
+  title: string;
+  role: Role;
+  account: string;
+  status: StepStatus;
+  /** The step works now, in this window. */
+  working: boolean;
+  brief: string;
+  summary?: string;
+  question?: string;
+  /** live: the tool calls of the step that works now. session: the transcript of the step's last session. none: nothing recorded yet. */
+  source: 'live' | 'session' | 'none';
+  since?: number;
+  counts?: { reads: number; edits: number; commands: number; problems: number };
+  sessionId?: string;
+  /** How many items the source has had; `items` holds the newest of them. */
+  total: number;
+  items: StepActivityItem[];
+  note?: string;
+}
+
+const stepLogLimit = 300;
 
 interface StartedRun {
   finished: Promise<SquadChatEntry[]>;
@@ -1351,6 +1389,40 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     if (profile.provider === 'codex') return { session, items: await readCodexTranscript(profile.configDir, session.sessionId, tree.path) };
     if (profile.provider !== 'claude') throw new Error(`A transcript can be shown for Claude Code and Codex sessions only. Resume this ${terminalProviders[profile.provider].name} session in a terminal to read it.`);
     return { session, items: await readTranscript(join(sessionFolder(profile.configDir, tree.path), `${session.sessionId}.jsonl`), tree.path) };
+  }
+
+  /**
+   * What a step of a run is doing or did, for watching it: the tool calls of the step while it works in this
+   * window, else the transcript of the last session of its role. Without a step: the current one, or the last.
+   */
+  async stepActivity(id: unknown, stepInput?: unknown): Promise<StepActivity> {
+    const record = this.run(id);
+    if (!record) throw new Error('This run is no longer available.');
+    const current = record.status === 'active' ? this.currentStep(record) : -1;
+    const index = typeof stepInput === 'number' && Number.isInteger(stepInput) ? stepInput : current >= 0 ? current : record.steps.length - 1;
+    const step = record.steps[index];
+    if (!step) throw new Error('This run has no such step.');
+    const job = this.working.get(record.id);
+    const working = Boolean(job) && index === current;
+    const base = {
+      runId: record.id, step: index, title: runName(record), role: step.role, account: step.profile, status: step.status, working, brief: step.brief,
+      ...(step.summary ? { summary: step.summary } : {}), ...(step.status === 'blocked' && step.question ? { question: step.question } : {})
+    };
+    if (working && job?.live) {
+      const { since, reads, edits, commands, problems } = job.live;
+      return { ...base, source: 'live', since, counts: { reads, edits, commands, problems: problems ?? 0 }, total: job.logged ?? 0, items: job.log ?? [] };
+    }
+    const session = [...record.sessions].reverse().find(candidate => candidate.role === step.role && (!step.repo || !candidate.repo || candidate.repo === step.repo));
+    if (!session) return { ...base, source: 'none', total: 0, items: [] };
+    try {
+      const { items } = await this.transcript(record.id, session.sessionId);
+      return {
+        ...base, source: 'session', sessionId: session.sessionId, total: items.length,
+        items: items.map((item, at) => ({ n: at + 1, kind: item.kind, text: item.text, ...(item.time ? { time: item.time } : {}) })).slice(-stepLogLimit)
+      };
+    } catch (error) {
+      return { ...base, source: 'none', total: 0, items: [], note: error instanceof Error ? error.message : 'The session could not be read.' };
+    }
   }
 
   /** The finished, committed runs that can be combined with this one: the other tasks of its parallel plan. */
@@ -2892,10 +2964,14 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
 
   private track(run: ActiveRun, role: Role, profile: string): (activity: WorkerActivity) => void {
     run.live = { role, profile, since: Date.now(), items: [], reads: 0, edits: 0, commands: 0 };
+    run.log = [];
+    run.logged = 0;
     const live = run.live;
     return activity => {
       if (run.live !== live) return;
       live.items = [...live.items, { ...activity, time: Date.now() }].slice(-liveItems);
+      run.logged = (run.logged ?? 0) + 1;
+      run.log = [...(run.log ?? []), { n: run.logged, kind: activity.kind, text: activity.text, time: Date.now() }].slice(-stepLogLimit);
       if (activity.kind === 'read' || activity.kind === 'search') live.reads++;
       else if (activity.kind === 'edit') live.edits++;
       else if (activity.kind === 'run') live.commands++;

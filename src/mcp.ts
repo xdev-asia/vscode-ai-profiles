@@ -985,6 +985,37 @@ ${item.entry}`, item);
         note: sharedTextNote, entries: items.length, shown: shown.length, items: shown
       };
     }, ['runId']),
+    squadReadTool('squad_step_activity', 'Watch one step of a run as it happens: each file its worker reads or edits and each command it runs while the step works, or the transcript of its last session once it ended. Without step: the current step. To follow it live, call again with after set to the "last" number you got and waitSeconds: the call returns as soon as there is something new. The Squad Board shows the same when a task is clicked.', {
+      ...runArg,
+      step: { type: 'integer', minimum: 0, maximum: 100, description: 'The step index from xdev_squad_run.' },
+      last: { type: 'integer', minimum: 1, maximum: 200, description: 'How many of the newest entries to return; 40 when omitted.' },
+      after: { type: 'integer', minimum: 0, description: 'The "last" number of your previous call. Only entries after it are returned.' },
+      waitSeconds: { type: 'integer', minimum: 0, maximum: maxWaitSeconds, description: `With after: how long to wait for a new entry, at most ${maxWaitSeconds}.` }
+    }, async ({ runId, step, last, after, waitSeconds }, signal) => {
+      const record = findRun(runId);
+      const index = typeof step === 'number' && Number.isInteger(step) ? step : undefined;
+      const seen = typeof after === 'number' && Number.isFinite(after) ? Math.max(0, Math.floor(after)) : undefined;
+      const end = Date.now() + (typeof waitSeconds === 'number' && Number.isFinite(waitSeconds) ? Math.max(0, Math.min(maxWaitSeconds, waitSeconds)) : 0) * 1_000;
+      let activity = await squad.stepActivity(record.id, index);
+      const first = activity.source;
+      // A step that ends, or starts, while this waits is news too.
+      while (seen !== undefined && activity.total <= seen && activity.source === first && Date.now() < end) {
+        signal.throwIfAborted();
+        await new Promise(resolve => setTimeout(resolve, 500));
+        activity = await squad.stepActivity(record.id, index);
+      }
+      // Numbers start again when the source changes from the live step to its session.
+      const fresh = seen === undefined || activity.total < seen || activity.source !== first ? activity.items : activity.items.filter(item => item.n > seen);
+      const wanted = typeof last === 'number' && Number.isFinite(last) ? Math.max(1, Math.min(200, Math.floor(last))) : 40;
+      let shown = fresh.slice(-wanted).map(item => ({ n: item.n, kind: item.kind, at: iso(item.time), text: clip(item.text, 2_000) }));
+      while (shown.length > 1 && shown.reduce((sum, item) => sum + item.text.length, 0) > 40_000) shown = shown.slice(1);
+      const { items: _items, since, total, brief, summary, ...rest } = activity;
+      return {
+        ...rest, brief: clip(brief, 1_000), summary: summary === undefined ? undefined : clip(summary, 4_000),
+        seconds: since === undefined ? undefined : Math.round((Date.now() - since) / 1_000),
+        note: activity.note ?? sharedTextNote, last: total, ...(seen === undefined ? {} : { new: fresh.length }), shown: shown.length, items: shown
+      };
+    }, ['runId']),
     squadReadTool('squad_chats', 'List the Squad chat sessions: the one shown and the kept ones. Open one with xdev_squad_open_chat.', {}, () => ({
       chats: squad.snapshot().chats.map(({ id, title, time, active }) => ({ id, title, startedAt: iso(time), active }))
     })),

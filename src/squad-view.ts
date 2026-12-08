@@ -1194,6 +1194,13 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     panel.webview.onDidReceiveMessage(async message => {
       if (message?.type === 'ready') return this.postBoard();
       if (message?.type === 'open') return this.open('chat');
+      if (message?.type === 'watch' || message?.type === 'unwatch') {
+        // The live view of one task: sent again every second while it is open.
+        clearInterval(this.watchTimer);
+        this.watching = message.type === 'watch' && typeof message.id === 'string' ? message.id : undefined;
+        if (this.watching) this.watchTimer = setInterval(() => void this.postWatch(), 1_000);
+        return this.postWatch();
+      }
       if (message?.type === 'teamSettings') return vscode.commands.executeCommand('workbench.action.openSettings', 'xdevAi.squad.team');
       if (!['move', 'teamRequest', 'teamStage', 'teamSync'].includes(message?.type)) return;
       let reply: { error?: string; text?: string };
@@ -1212,8 +1219,41 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       void panel.webview.postMessage({ type: 'moved', ...reply });
     });
     panel.onDidDispose(() => {
-      if (this.board === panel) this.board = undefined;
+      if (this.board !== panel) return;
+      this.board = undefined;
+      this.watching = undefined;
+      clearInterval(this.watchTimer);
     });
+  }
+
+  private watching?: string;
+  private watchTimer?: ReturnType<typeof setInterval>;
+  private watchBusy = false;
+
+  /** Sends what the watched task is doing to the board. A task that is gone closes the view. */
+  private async postWatch(): Promise<void> {
+    const id = this.watching;
+    if (!id || !this.board?.visible || this.watchBusy) return;
+    this.watchBusy = true;
+    try {
+      const snapshot = this.teamChat.snapshot();
+      const card = findCard(kanbanBoard({ runs: snapshot.runs, plan: snapshot.plan, busyRuns: snapshot.busyRuns, workflow: snapshot.workflow }), id);
+      let activity: unknown;
+      if (card?.kind === 'step' && card.runId) {
+        const found = await this.teamChat.stepActivity(card.runId, card.index);
+        activity = { ...found, items: found.items.map(item => ({ ...item, text: item.text.length > 2_000 ? `${item.text.slice(0, 1_999)}…` : item.text })) };
+      } else if (card) {
+        activity = {
+          title: card.title, role: card.role, account: card.profile, status: 'planned', working: false, brief: card.brief, source: 'none', total: 0, items: [],
+          note: 'This task starts after the plan is approved.'
+        };
+      }
+      if (this.watching === id) void this.board?.webview.postMessage({ type: 'watch', id, activity });
+    } catch (error) {
+      if (this.watching === id) void this.board?.webview.postMessage({ type: 'watch', id, error: error instanceof Error ? error.message : 'Could not read this task.' });
+    } finally {
+      this.watchBusy = false;
+    }
   }
 
   /** Approves the pending plan after the user confirms, as the Approve plan button in the @xdev chat asks. */
