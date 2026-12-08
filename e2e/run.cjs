@@ -4,6 +4,7 @@
 //   node e2e/run.cjs          the main suite
 //   node e2e/run.cjs busy     the fixed MCP port is held by another program
 //   node e2e/run.cjs sdlc     an SDLC workflow from requirements to a release commit, in a fresh project
+//   node e2e/run.cjs commands what Squad workers get in a monorepo: folder commands, worktree setup, commits, checks
 const { execFileSync } = require('node:child_process');
 const { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } = require('node:fs');
 const { createServer } = require('node:net');
@@ -14,6 +15,7 @@ const { runTests } = require('@vscode/test-electron');
 const root = join(__dirname, '..');
 const busy = process.argv[2] === 'busy';
 const sdlc = process.argv[2] === 'sdlc';
+const commands = process.argv[2] === 'commands';
 
 // A window started from a VS Code terminal or a Claude Code session must not inherit either.
 for (const key of Object.keys(process.env)) if (/^(VSCODE_|ELECTRON_|CLAUDE|ANTHROPIC)/i.test(key)) delete process.env[key];
@@ -28,6 +30,14 @@ for (const key of Object.keys(process.env)) if (/^(VSCODE_|ELECTRON_|CLAUDE|ANTH
   git('init', '-b', 'main');
   writeFileSync(join(folder, 'README.md'), '# Trial\n');
   writeFileSync(join(folder, '.mcp.json'), JSON.stringify({ mcpServers: { docs: { type: 'http', url: 'https://mcp.example.com/mcp' } } }, null, 2));
+  if (commands) {
+    // A folder of a monorepo: its scripts show where a command ran, and one fails, for the worker-commands steps.
+    mkdirSync(join(folder, 'api'));
+    writeFileSync(join(folder, 'api', 'setup.cjs'), "require('node:fs').writeFileSync('.setup-ran', process.cwd());\nconsole.log('set up in ' + process.cwd());\n");
+    writeFileSync(join(folder, 'api', 'check.cjs'), "console.log('checked in ' + process.cwd());\n");
+    writeFileSync(join(folder, 'api', 'broken.cjs'), "console.error('the setup is broken');\nprocess.exit(3);\n");
+    writeFileSync(join(folder, '.gitignore'), '.setup-ran\n');
+  }
   git('add', '.');
   git('config', 'user.name', 'xDev e2e');
   git('config', 'user.email', 'e2e@example.invalid');
@@ -45,7 +55,11 @@ for (const key of Object.keys(process.env)) if (/^(VSCODE_|ELECTRON_|CLAUDE|ANTH
   const windows = process.platform === 'win32';
   const claude = join(work, windows ? 'claude.cmd' : 'claude');
   const fake = join(__dirname, 'fake-claude.cjs');
-  writeFileSync(claude, windows ? `@echo off\r\nnode "${fake}" %*\r\n` : `#!/bin/sh\nexec node "${fake}" "$@"\n`);
+  // Each headless run of the stand-in adds what it was given (arguments, folder, prompt) to this file.
+  const workerLog = join(work, 'worker-log.jsonl');
+  writeFileSync(claude, windows
+    ? `@echo off\r\nset "XDEV_E2E_WORKER_LOG=${workerLog}"\r\nnode "${fake}" %*\r\n`
+    : `#!/bin/sh\nXDEV_E2E_WORKER_LOG='${workerLog}' exec node "${fake}" "$@"\n`);
   if (!windows) chmodSync(claude, 0o755);
   // Stands in for the GitHub CLI (fake-gh.cjs) in the SDLC suite: it serves one issue and logs the comments.
   const gh = join(work, windows ? 'gh.cmd' : 'gh');
@@ -84,7 +98,8 @@ for (const key of Object.keys(process.env)) if (/^(VSCODE_|ELECTRON_|CLAUDE|ANTH
         '--disable-workspace-trust', '--skip-welcome', '--skip-release-notes', '--disable-updates', '--disable-gpu'
       ],
       extensionTestsEnv: {
-        XDEV_E2E_ROOT: root, XDEV_E2E_ACCOUNT: terminalProfileId(profile),
+        XDEV_E2E_ROOT: root, XDEV_E2E_ACCOUNT: terminalProfileId(profile), XDEV_E2E_WORKER_LOG: workerLog,
+        ...(commands ? { XDEV_E2E_PART: 'commands' } : {}),
         ...(busy ? { XDEV_E2E_BUSY_PORT: String(busyPort) } : {}),
         ...(sdlc ? { XDEV_E2E_GH_LOG: ghLog, XDEV_E2E_REMOTE: remote, XDEV_E2E_WORK: work } : {})
       }

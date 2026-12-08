@@ -52,6 +52,9 @@ test('MCP controls the shared workflow and requires approval for the current dra
     terminals: [{ id: 'claude:id', name: 'Personal', provider: 'claude', signedIn: null }]
   });
   assert.equal((await call('workflow_status')).workflow, null);
+  const wrong = await invoke('workflow_start', { brief: 'Add pagination', breif: 'typo' });
+  assert.equal(wrong.isError, true);
+  assert.match(wrong.content[0].text, /xdev_workflow_start does not take the argument "breif"\. Valid arguments: .*brief/);
   const { workflow } = await call('workflow_start', { brief: 'Add pagination' });
   const stage = { workflowId: workflow.id, step: 0 };
   assert.equal((await call('workflow_stage_context', stage)).brief, 'Add pagination');

@@ -113,7 +113,7 @@ test('a Claude Code Lead plans and workers run headless in one worktree with sha
   assert.equal(implement.cwd, worktrees.created[0].path);
   assert.equal(review.cwd, worktrees.created[0].path, 'Review sees the uncommitted Implement changes');
   assert.equal(implement.mode, 'work');
-  assert.match(implement.system, /run each allowed command on its own/);
+  assert.match(implement.system, /Run an allowed command exactly as it is listed: an entry such as "cd api && python -m uv run pytest" runs in that folder/);
   assert.equal(implement.profile.name, 'Implement account');
   assert.deepEqual(JSON.parse(review.prompt).previous, [{ role: 'Implement', status: 'done', summary: 'Added GET /health', files: ['src/health.ts'] }]);
   assert.deepEqual(JSON.parse(review.prompt).memory, ['Health checks live in src/health.ts', 'Use Fastify, not Express']);

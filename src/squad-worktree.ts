@@ -324,7 +324,7 @@ export class Worktrees {
     if (staged.length) {
       const email = (await this.run(['config', 'user.email'], worktree.path).catch(() => '')).trim();
       const identity = email ? [] : ['-c', 'user.name=xDev Squad', '-c', 'user.email=squad@xdev.invalid'];
-      await this.run([...identity, 'commit', '--no-verify', '-q', '-m', message.slice(0, 200)], worktree.path);
+      await this.run([...identity, 'commit', '--no-verify', '-q', '-m', message.slice(0, 8_000)], worktree.path);
     }
     const stat = (await this.run(['diff', '--stat', worktree.base, 'HEAD'], worktree.path)).trim();
     const files = (await this.run(['diff', '--name-only', worktree.base, 'HEAD'], worktree.path)).split('\n').filter(Boolean).length;

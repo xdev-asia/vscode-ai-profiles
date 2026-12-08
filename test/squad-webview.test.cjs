@@ -168,7 +168,7 @@ test('the Project tab shows where settings come from, the workers\' MCP servers,
   assert.equal(ui.$('#project-name').textContent, 'clinic-suite');
   const settings = ui.$$('#project-settings dt').map((term, index) => [term.textContent, ui.$$('#project-settings dd')[index].textContent]);
   assert.deepEqual(settings.find(([label]) => label === 'Worktrees start from'), ['Worktrees start from', 'origin/dev project']);
-  assert.deepEqual(settings.find(([label]) => label.trim() === 'apps/web-portal'), ['  apps/web-portal', 'npx vitest run project']);
+  assert.deepEqual(settings.find(([label]) => label.trim() === 'apps/web-portal'), ['  apps/web-portal', 'adds npx vitest run project'], 'a repository list adds to workerAllowedCommands');
   assert.deepEqual(settings.find(([label]) => label.startsWith('Clean up')), ['Clean up merged or pushed runs', 'after 7 days']);
 
   const servers = ui.$$('#project-mcp li');

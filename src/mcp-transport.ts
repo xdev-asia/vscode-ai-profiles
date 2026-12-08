@@ -58,6 +58,19 @@ export function validMcpToken(token: unknown): token is string {
   return typeof token === 'string' && /^[a-f0-9]{64}$/.test(token);
 }
 
+/**
+ * Names the arguments a tool does not take and lists the ones it does, so a client can correct the call.
+ * Undefined when every argument is known.
+ */
+export function unknownArguments(tool: Pick<Tool, 'name' | 'inputSchema'>, args: Record<string, unknown>): string | undefined {
+  const properties = tool.inputSchema.properties ?? {};
+  const unknown = Object.keys(args).filter(key => !Object.hasOwn(properties, key));
+  if (!unknown.length) return undefined;
+  const valid = Object.keys(properties);
+  const names = unknown.slice(0, 5).map(key => `"${key.slice(0, 60)}"`).join(', ');
+  return `${tool.name} does not take ${unknown.length > 1 ? 'the arguments' : 'the argument'} ${names}${unknown.length > 5 ? ' and more' : ''}. ${valid.length ? `Valid arguments: ${valid.join(', ')}.` : 'It takes no arguments.'}`;
+}
+
 export async function startMcp(version: string, tools: readonly McpTool[], options: McpOptions = {}): Promise<McpConnection> {
   const port = options.port ?? 0;
   if (!Number.isSafeInteger(port) || port < 0 || port > 65535) throw new Error('Use an MCP port from 0 to 65535.');
@@ -106,9 +119,8 @@ export async function startMcp(version: string, tools: readonly McpTool[], optio
       try {
         if (!tool) throw new Error('Unknown xDev AI tool.');
         const args = params.arguments ?? {};
-        if (Object.keys(args).some(key => !Object.hasOwn(tool.inputSchema.properties ?? {}, key))) {
-          throw new Error('Unexpected tool argument.');
-        }
+        const unknown = unknownArguments(tool, args);
+        if (unknown) throw new Error(unknown);
         const requestSignal = AbortSignal.any([lifecycle.signal, disconnected.signal, signal]);
         requestSignal.throwIfAborted();
         const result = await tool.run(args, requestSignal);

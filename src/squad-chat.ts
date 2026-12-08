@@ -13,8 +13,8 @@ import { readCodexTranscript, readTranscript, type TranscriptItem } from './squa
 import { suggestRepository } from './squad-codegraph';
 import { codexGitReadOnly } from './squad-codex';
 import {
-  limitReached, parseGateOutput, parsePlanOutput, parseWorkerOutput, summaryLimit, workerModel, type ActivityKind, type WorkerActivity, type WorkerMode, type WorkerRequest,
-  type WorkerResult, type WorkerSettings
+  limitReached, parseGateOutput, parsePlanOutput, parseWorkerOutput, summaryLimit, withTrailers, workerModel, type ActivityKind, type WorkerActivity, type WorkerMode, type WorkerRequest,
+  type WorkerResult, type WorkerSettings, type DroppedCommand
 } from './squad-worker';
 import type { FileChange, PushResult, RunWorktree, Worktrees } from './squad-worktree';
 import { terminalProfileId, terminalProviders, type TerminalProfile, type TerminalProvider } from './terminal-profiles';
@@ -161,6 +161,8 @@ export interface RunStep extends Job {
   answer?: string;
   /** In a combined run: the left-out run whose branch this step merges, resolving its conflicts. */
   resolves?: string;
+  /** The commit message an Implement worker wrote for its change, without trailers. */
+  commitMessage?: string;
 }
 
 /** One repository's worktree in a run. */
@@ -172,6 +174,11 @@ export interface RunTree extends RunWorktree {
   files?: number;
   pushed?: PushResult & { time: number };
   merged?: number;
+  /**
+   * xdevAi.squad.worktreeSetupCommands run in this worktree before its first worker. "done" once every command passed;
+   * a failed command stops the step, and the next attempt runs the commands that have not passed.
+   */
+  setup?: { done: boolean; checks: VerifyCheck[] };
   /** The deploy merge request opened for this repository, and the last health check. */
   deploy?: { from: string; to?: string; url?: string; time: number; health?: { url: string; status: number; time: number } };
 }
@@ -211,6 +218,8 @@ export interface RunRecord {
   /** Tokens used by the steps whose CLI reports them and no cost. */
   tokens?: number;
   sessions: RunSession[];
+  /** The last time xdev_squad_verify ran the quality-gate commands in the run's worktrees. */
+  verify?: { time: number; running?: boolean; checks: VerifyCheck[] };
 }
 
 /** A finished run, kept after the run itself is removed so the panel can show trends. */
@@ -322,6 +331,15 @@ export function workerCli(job: { kind?: AgentKind; accountId: string }): Termina
   return job.kind !== 'claude' ? undefined : workerProviders.find(provider => job.accountId.startsWith(`${provider}:`)) ?? 'claude';
 }
 
+/**
+ * A Python virtual environment linked from the checkout runs the checkout's code: an editable install points at the
+ * checkout's folders. Says so for each linked venv.
+ */
+export function venvNotes(linked: readonly string[]): string[] {
+  return linked.filter(path => /(^|\/)\.?venv$/.test(path)).map(path =>
+    `${path} is linked from your checkout, so tests in the worktree may import your checkout's code instead of the worktree's. Remove it from xdevAi.squad.worktreeLinks and create it with xdevAi.squad.worktreeSetupCommands, such as { "cwd": "api", "command": "uv sync" }`);
+}
+
 /** What SquadChat needs from VS Code to run Claude Code and Codex workers. Absent in text-only setups and in tests. */
 export interface WorkerHost {
   /** The terminal accounts of every provider. Their folders are what no worker may read. */
@@ -335,6 +353,10 @@ export interface WorkerHost {
   worktrees: Pick<Worktrees, 'create' | 'commit' | 'remove' | 'changes' | 'changedFiles' | 'discard'> & Partial<Pick<Worktrees, 'setup' | 'mergeBranch' | 'mergedInto' | 'startMerge' | 'finishMerge' | 'abortMerge'>>;
   /** Paths, such as node_modules, linked from the main checkout into each new worktree. */
   worktreeLinks?(): readonly string[];
+  /** Commands that prepare a new worktree of a repository, such as "cd api && uv sync"; run through check(). */
+  setupCommands?(repo: string): readonly string[];
+  /** Trailers added to every commit of a run, and the convention Implement workers write commit messages in. */
+  commitOptions?(): { trailers: readonly string[]; convention?: string };
   /** The branch new worktrees start from, such as origin/dev; HEAD when undefined. */
   baseBranch?(repo?: string): string | undefined;
   /** Allowed commands per repository that differ from the workspace default. */
@@ -418,7 +440,7 @@ const claudeAlias = /^(?:haiku|sonnet|opus)\b/i;
 const textOnly = 'You are using a text API. You cannot access the workspace, edit files, or run commands. Do not claim that you did.';
 const headlessStart = (cli: string) => `You are a headless ${cli} worker in xDev Squad. Nobody can answer questions during the run: decide reasonably, or report status "blocked" with what you need and put the one question that would unblock you in "question"; its answer comes back into this session. Do not commit, push, or change git remotes; xDev commits the worktree for the user.`;
 const headlessEnd = 'Report through the required JSON fields and keep the summary short, because other agents read it.';
-const headless = `${headlessStart('Claude Code')} Shell commands are checked against an allowed list ("allowed_commands" when given, plus read-only git), and a command with pipes, redirects, ";", "&&", or "cd" is denied even when each part is allowed: run each allowed command on its own from the working directory, and create or edit files with the Write and Edit tools, not the shell. Use available skills when they apply. ${headlessEnd}`;
+const headless = `${headlessStart('Claude Code')} Shell commands are checked against an allowed list ("allowed_commands" when given, plus read-only git). Run an allowed command exactly as it is listed: an entry such as "cd api && python -m uv run pytest" runs in that folder of the repository, and "cd" into a folder of your working directory is allowed before any allowed command. Pipes, redirects, and ";" are denied even when each part is allowed. Create or edit files with the Write and Edit tools, not the shell. Use available skills when they apply. ${headlessEnd}`;
 /** Codex confines commands with its sandbox instead of an allowed list. */
 const headlessCodex = `${headlessStart('Codex')} Your commands run in a sandbox, and nothing can be approved during the run: a command the sandbox refuses fails. They can read the project; they can write only in the working directory and the temporary folder when your role changes files, and nowhere otherwise; they have no network access. Do not try to get around a refusal: report what you could not do. ${headlessEnd}`;
 /** For a Codex run that only reads, where git cannot use the work tree in Codex's sandbox. */
@@ -464,7 +486,7 @@ function workerText(result: WorkerResult): string {
     result.status === 'blocked' ? `Blocked: ${result.summary}` : result.summary,
     files.length ? `Files: ${files.slice(0, 12).join(', ')}${files.length > 12 ? ' …' : ''}` : '',
     result.tests ? `Tests: ${result.tests}` : '',
-    result.denied.length ? `Not allowed: ${result.denied.join('; ')}. Add safe commands to xdevAi.squad.workerAllowedCommands.` : ''
+    result.denied.length ? `Not allowed: ${result.denied.join('; ')}. Add safe commands to xdevAi.squad.workerAllowedCommands; for a folder of the repository, write { "cwd": "api", "command": "..." }.` : ''
   ].filter(Boolean).join('\n');
 }
 
@@ -580,6 +602,8 @@ export class SquadChat {
   private readonly released = new Set<(workflowId: string) => void>();
   /** Work in flight in this window: at most one chat request (key '') and one step per run (key: the run id). */
   private readonly working = new Map<string, ActiveRun>();
+  /** xdev_squad_verify checks in flight, by run id. */
+  private readonly verifying = new Map<string, Promise<VerifyCheck[]>>();
   /** The work the panel shows first. */
   private get active(): ActiveRun | undefined {
     return this.working.values().next().value;
@@ -663,11 +687,16 @@ export class SquadChat {
       id: plan.id,
       repos: plan.repos,
       ...(plan.parallel ? { parallel: true } : {}),
-      jobs: plan.jobs.map(({ role, brief, profile, kind, repo, model, accountId }) => ({
-        role, brief, profile, kind: kind ?? 'api' as AgentKind, ...(repo ? { repo } : {}), ...(model ? { model } : {}),
-        // The CLI a headless task runs, when it is not Claude Code.
-        ...(workerCli({ kind, accountId }) === 'codex' ? { cli: 'codex' as const } : {})
-      }))
+      jobs: plan.jobs.map(({ role, brief, profile, kind, repo, model, accountId }) => {
+        const commands = this.workerCommands({ role, kind, accountId, repo });
+        return {
+          role, brief, profile, kind: kind ?? 'api' as AgentKind, ...(repo ? { repo } : {}), ...(model ? { model } : {}),
+          // The CLI a headless task runs, when it is not Claude Code.
+          ...(workerCli({ kind, accountId }) === 'codex' ? { cli: 'codex' as const } : {}),
+          // The commands a headless Claude Code worker gets, and the configured entries it does not.
+          ...(commands ? { commands } : {})
+        };
+      })
     };
   }
 
@@ -1147,7 +1176,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
               const prepared = await this.host!.worktrees.setup?.(worktree, this.host!.worktreeLinks?.() ?? [])
                 .catch((error: Error) => ({ notes: [error.message], linked: [] as string[] }));
               trees.push({ ...worktree, target, ...(prepared?.linked.length ? { linked: prepared.linked } : {}) });
-              setupNotes.push(...(prepared?.notes ?? []).map(note => targets.length > 1 ? `${repoName(target)}: ${note}` : note));
+              setupNotes.push(...[...prepared?.notes ?? [], ...venvNotes(prepared?.linked ?? [])].map(note => targets.length > 1 ? `${repoName(target)}: ${note}` : note));
             }
           }
           records.push({
@@ -1405,6 +1434,59 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     return trees.find(tree => tree.target === step.repo) ?? (trees.length === 1 ? trees[0] : undefined);
   }
 
+  /**
+   * The shell commands a headless Claude Code worker of this job is given in "allowed_commands", and the configured
+   * entries that were left out with the reason. Undefined for workers that get no command list: reviewers, Codex, and API agents.
+   */
+  workerCommands(job: { role: Role; kind?: AgentKind; accountId: string; repo?: string }): { allowed: string[]; dropped: DroppedCommand[] } | undefined {
+    if (!this.host || job.role === 'Review' || workerCli(job) !== 'claude') return undefined;
+    const settings = this.host.settings(job.role, job.repo ?? '.');
+    return { allowed: [...settings.allowedCommands], dropped: [...settings.droppedCommands ?? []] };
+  }
+
+  /**
+   * Runs the quality-gate commands (xdevAi.sdlc.verifyCommands) in every worktree of a run, keeps the results on the
+   * run, and resolves with them. A second call while the checks run returns the same promise.
+   */
+  verifyRun(id: unknown): Promise<VerifyCheck[]> {
+    const record = this.run(id);
+    if (!record) return Promise.reject(new Error('Unknown run id.'));
+    const running = this.verifying.get(record.id);
+    if (running) return running;
+    const host = this.host;
+    if (!host?.check) return Promise.reject(new Error('Checks run only in a VS Code window with a workspace folder.'));
+    if (record.steps.some(step => step.status === 'running')) return Promise.reject(new Error('A step of this run is working. Run the checks when it ends.'));
+    const trees = (record.trees ?? []).filter(tree => existsSync(tree.path));
+    if (!trees.length) return Promise.reject(new Error(record.trees?.length ? 'The worktrees of this run were removed.' : 'This run has no worktree to check.'));
+    const plan = trees.map(tree => ({ repo: tree.target, cwd: tree.path, commands: [...(host.verifyCommands?.(tree.target === '.' ? undefined : tree.target) ?? [])] }));
+    if (!plan.some(target => target.commands.length)) {
+      return Promise.reject(new Error('Set the checks to run in xdevAi.sdlc.verifyCommands, such as "npm test" and "npm run lint".'));
+    }
+    const signal = new AbortController().signal;
+    const save = (checks: VerifyCheck[], running: boolean) => this.write(state => {
+      const saved = state.runs?.find(candidate => candidate.id === record.id);
+      if (saved) saved.verify = { time: Date.now(), ...(running ? { running } : {}), checks };
+    });
+    const work = (async () => {
+      const checks: VerifyCheck[] = [];
+      await save(checks, true);
+      try {
+        for (const target of plan) {
+          for (const command of target.commands) {
+            const result = await host.check!(target.cwd, command, signal);
+            checks.push({ repo: target.repo, command, ok: result.code === 0, code: result.code, ms: result.ms, output: result.output });
+          }
+        }
+      } finally {
+        await save(checks, false);
+        this.verifying.delete(record.id);
+      }
+      return checks;
+    })();
+    this.verifying.set(record.id, work);
+    return work;
+  }
+
   /** The next step the user can act on: the first one not done or skipped. */
   currentStep(record: RunRecord): number {
     return record.steps.findIndex(step => step.status !== 'done' && step.status !== 'skipped');
@@ -1439,6 +1521,41 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     if (input === undefined || input === null || input === '') return fallback;
     if (typeof input !== 'string' || !input.trim() || input.length > 4_000) throw new Error('Enter a step brief up to 4,000 characters.');
     return input.trim();
+  }
+
+  /**
+   * Runs xdevAi.squad.worktreeSetupCommands in a worktree before its first worker, such as installing the Python
+   * environment of api/ so that tests import the worktree's code and not the checkout's. Commands that passed are not
+   * run again. A failed command fails the step with its exit code and output.
+   */
+  private async setupTree(id: string, tree: RunTree, run: ActiveRun): Promise<void> {
+    const host = this.host!;
+    if (tree.setup?.done || !host.check) return;
+    const commands = [...(host.setupCommands?.(tree.target) ?? [])];
+    if (!commands.length) return;
+    const status = run.status;
+    const passed = new Set(tree.setup?.checks.filter(check => check.ok).map(check => check.command));
+    const checks = (tree.setup?.checks ?? []).filter(check => check.ok && commands.includes(check.command));
+    const save = (done: boolean) => this.updateRun(id, saved => {
+      const target = saved.trees?.find(candidate => candidate.target === tree.target);
+      if (target) target.setup = { done, checks: [...checks] };
+    }, run);
+    for (const command of commands.filter(candidate => !passed.has(candidate))) {
+      run.status = `Setting up the worktree: ${command.slice(0, 80)}…`;
+      this.changed();
+      const result = await host.check(tree.path, command, run.signal);
+      run.signal.throwIfAborted();
+      const check: VerifyCheck = { repo: tree.target, command, ok: result.code === 0, code: result.code, ms: result.ms, output: result.output };
+      checks.push(check);
+      if (!check.ok) {
+        await save(false);
+        const tail = result.output.trim().slice(-400);
+        throw new Error(`Worktree setup failed: "${command}"${tree.target !== '.' ? ` in ${repoName(tree.target)}` : ''} ${result.code === null ? 'was stopped' : `exited with ${result.code}`}.${tail ? ` Output: ${tail}` : ''} Fix the command in xdevAi.squad.worktreeSetupCommands, or the project, and run the step again.`);
+      }
+    }
+    await save(true);
+    run.status = status;
+    this.changed();
   }
 
   private updateRun(id: string, change: (record: RunRecord, state: Thread) => void, run?: ActiveRun): Promise<void> {
@@ -1527,6 +1644,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         await this.host!.checkDisk?.();
         await this.host!.prepare?.();
         const tree = this.treeFor(record, step)!;
+        await this.setupTree(id, tree, run);
         if (step.resolves) {
           const part = record.combined?.find(candidate => candidate.run === step.resolves);
           const theirs = this.run(step.resolves)?.trees?.find(candidate => candidate.target === tree.target && candidate.commit);
@@ -1588,6 +1706,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
               // The step was blocked on a question; this is the answer.
               your_question: step.answer ? step.question : undefined, answer: step.answer, merge: mergeNote || undefined,
               allowed_commands: commands,
+              commit_convention: step.role === 'Implement' ? this.host!.commitOptions?.().convention || undefined : undefined,
               // Names only: the values reach the worker's commands as environment variables, never the prompt.
               environment_variables: environment,
               previous: context.previous.length ? context.previous : undefined, changed_files: changed.length ? changed : undefined,
@@ -1698,6 +1817,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
           Object.assign(current, {
             question: result.question, answer: undefined,
             status: result.status, summary: result.summary, files: result.filesChanged, ms: elapsed(current),
+            ...(step.role === 'Implement' && result.commitMessage ? { commitMessage: result.commitMessage } : {}),
             costUsd: (current.costUsd ?? 0) + result.costUsd, problems: (current.problems ?? 0) + problems,
             ...(tokens ? { tokens: (current.tokens ?? 0) + tokens } : {})
           });
@@ -1872,6 +1992,16 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     if (record && this.currentStep(record) < 0) await this.closeRun(id, 'done', run);
   }
 
+  /**
+   * The message of a run's commit in one repository: the one the last Implement step there wrote, else the run's name,
+   * followed by the configured trailers.
+   */
+  commitMessage(record: RunRecord, tree: Pick<RunTree, 'target'>): string {
+    const written = record.steps.filter(step => step.role === 'Implement' && step.status === 'done' && step.commitMessage
+      && this.treeFor(record, step)?.target === tree.target).pop()?.commitMessage;
+    return withTrailers(written ?? runName(record), this.host?.commitOptions?.().trailers ?? []);
+  }
+
   private async closeRun(id: string, status: 'done' | 'stopped', run?: ActiveRun): Promise<void> {
     const record = this.run(id);
     if (!record) return;
@@ -1882,7 +2012,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       try {
         // A step that merges a left-out run closes or undoes its merge; one left open was interrupted.
         if (interrupted) await this.host!.worktrees.abortMerge?.(tree);
-        results.set(tree.target, await this.host!.worktrees.commit(tree, runName(record)));
+        results.set(tree.target, await this.host!.worktrees.commit(tree, this.commitMessage(record, tree)));
       } catch (error) {
         issues.push(`${(record.trees?.length ?? 0) > 1 ? `${repoName(tree.target)}: ` : ''}${error instanceof Error ? error.message : 'Could not commit the worktree.'}`);
       }
@@ -2234,7 +2364,8 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
         for (const tree of record.trees ?? []) {
           try {
             await this.host.writeChangelog(tree.path, output);
-            const result = await this.host.worktrees.commit(tree, releaseMessage(runName(record), current.workflow.issue, this.host.issueSettings?.().closeOnMerge ?? true));
+            const result = await this.host.worktrees.commit(tree, withTrailers(
+              releaseMessage(runName(record), current.workflow.issue, this.host.issueSettings?.().closeOnMerge ?? true), this.host.commitOptions?.().trailers ?? []));
             commits.set(record.id, [...(commits.get(record.id) ?? []), { target: tree.target, ...result }]);
             released.push({ repo: tree.target, ...(result.commit ? { commit: result.commit } : {}) });
           } catch (error) {
@@ -2898,7 +3029,7 @@ function releaseDraft(workflow: Workflow, runs: readonly TraceRun[]): string {
   ].join('\n').slice(0, workflowOutputLimit);
 }
 
-/** The release commit's message, with a reference that closes the workflow's issue when the branch is merged. Git keeps 200 characters. */
+/** The release commit's message, with a reference that closes the workflow's issue when the branch is merged. */
 function releaseMessage(title: string, issue: IssueRef | undefined, close: boolean): string {
   const reference = issue && close ? `\n\n${closingReference(issue)}` : '';
   return `Release notes: ${shorten(title, Math.max(20, 200 - 15 - reference.length))}${reference}`;

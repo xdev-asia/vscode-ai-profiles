@@ -16,6 +16,7 @@ import {
 import type { McpConnection, McpTool } from './mcp-transport';
 import { artifactContentLimit, artifactDescriptionLimit, artifactKinds, artifactNameLimit, type SquadArtifact } from './squad-artifacts';
 import { approvers, chatPromptLimit, poolModes, workerCli, workerProviders, type LiveActivity, type PoolMode, type DeliveryPlan, type RunRecord, type RunStep, type SquadChat, type SquadChatEntry } from './squad-chat';
+import type { DroppedCommand } from './squad-worker';
 import {
   maxNoteLength, maxTags, terminalProfileId, terminalProviderIds, type TerminalProfile, type TerminalProfiles, type TerminalProvider
 } from './terminal-profiles';
@@ -528,6 +529,13 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
 
   // Squad control: the connected client acts as the lead. It plans, hands tasks to accounts, and reads results.
   const squadLevel = () => host?.squadLevel?.() ?? 'off';
+  /** Configured command entries that no worker gets, with the setting each is in and why; undefined when there are none. */
+  const droppedView = (lists: readonly (readonly DroppedCommand[] | undefined)[]) => {
+    const seen = new Map<string, DroppedCommand>();
+    for (const item of lists.flatMap(list => list ?? [])) seen.set(`${item.setting ?? ''}
+${item.entry}`, item);
+    return seen.size ? [...seen.values()].map(({ entry, reason, setting }) => ({ entry, reason, setting })) : undefined;
+  };
   const stepView = (step: RunStep, index: number, brief: boolean) => ({
     index, role: step.role, account: step.profile, kind: step.kind ?? 'api', cli: workerCli(step), repo: step.repo, model: step.model, status: step.status,
     // In a combined run: the left-out run this step merges, resolving its conflicts.
@@ -537,6 +545,10 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
     ...(brief ? {} : {
       brief: clip(step.brief, 1_000), summary: step.summary === undefined ? undefined : clip(step.summary, 4_000),
       question: step.status === 'blocked' ? step.question : undefined,
+      // The commands this step's Claude Code worker is given as "allowed_commands"; absent for Review, Codex, and API steps.
+      effectiveAllowedCommands: squad.workerCommands(step)?.allowed,
+      // The commit message the Implement worker wrote; finishing the run commits with it and xdevAi.squad.commitTrailers.
+      commitMessage: step.commitMessage,
       files: step.files?.slice(0, 80), review: step.gate && { verdict: step.gate.verdict, reason: step.gate.reason, by: step.gate.by },
       costUsd: step.costUsd, tokens: step.tokens, seconds: step.ms === undefined ? undefined : Math.round(step.ms / 1_000), attempts: step.attempts
     })
@@ -550,9 +562,20 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
     combined: record.combined?.map(({ run, title, branch, merged, conflicts, resolved }) => ({ runId: run, task: clip(title, 200), branch, merged, conflicts, resolved })),
     steps: record.steps.map((step, index) => stepView(step, index, brief)),
     ...(brief ? {} : {
+      droppedCommands: droppedView(record.steps.map(step => squad.workerCommands(step)?.dropped)),
+      // The last xdev_squad_verify of this run; call it for the output of each command.
+      verify: record.verify && {
+        at: iso(record.verify.time), running: record.verify.running,
+        checks: record.verify.checks.map(check => ({ repo: check.repo, command: check.command, exitCode: check.code, ok: check.ok }))
+      },
       repositories: record.trees?.map(tree => ({
         repo: tree.target, branch: tree.branch, worktree: tree.path, commit: tree.commit, stat: tree.stat, filesChanged: tree.files,
-        pushed: Boolean(tree.pushed), merged: Boolean(tree.merged)
+        pushed: Boolean(tree.pushed), merged: Boolean(tree.merged),
+        // xdevAi.squad.worktreeSetupCommands run before the first worker; a failed one stops the step.
+        setup: tree.setup && {
+          done: tree.setup.done,
+          commands: tree.setup.checks.map(check => ({ command: check.command, exitCode: check.code, ok: check.ok, seconds: Math.round(check.ms / 100) / 10, output: clip(check.output, check.ok ? 300 : 2_000) }))
+        }
       })),
       // The Claude Code session of each headless step, which the user can continue from the run in VS Code.
       sessions: record.sessions.map(({ role, profile, sessionId, repo }) => ({ role, account: profile, sessionId, repo }))
@@ -560,7 +583,16 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
   });
   const planView = () => {
     const plan = squad.pendingPlan();
-    return plan ? { id: plan.id, parallel: plan.parallel, tasks: plan.jobs.map(job => ({ role: job.role, account: job.profile, kind: job.kind, cli: job.kind === 'claude' ? job.cli ?? 'claude' : undefined, repo: job.repo, model: job.model, brief: job.brief })) } : null;
+    return plan ? {
+      id: plan.id, parallel: plan.parallel,
+      tasks: plan.jobs.map(job => ({
+        role: job.role, account: job.profile, kind: job.kind, cli: job.kind === 'claude' ? job.cli ?? 'claude' : undefined, repo: job.repo, model: job.model, brief: job.brief,
+        // What the task's Claude Code worker will be given as "allowed_commands"; absent for Review, Codex, and API tasks.
+        effectiveAllowedCommands: job.commands?.allowed
+      })),
+      // Configured command entries that were left out, and why. Fix them in the setting named.
+      droppedCommands: droppedView(plan.jobs.map(job => job.commands?.dropped))
+    } : null;
   };
   const entryView = ({ author, profile, text }: SquadChatEntry) => ({ author, account: profile, text: clip(text, 2_000) });
   const liveView = (live: LiveActivity) => ({
@@ -691,8 +723,15 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
       };
     }),
     squadReadTool('squad_wait', 'Wait for Squad work to end, then return what Squad is doing. With runId: until that run’s step ends. Without: until one of the steps or requests in flight ends. Use after a tool returned finished false.', {
-      seconds: { type: 'integer', minimum: 1, maximum: maxWaitSeconds }, runId: runArg.runId
-    }, async ({ seconds, runId }, signal) => outcome(await settle(seconds, signal, maxWaitSeconds, runId), runId), []),
+      waitSeconds: { ...waitArg.waitSeconds, minimum: 1, description: `How long to wait, at most ${maxWaitSeconds}; the longest when omitted. The same name as in the other Squad tools.` },
+      seconds: { type: 'integer', minimum: 1, maximum: maxWaitSeconds, description: 'Deprecated: use waitSeconds.' },
+      runId: runArg.runId
+    }, async ({ waitSeconds, seconds, runId }, signal) => {
+      if (waitSeconds !== undefined && seconds !== undefined && waitSeconds !== seconds) {
+        throw new Error('Give only waitSeconds; seconds is its old name.');
+      }
+      return outcome(await settle(waitSeconds ?? seconds, signal, maxWaitSeconds, runId), runId);
+    }, []),
     squadReadTool('squad_session', 'Read what a worker did in one headless session of a run, when the step summary is not enough: what it was asked, what it said, each tool call, and what failed. Returns the newest entries; ask for more with last.', {
       ...runArg,
       sessionId: { type: 'string', maxLength: 80, description: 'A session id from xdev_squad_run. Without it, the newest session of the run.' },
@@ -774,6 +813,26 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
     }, async ({ runId, brief, waitSeconds }, signal) => {
       await squad.runStep(runId, brief || undefined);
       return outcome(await settle(waitSeconds, signal, maxWaitSeconds, runId), runId);
+    }, ['runId']),
+    squadRunTool('squad_verify', 'Run the quality-gate commands (xdevAi.sdlc.verifyCommands, or the allowed test, lint, and build commands) in every worktree of a run, and return each command’s exit code and the end of its output. Nothing is changed or committed. Returns finished false when the checks still run after waitSeconds; call it again for the result.', {
+      ...runArg, ...waitArg
+    }, async ({ runId, waitSeconds }, signal) => {
+      const record = findRun(runId);
+      const work = squad.verifyRun(record.id);
+      const limit = typeof waitSeconds === 'number' && Number.isFinite(waitSeconds) ? Math.max(0, Math.min(maxWaitSeconds, waitSeconds)) : maxWaitSeconds;
+      let timer: Parameters<typeof clearTimeout>[0];
+      const checks = await Promise.race([
+        work,
+        new Promise<undefined>((resolve, reject) => {
+          timer = setTimeout(resolve, limit * 1_000);
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        })
+      ]).finally(() => clearTimeout(timer));
+      if (!checks) return { finished: false, runId: record.id, note: 'The checks are still running. Call xdev_squad_verify again with the same run id for the result.' };
+      return {
+        finished: true, runId: record.id, passed: checks.every(check => check.ok),
+        checks: checks.map(check => ({ repo: check.repo, command: check.command, exitCode: check.code, ok: check.ok, seconds: Math.round(check.ms / 100) / 10, output: clip(check.output, 4_000) }))
+      };
     }, ['runId']),
     squadRunTool('squad_answer', 'Answer the question of a blocked step (see "question" in xdev_squad_run). The worker continues in the session where it asked, so it keeps what it had found. Returns like xdev_squad_run_step.', {
       ...runArg, answer: { type: 'string', maxLength: 4_000 }, ...waitArg

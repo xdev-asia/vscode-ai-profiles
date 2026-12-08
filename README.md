@@ -254,6 +254,31 @@ Assign a **Claude Code** terminal account (instead of an API profile) to a role 
   }
   ```
 
+  A repository's list **adds to** `workerAllowedCommands` and never replaces it. VS Code itself does not merge one list across scopes: a `workerAllowedCommands` value in the workspace settings replaces your user value. **Squad → Project** shows each setting with its scope.
+
+- **Commands in a folder of a monorepo.** Give the folder with `cwd`, or write `cd FOLDER && COMMAND`. Both forms mean the same:
+
+  ```json
+  "xdevAi.squad.workerAllowedCommands": [
+    "npm test",
+    { "cwd": "api", "command": "python -m uv run --python 3.14 pytest" },
+    "cd web && npm run lint"
+  ]
+  ```
+
+  The worker is told to run `cd api && python -m uv run --python 3.14 pytest` exactly as listed. Claude Code's permission rule covers the command part (`Bash(python -m uv run --python 3.14 pytest:*)`), and Claude Code allows the `cd` into a folder of the worktree.
+- **Entries a worker does not get.** An entry with a pipe, a redirect, `;`, a backslash, quotes, or PowerShell syntax is left out, because Claude Code checks each part of a chained command on its own. **Squad → Project** lists each entry under **Not given to workers** with the reason. Through MCP, every task of `xdev_squad_submit_plan` and `xdev_squad_approve_plan`, and every step of `xdev_squad_run`, carries `effectiveAllowedCommands` (what the worker gets) and `droppedCommands` (each left-out entry, its setting, and the reason).
+- **Prepare each new worktree.** A new worktree has no virtual environment or build output. `xdevAi.squad.worktreeSetupCommands` runs once in each new worktree, before its first worker, with the same entry forms. Give one list for every repository, or one per repository:
+
+  ```json
+  "xdevAi.squad.worktreeSetupCommands": {
+    "ai-studio": [{ "cwd": "api", "command": "python -m uv sync" }, { "cwd": "web", "command": "npm ci" }]
+  }
+  ```
+
+  The run shows each command's exit code and the end of its output. A failing command fails the step, with the command and its output in the step's summary, and no worker starts. Fix the command and run the step again. Setup commands do not run in an untrusted workspace.
+- **Commit messages.** Implement writes the commit message of its change. It follows `xdevAi.squad.commitConvention` (for example `Conventional Commits: type(scope): subject`), else the repository's `CLAUDE.md`, `CONTRIBUTING.md`, or `git log`. A run without one is committed with its title. xDev adds the lines of `xdevAi.squad.commitTrailers`, such as `Co-Authored-By: Name <mail>`, to the commit of each run and to the release commit, without repeating a line that is already there. Merge commits get no trailers.
+
 **Spend fewer tokens.**
 
 - **Chat sessions.** Click **New chat** for a new topic. Each chat keeps its own entries and its own Lead session; switch chats from the list above the team board. Worker runs are shared by all chats.
@@ -345,7 +370,11 @@ The reviewer is the account assigned to Lead and must differ from the account th
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `xdevAi.squad.workerAllowedCommands` | `npm test`, `npm run build`, `npm run lint` | Command prefixes Implement and Tests may run. Read-only git is always allowed. |
+| `xdevAi.squad.workerAllowedCommands` | `npm test`, `npm run build`, `npm run lint` | Command prefixes Implement and Tests may run, as text or `{ "cwd", "command" }`. Read-only git is always allowed. |
+| `xdevAi.squad.repositoryAllowedCommands` | `{}` | Commands per repository, added to `workerAllowedCommands`. |
+| `xdevAi.squad.worktreeSetupCommands` | `[]` | Commands that run once in each new worktree before its first worker, such as `uv sync` or `npm ci`. A failure fails the step. |
+| `xdevAi.squad.commitConvention` | `""` | How Implement writes commit messages. Empty: the repository's own convention. |
+| `xdevAi.squad.commitTrailers` | `[]` | Lines added to each run's commit and the release commit, such as `Co-Authored-By: Name <mail>`. |
 | `xdevAi.squad.workerBudgetUsd` | `1` | `--max-budget-usd` for each worker run. `0` turns the cap off. |
 | `xdevAi.squad.workerModels` | `{}` | Model per role, for example `{ "Review": "haiku" }`. |
 | `xdevAi.squad.workerTimeoutMinutes` | `20` | Stops a worker that runs too long. |
@@ -475,13 +504,13 @@ A connected client can act as the Squad lead: it plans the work, hands each task
 | --- | --- |
 | `off` (default) | No Squad tools. |
 | `read` | `xdev_squad_status` (the running step with its live activity, pending plan, role accounts, and every kept run with its status), `xdev_squad_run` (steps, results, AI reviews, branch, worktree, session ids, and diffs with `changes`), `xdev_squad_wait`, `xdev_squad_session` (the transcript of a worker session), `xdev_squad_team_requests` (teammates' requests waiting for you), `xdev_artifacts_list`, `xdev_artifact_read`. |
-| `run` | Also `xdev_squad_submit_plan`, `xdev_squad_approve_plan`, `xdev_squad_discard_plan`, `xdev_squad_run_step`, `xdev_squad_answer` (answers the question of a blocked step in its session), `xdev_squad_skip_step`, `xdev_squad_request_changes`, `xdev_squad_combine`, `xdev_squad_resolve`, `xdev_squad_finish_run`, `xdev_squad_merge`, `xdev_squad_push`, `xdev_squad_deploy`, `xdev_squad_team_answer`, `xdev_squad_stop`, `xdev_squad_ask` (a message to Squad's own Lead or a role), and `xdev_artifact_save`. |
+| `run` | Also `xdev_squad_submit_plan`, `xdev_squad_approve_plan`, `xdev_squad_discard_plan`, `xdev_squad_run_step`, `xdev_squad_answer` (answers the question of a blocked step in its session), `xdev_squad_skip_step`, `xdev_squad_request_changes`, `xdev_squad_combine`, `xdev_squad_resolve`, `xdev_squad_finish_run`, `xdev_squad_verify` (runs the verify commands in every worktree of a run and returns each exit code and the end of its output), `xdev_squad_merge`, `xdev_squad_push`, `xdev_squad_deploy`, `xdev_squad_team_answer`, `xdev_squad_stop`, `xdev_squad_ask` (a message to Squad's own Lead or a role), and `xdev_artifact_save`. |
 
 A plan has one to eight tasks. Each task names a role (Implement, Review, Tests), a brief, and optionally an `account` id from `xdev_accounts_list`; without one the task uses the account pool or the role's account. A task for a Claude Code account may also name a `model`, so the lead matches cost to difficulty: `haiku` for simple mechanical work, `sonnet` for most coding, `opus` for the hardest tasks. Without it the task uses the model configured for its role (`xdevAi.squad.workerModels`). The plan and each step show the chosen model. Tasks run in the order given, one at a time, and a role may appear more than once. The plan and every step also show in **xDev Squad → Chat**, where you can take over at any point: **Worker runs** lists each run with the state of its steps and a live feed of the step that is running, and **Resume … session** opens a finished headless step as an interactive Claude Code session under its account.
 
 **Run tasks in parallel.** For tasks that do not need each other's changes, the lead sets `parallel: true` on the plan. Approving it returns `runs`, one run per task, each with its own worktree and branch. The lead starts each with `xdev_squad_run_step` and `waitSeconds: 0`, then calls `xdev_squad_wait`, which returns each time one of them ends (with a `runId` it waits for that run). `xdev_squad_status` lists what works now under `workingRuns`, and `xdev_squad_stop` takes a `runId` to stop one run. At most `xdevAi.squad.maxParallelRuns` runs work at once; one run still works on one step at a time. When the runs are finished, `xdev_squad_combine` with their ids merges them into one new run and returns which merged and which were left out with their conflicting files. `xdev_squad_resolve` on the new run then adds an Implement step for each run that was left out, which merges it and resolves the conflicts when the lead runs it. Ask, for example: “Use xDev AI to add these three endpoints in parallel, one per account, on haiku.”
 
-Workers follow the same rules as a run started in the panel: a git worktree on a local branch `xdev/squad/<id>`, the allowed commands, the spending cap, and the MCP servers granted in project settings. A long step returns `finished: false` after its wait time and keeps working; the client calls `xdev_squad_wait`. `xdev_squad_finish_run` commits to the local branch.
+Workers follow the same rules as a run started in the panel: a git worktree on a local branch `xdev/squad/<id>`, the allowed commands, the spending cap, and the MCP servers granted in project settings. A long step returns `finished: false` after its wait time and keeps working; the client calls `xdev_squad_wait`. Every tool that waits takes `waitSeconds`; `xdev_squad_wait` still accepts its old name `seconds`. An unknown argument is refused with its name and the list of valid arguments. `xdev_squad_finish_run` commits to the local branch.
 
 **Merge, push, and deploy from the client.** These three always ask you first, with the same title and detail as the buttons on the Squad Board, in the client or in VS Code (see [Confirm changes away from VS Code](#confirm-changes-away-from-vs-code)):
 
@@ -616,7 +645,7 @@ npm run test:host
 npm run package
 ```
 
-`npm test` runs the unit tests. `npm run test:host` downloads VS Code once into `.vscode-test/`, opens the extension in a window with its own profile and a throwaway folder, and drives it from the extension host: folder setup, the MCP server and its token, a client that confirms and leads Squad, shared artifacts, and a second run where another program holds the fixed port. It needs no AI account: a stand-in for Claude Code does the work of the headless steps. On Linux without a display, run it under `xvfb-run -a`.
+`npm test` runs the unit tests. `npm run test:host` downloads VS Code once into `.vscode-test/`, opens the extension in a window with its own profile and a throwaway folder, and drives it from the extension host: folder setup, the MCP server and its token, a client that confirms and leads Squad, shared artifacts, a run in a monorepo that checks what each worker receives (its allowed commands, folder, and prompt), the worktree setup, commit messages, and `xdev_squad_verify`, and a run where another program holds the fixed port. It needs no AI account: a stand-in for Claude Code does the work of the headless steps. On Linux without a display, run it under `xvfb-run -a`.
 
 ## Release an extension version
 

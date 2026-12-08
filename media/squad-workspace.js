@@ -479,7 +479,12 @@ function mountSquadWorkspace(vscode) {
       ['Merge requests', `${settings.mergeRequests} → ${settings.mergeRequestTarget || 'remote default branch'}`, settings.mergeRequestTarget ? 'mergeRequestTarget' : 'mergeRequests'],
       ['Worker budget', `$${settings.budgetUsd} per step · ${settings.timeoutMinutes} min`, 'workerBudgetUsd'],
       ['Allowed commands', settings.allowedCommands.length ? settings.allowedCommands.join(', ') : 'read-only git only', 'workerAllowedCommands'],
-      ...commands.map(([repo, list]) => [`  ${repo}`, list.join(', ') || '—', 'repositoryAllowedCommands']),
+      // Lists are merged: a repository's entries are added to workerAllowedCommands, never in place of them.
+      ...commands.map(([repo, list]) => [`  ${repo}`, list.length ? `adds ${list.join(', ')}` : '—', 'repositoryAllowedCommands']),
+      ...(settings.droppedCommands ?? []).map(item => ['  Not given to workers', `${item.entry} · ${item.reason}`, item.setting?.replace(/\[.*$/, ''), { problem: item.reason }]),
+      ...Object.entries(settings.setupCommands ?? {}).filter(([, list]) => list.length)
+        .map(([repo, list]) => [repo === '*' ? 'Worktree setup' : `Worktree setup · ${repo}`, list.join(', '), 'worktreeSetupCommands']),
+      ['Commit messages', `${settings.commit?.convention ? settings.commit.convention.split('\n')[0].slice(0, 80) : 'the worker follows CLAUDE.md or git log'}${settings.commit?.trailers?.length ? ` · + ${settings.commit.trailers.join(', ')}` : ''}`, 'commitConvention'],
       ['Linked into worktrees', settings.worktreeLinks.join(', ') || 'nothing', 'worktreeLinks'],
       ['CodeGraph', settings.codegraph ? 'on' : 'off', 'codegraph'],
       ['Clean up merged or pushed runs', settings.cleanupAfterDays ? `after ${settings.cleanupAfterDays} days` : 'off', 'cleanupAfterDays'],

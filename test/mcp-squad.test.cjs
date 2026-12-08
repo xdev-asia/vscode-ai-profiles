@@ -175,7 +175,7 @@ test('a slow step returns before it ends, and the client waits for it', { timeou
   assert.match(started.note, /xdev_squad_wait/);
   await assert.rejects(call('squad_run_step', { runId: run.id }), /Wait for the current run/);
   release();
-  const waited = await call('squad_wait', { seconds: 5, runId: run.id });
+  const waited = await call('squad_wait', { waitSeconds: 5, runId: run.id });
   assert.equal(waited.finished, true);
   assert.equal(waited.run.steps[0].status, 'done');
   assert.equal(runs.length, 1);
