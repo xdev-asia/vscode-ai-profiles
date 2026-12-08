@@ -7,6 +7,10 @@
 - **Effort per task.** A task of a plan may name an `effort` (`low`, `medium`, `high`, `xhigh`, `max`) next to its `model`, through `xdev_squad_submit_plan` or from Squad's own Lead, which is told to choose the cheapest model and the lowest effort that can do each task. `xdevAi.squad.workerEfforts` sets the effort of each role. Claude Code workers get it as `--effort`; Codex workers get `low`, `medium`, or `high`. The plan and each step show it.
 - **End-to-end tests** for the Project Overview, a step watched while it works, and AI terminals after VS Code is quit and started again.
 
+### Fixed
+
+- **Team board sync on Windows.** When Git for Windows fails to start `sh.exe` for a credential helper (`fatal error - add_item`, then `could not read Username`), the git command runs again, up to four times. The same applies to Squad's fetch, push, and merge.
+
 ## 0.36.0 - 2026-12-08
 
 ### Added

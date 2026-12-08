@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { gitError, retryShell } from './team-git';
 import { realpathSync } from 'node:fs';
 import { access, lstat, mkdir, open, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
@@ -94,21 +95,21 @@ export function parseDiff(diff: string): FileChange[] {
   return files;
 }
 
-export const git: Git = (args, cwd) => new Promise((resolve, reject) => {
+export const git: Git = (args, cwd) => retryShell(() => new Promise((resolve, reject) => {
   execFile('git', [...args], { cwd, maxBuffer: 8_000_000, windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } },
     (error, stdout, stderr) => {
-      if (error) reject(new Error(stderr.trim().split('\n').at(-1) || error.message));
+      if (error) reject(gitError(stderr.trim().split('\n').at(-1) || error.message, stderr));
       else resolve(stdout);
     });
-});
+}));
 
-export const gitAll: GitAll = (args, cwd) => new Promise((resolve, reject) => {
+export const gitAll: GitAll = (args, cwd) => retryShell(() => new Promise((resolve, reject) => {
   execFile('git', [...args], { cwd, maxBuffer: 8_000_000, windowsHide: true, timeout: 120_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } },
     (error, stdout, stderr) => {
-      if (error) reject(new Error(stderr.trim().split('\n').filter(line => !/^remote:\s*$/.test(line)).slice(-3).join('\n') || error.message));
+      if (error) reject(gitError(stderr.trim().split('\n').filter(line => !/^remote:\s*$/.test(line)).slice(-3).join('\n') || error.message, stderr));
       else resolve(`${stdout}\n${stderr}`);
     });
-});
+}));
 
 /** Removes credentials from a remote URL so it can be shown. */
 export function safeRemoteUrl(url: string): string {
