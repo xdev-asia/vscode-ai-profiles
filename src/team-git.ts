@@ -4,18 +4,40 @@ import { rm } from 'node:fs/promises';
 /** Runs git with arguments; `input` goes to stdin. Rejects with git's message on a non-zero exit. */
 export type Git = (args: string[], options?: { input?: string; env?: NodeJS.ProcessEnv }) => Promise<string>;
 
+/**
+ * Git for Windows starts sh.exe for a credential helper or askpass. On some machines that start fails now and then
+ * ("fatal error - add_item"), and git then ends without credentials, before it sent anything.
+ */
+export const shellCrashed = (text: string): boolean => /\*\*\* fatal error - add_item \(/.test(text);
+
+/** An error of a git command that keeps everything git wrote to standard error, for `retryShell`. */
+export const gitError = (message: string, stderr: string): Error => Object.assign(new Error(message), { stderr });
+
+/** Runs a git command again, a few times, when it failed only because sh.exe did not start. */
+export async function retryShell<T>(run: () => Promise<T>, attempts = 4, delayMs = 400): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await run();
+    } catch (error) {
+      const stderr = (error as { stderr?: unknown } | undefined)?.stderr;
+      if (attempt >= attempts || typeof stderr !== 'string' || !shellCrashed(stderr)) throw error;
+      await new Promise(resolve => setTimeout(resolve, delayMs * attempt));
+    }
+  }
+}
+
 export function gitIn(cwd: string, timeoutMs = 60_000): Git {
-  return (args, options = {}) => new Promise((resolve, reject) => {
+  return (args, options = {}) => retryShell(() => new Promise((resolve, reject) => {
     const child = execFile('git', args, {
       cwd, timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024, encoding: 'utf8',
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...options.env }
     }, (error, stdout, stderr) => {
       // git's "hint:" lines are advice, and can push the actual error out of a short message.
-      if (error) reject(new Error((stderr || error.message).split('\n').filter(line => line.trim() && !line.startsWith('hint:')).slice(-3).join(' ').trim() || error.message));
+      if (error) reject(gitError((stderr || error.message).split('\n').filter(line => line.trim() && !line.startsWith('hint:')).slice(-3).join(' ').trim() || error.message, stderr));
       else resolve(stdout);
     });
     if (options.input !== undefined) child.stdin?.end(options.input);
-  });
+  }));
 }
 
 /** A git error from pushing to a branch that moved since it was fetched. */

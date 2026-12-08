@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  launch, runClaude, runProcess, shortPath, signInFiles, workerEnvironment, workerModel, workerSchema, type Spawn, type WorkerActivity, type WorkerRequest
+  launch, runClaude, runProcess, shortPath, signInFiles, workerEffort, workerEnvironment, workerModel, workerSchema, type Spawn, type WorkerActivity, type WorkerRequest
 } from './squad-worker';
 
 /** The Windows sandboxes Codex can confine a worker's commands with. */
@@ -140,6 +140,9 @@ export function codexArguments(
   if (!options.systemInPrompt) args.push('-c', `developer_instructions=${toml(request.system)}`);
   const model = workerModel(settings.codexModel);
   if (model) args.push('-m', model);
+  // Codex knows low, medium, and high; the levels above high are Claude Code's.
+  const effort = workerEffort(settings.effort);
+  if (effort) args.push('-c', `model_reasoning_effort="${effort === 'low' || effort === 'medium' ? effort : 'high'}"`);
   if (mode !== 'work' && !persist) args.push('--ephemeral');
   // Options come before the subcommand; "-" reads the prompt from standard input.
   if (resume) {

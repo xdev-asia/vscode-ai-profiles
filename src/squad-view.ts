@@ -32,7 +32,7 @@ import { findCard, kanbanBoard, kanbanMove, kanbanPage, remainingSteps, type Kan
 import { memoryTextLimit } from './squad-memory';
 import { exploreCode, findRepositories, hasCodegraph } from './squad-codegraph';
 import { codexWindowsSandboxes, runWorker, sessionIdPattern } from './squad-codex';
-import { commandText, launch, readCommands, terminalArguments, workerSummary, type DroppedCommand, type WorkerSettings } from './squad-worker';
+import { commandText, launch, readCommands, terminalArguments, workerSummary, type DroppedCommand, type WorkerSettings, workerEffort } from './squad-worker';
 import { git, validBranch, Worktrees, type LeftoverWorktree, type MergeRequestMode } from './squad-worktree';
 import { mergeSkills, readSyncFolder, syncProfileSkills, writeSyncFolder } from './skill-sync';
 import { execCli, runCheck, writeChangelog } from './sdlc-check';
@@ -223,6 +223,7 @@ function minFreeBytes(): number {
 function workerSettings(role: Role, repo?: string): WorkerSettings {
   const models = squadSetting<Record<string, unknown>>('workerModels', {});
   const model = typeof models[role] === 'string' && /^[\w.:[\]-]{1,80}$/.test(models[role] as string) ? models[role] as string : undefined;
+  const effort = workerEffort(squadSetting<Record<string, unknown>>('workerEfforts', {})[role]);
   const budget = Number(squadSetting<number>('workerBudgetUsd', 1));
   const minutes = Number(squadSetting<number>('workerTimeoutMinutes', 20));
   const configured = squadSetting<unknown>('codexModel', '');
@@ -230,6 +231,7 @@ function workerSettings(role: Role, repo?: string): WorkerSettings {
   const sandbox = codexWindowsSandboxes.find(candidate => candidate === squadSetting<string>('codexWindowsSandbox', 'mxc'));
   return {
     model,
+    ...(effort ? { effort } : {}),
     ...(/^[\w.:[\]-]{1,80}$/.test(codexModel) ? { codexModel } : {}),
     ...(sandbox ? { codexWindowsSandbox: sandbox } : {}),
     budgetUsd: Number.isFinite(budget) && budget >= 0 ? Math.min(budget, 50) : 1,

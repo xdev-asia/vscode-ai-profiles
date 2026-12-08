@@ -1076,6 +1076,18 @@
           "additionalProperties": false,
           "markdownDescription": "Claude Code model per Squad role, for example `{ \"Implement\": \"sonnet\", \"Review\": \"haiku\" }`. Empty uses the account default. A cheaper model for Review and Tests saves usage."
         },
+        "xdevAi.squad.workerEfforts": {
+          "type": "object",
+          "default": {},
+          "properties": {
+            "Lead": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
+            "Implement": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
+            "Review": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
+            "Tests": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] }
+          },
+          "additionalProperties": false,
+          "markdownDescription": "How much each Squad role thinks before it acts (`--effort` of Claude Code), for example `{ \"Lead\": \"medium\", \"Tests\": \"low\" }`. Empty uses the CLI default. Lower effort uses fewer tokens; a task of a plan may name its own effort. A Codex worker gets `low`, `medium`, or `high`."
+        },
         "xdevAi.squad.workerTimeoutMinutes": {
           "type": "number",
           "default": 20,
@@ -1342,7 +1354,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/bundle-mcp.cjs",
     "test": "npm run build && node --test",
-    "test:host": "npm run build && node e2e/run.cjs && node e2e/run.cjs commands && node e2e/run.cjs busy && node e2e/run.cjs sdlc",
+    "test:host": "npm run build && node e2e/run.cjs && node e2e/run.cjs commands && node e2e/run.cjs busy && node e2e/run.cjs sdlc && node e2e/run.cjs views && node e2e/run.cjs restore",
     "vscode:prepublish": "npm run build",
     "prepack": "npm run build",
     "package": "vsce package --no-dependencies"

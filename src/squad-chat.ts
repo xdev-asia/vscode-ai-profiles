@@ -14,7 +14,7 @@ import { readCodexTranscript, readTranscript, type TranscriptItem } from './squa
 import { suggestRepository } from './squad-codegraph';
 import { codexGitReadOnly } from './squad-codex';
 import {
-  limitReached, parseGateOutput, parsePlanOutput, parseWorkerOutput, summaryLimit, withTrailers, workerModel, type ActivityKind, type WorkerActivity, type WorkerMode, type WorkerRequest,
+  limitReached, parseGateOutput, parsePlanOutput, parseWorkerOutput, summaryLimit, withTrailers, workerEffort, workerEfforts, workerModel, type ActivityKind, type WorkerEffort, type WorkerActivity, type WorkerMode, type WorkerRequest,
   type WorkerResult, type WorkerSettings, type DroppedCommand
 } from './squad-worker';
 import type { FileChange, PushResult, RunWorktree, Worktrees } from './squad-worktree';
@@ -59,6 +59,8 @@ interface Job {
   resume?: string;
   /** The model the lead chose for this Claude Code step, instead of the role's configured one. */
   model?: string;
+  /** The effort the lead chose for this step, instead of the role's configured one. */
+  effort?: WorkerEffort;
 }
 
 interface Plan {
@@ -845,10 +847,10 @@ export class SquadChat {
       id: plan.id,
       repos: plan.repos,
       ...(plan.parallel ? { parallel: true } : {}),
-      jobs: plan.jobs.map(({ role, brief, profile, kind, repo, model, accountId }) => {
+      jobs: plan.jobs.map(({ role, brief, profile, kind, repo, model, effort, accountId }) => {
         const commands = this.workerCommands({ role, kind, accountId, repo });
         return {
-          role, brief, profile, kind: kind ?? 'api' as AgentKind, ...(repo ? { repo } : {}), ...(model ? { model } : {}),
+          role, brief, profile, kind: kind ?? 'api' as AgentKind, ...(repo ? { repo } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}),
           // The CLI a headless task runs, when it is not Claude Code.
           ...(workerCli({ kind, accountId }) === 'codex' ? { cli: 'codex' as const } : {}),
           // The commands a headless Claude Code worker gets, and the configured entries it does not.
@@ -942,7 +944,7 @@ export class SquadChat {
           : `${worker} (Claude Code worker: reads the repository, ${worker === 'Review' ? 'reviews the diff' : 'edits files and runs allowed commands'} in a git worktree)`
         : `${worker} (text API: proposes text only)`);
       const leadSystem = `${roleInstructions.Lead} ${agent.kind === 'api' ? textOnly : 'You may read the repository (read-only) to answer or to make briefs concrete; do not change files. Start from "code" when given, and keep reading short.'} Available worker roles: ${capabilities.join(', ') || 'none'}.${mixedPool ? ' The account pool may give a task to a Codex worker instead: it runs its commands in a sandbox without network access, not against the allowed list, and keeps its own model.' : ''}
-Return only a JSON object with a "reply" string and a "tasks" array. Each task has a "role" from the available worker roles and a "brief" string${multiple ? ' and a "repo"' : ''}. Use each role at most once${multiple ? ' per repository' : ''}.${claudeWorkers ? ' To save cost, a task for a Claude Code worker may set "model": "haiku" for simple mechanical work such as renames, small edits, or running tests; "sonnet" for most coding; "opus" only for the hardest tasks. Omit "model" to use the configured default. When the request is several independent pieces of work that do not need each other\'s changes, set "parallel": true at the top level: each task then gets its own worktree and branch and they work at the same time, so a role may take several tasks; never use it for tasks that build on one another, such as a review of another task.' : ''}${dataNote} Use an empty tasks array for questions, summaries, or when no workers are available. Write briefs that a worker can act on without the chat history. Reply in the user's language. ${options.planApproval === 'auto' ? 'Proposed tasks start as soon as you return them, so propose tasks only when the request asks for a change; keep the reply to a short summary of the plan (at most 80 words).' : 'The user reviews proposed tasks in the xDev Squad panel and approves them with a button, then starts each step there, so keep the reply to a short summary of the plan (at most 80 words) and do not ask the user to reply to start it.'}${multiple ? ' Each Claude Code task runs in one git repository from "repositories": set its "repo" to that entry exactly. A change that spans repositories, such as a backend API and the frontend screen that calls it, gets one Implement task per repository, listed so that dependencies come first. Write file paths relative to the task\'s repository root.' : ''}${allowedCommands?.includes('*') ? ' Claude Code workers may run any shell command.' : allowedCommands ? ` Claude Code workers may only run "allowed_commands"${perRepository ? ' plus, in a repository listed in "repository_commands", the commands listed for it' : ''} and read-only git; do not ask them to run anything else, and do not tell them a command is not allowed.` : ''} When given, "code" is a CodeGraph excerpt of the relevant symbols and call paths: name concrete files and symbols in each brief so workers do not have to search.${keepLead ? ' Later turns of this chat continue this session: they send only the new request, "history" since your last reply, and "memory", "allowed_commands", "repository_commands", or "repositories" when they changed.' : ''}`;
+Return only a JSON object with a "reply" string and a "tasks" array. Each task has a "role" from the available worker roles and a "brief" string${multiple ? ' and a "repo"' : ''}. Use each role at most once${multiple ? ' per repository' : ''}.${claudeWorkers ? ' To save cost, a task for a Claude Code worker may set "model": "haiku" for simple mechanical work such as renames, small edits, or running tests; "sonnet" for most coding; "opus" only for the hardest tasks. Omit "model" to use the configured default. A task may also set "effort", how much its worker thinks: "low" for simple mechanical work, "medium" for most coding, "high" only for hard problems; omit it to use the configured default. Choose the cheapest model and the lowest effort that can do each task, and write one focused task instead of several that repeat each other\'s reading. When the request is several independent pieces of work that do not need each other\'s changes, set "parallel": true at the top level: each task then gets its own worktree and branch and they work at the same time, so a role may take several tasks; never use it for tasks that build on one another, such as a review of another task.' : ''}${dataNote} Use an empty tasks array for questions, summaries, or when no workers are available. Write briefs that a worker can act on without the chat history. Reply in the user's language. ${options.planApproval === 'auto' ? 'Proposed tasks start as soon as you return them, so propose tasks only when the request asks for a change; keep the reply to a short summary of the plan (at most 80 words).' : 'The user reviews proposed tasks in the xDev Squad panel and approves them with a button, then starts each step there, so keep the reply to a short summary of the plan (at most 80 words) and do not ask the user to reply to start it.'}${multiple ? ' Each Claude Code task runs in one git repository from "repositories": set its "repo" to that entry exactly. A change that spans repositories, such as a backend API and the frontend screen that calls it, gets one Implement task per repository, listed so that dependencies come first. Write file paths relative to the task\'s repository root.' : ''}${allowedCommands?.includes('*') ? ' Claude Code workers may run any shell command.' : allowedCommands ? ` Claude Code workers may only run "allowed_commands"${perRepository ? ' plus, in a repository listed in "repository_commands", the commands listed for it' : ''} and read-only git; do not ask them to run anything else, and do not tell them a command is not allowed.` : ''} When given, "code" is a CodeGraph excerpt of the relevant symbols and call paths: name concrete files and symbols in each brief so workers do not have to search.${keepLead ? ' Later turns of this chat continue this session: they send only the new request, "history" since your last reply, and "memory", "allowed_commands", "repository_commands", or "repositories" when they changed.' : ''}`;
       const standing = {
         memory: memory.length ? memory : undefined, allowed_commands: allowedCommands,
         repository_commands: perRepository ? repositoryCommands : undefined,
@@ -1216,9 +1218,13 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       if (model && agent.kind === 'claude' && agent.profile.provider === 'codex' && claudeAlias.test(model)) {
         throw new Error(`${label}: ${model} is a Claude Code model, and ${agent.name} is a Codex account. Leave the model out, or name a Codex model.`);
       }
+      const asked = (task as { effort?: unknown }).effort;
+      const effort = asked === undefined || asked === null || asked === '' ? undefined : workerEffort(asked);
+      if (asked !== undefined && asked !== null && asked !== '' && !effort) throw new Error(`${label}: the effort is one of ${workerEfforts.join(', ')}.`);
+      if (effort && agent.kind !== 'claude') throw new Error(`${label}: an effort can be chosen only for a Claude Code or Codex account; ${agent.name} is an API profile.`);
       jobs.push({
         role, brief, profile: agent.name, kind: agent.kind, accountId: agent.id, revision: agent.revision,
-        ...(repo ? { repo } : {}), ...(pooled ? { pooled } : {}), ...(model ? { model } : {})
+        ...(repo ? { repo } : {}), ...(pooled ? { pooled } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {})
       });
     }
     // Tasks without their own account share the pool, in turn or by quota, like a plan from Lead.
@@ -1879,7 +1885,8 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         for (;;) {
           const configured = this.host!.settings(step.role, tree.target);
           const codex = worker.profile.provider === 'codex';
-          const settings = !model ? configured : codex ? { ...configured, codexModel: model } : { ...configured, model };
+          const chosen = !model ? configured : codex ? { ...configured, codexModel: model } : { ...configured, model };
+          const settings = step.effort ? { ...chosen, effort: step.effort } : chosen;
           const commands = step.role === 'Review' || codex ? undefined : settings.allowedCommands;
           // A Codex reviewer that cannot run "git diff" gets the changes as the extension measured them.
           const blind = step.role === 'Review' ? readOnlyGitNote(worker.profile) : '';
@@ -3284,7 +3291,8 @@ function parsePlan(
     // Lead may pick a cheaper or stronger model per task; a value that is not a model name is dropped.
     // The aliases Lead is told about are Claude Code models; a Codex worker keeps its own.
     const model = agent.kind === 'claude' && agent.profile.provider === 'claude' ? workerModel(task.model) : undefined;
-    jobs.push({ role, brief, profile: agent.name, kind: agent.kind, accountId: agent.id, revision: agent.revision, ...(repo ? { repo } : {}), ...(model ? { model } : {}) });
+    const effort = agent.kind === 'claude' ? workerEffort(task.effort) : undefined;
+    jobs.push({ role, brief, profile: agent.name, kind: agent.kind, accountId: agent.id, revision: agent.revision, ...(repo ? { repo } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
   }
   // Implement steps come first, then Review, then Tests; Lead's order is kept within a role.
   jobs.sort((a, b) => workerRoles.indexOf(a.role) - workerRoles.indexOf(b.role));

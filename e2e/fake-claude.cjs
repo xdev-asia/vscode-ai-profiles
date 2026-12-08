@@ -10,6 +10,8 @@
 // With XDEV_E2E_WORKER_LOG set, each headless run adds its arguments, folder, and prompt to that file.
 // Without `-p` it is the interactive CLI: it prints a line and ends. With `--remote-control` it first writes its
 // arguments to .fake-claude-remote.json in its folder, so the suite can check what the session was started with.
+// With XDEV_E2E_TERMINAL_LOG set, each interactive start adds its arguments and folder to that file, and with
+// XDEV_E2E_STAY the session stays open until its terminal closes, as a real session does.
 // `--help` prints the options xDev AI looks for.
 const { appendFileSync, existsSync, readFileSync, writeFileSync } = require('node:fs');
 const { basename, join } = require('node:path');
@@ -20,6 +22,14 @@ if (process.argv.includes('--help')) {
   process.exit(0);
 }
 if (!process.argv.includes('-p')) {
+  // A terminal session starts under a session id; other calls, such as `auth status`, are not sessions.
+  const session = process.argv.includes('--session-id') || process.argv.includes('--resume');
+  if (session && process.env.XDEV_E2E_TERMINAL_LOG) appendFileSync(process.env.XDEV_E2E_TERMINAL_LOG, `${JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd() })}\n`);
+  if (session && process.env.XDEV_E2E_STAY) {
+    console.log('stand-in for Claude Code, open until the terminal closes');
+    setInterval(() => undefined, 60_000);
+    return;
+  }
   if (process.argv.includes('--remote-control')) {
     writeFileSync(join(process.cwd(), '.fake-claude-remote.json'), JSON.stringify(process.argv.slice(2)));
     // A Remote Control session stays open until its terminal closes.
