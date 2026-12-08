@@ -40,7 +40,7 @@ test('MCP controls the shared workflow and requires approval for the current dra
     requestInit: { headers: connection.headers }
   }));
   const { tools } = await client.listTools();
-  assert.equal(tools.length, 10);
+  assert.equal(tools.length, 15);
   const invoke = (name, args = {}) => client.callTool({ name: `xdev_${name}`, arguments: args });
   const call = async (name, args) => {
     const result = await invoke(name, args);
@@ -91,7 +91,7 @@ test('MCP account tools follow the access level, confirm risky changes, and neve
   t.mock.method(Module, '_load', function (name, ...args) {
     return name === 'vscode' ? vscode : originalLoad.call(this, name, ...args);
   });
-  const { xdevMcpTools } = require('../dist/mcp.js');
+  const { xdevMcpTools, checkSettingValue, lockedSetting } = require('../dist/mcp.js');
   const { TerminalProfiles, terminalProfileId } = require('../dist/terminal-profiles.js');
   const { newMcpToken } = require('../dist/mcp-transport.js');
   const { mkdtemp, rm } = require('node:fs/promises');
@@ -117,13 +117,41 @@ test('MCP account tools follow the access level, confirm risky changes, and neve
   let answer = false;
   const confirmations = [];
   const performed = [];
+  let remembered = [
+    { id: '11111111-2222-4333-8444-555555555555', account: 'claude:a', bypass: false, open: true, folder: '/work' },
+    { id: '21111111-2222-4333-8444-555555555555', account: 'codex:b', bypass: true, open: false }
+  ];
   const audited = [];
+  const transcript = [{ kind: 'prompt', text: 'fix the bug' }, { kind: 'text', text: 'Looking.' }];
+  const settingSchemas = {
+    'xdevAi.squad.maxParallelRuns': { type: 'integer', minimum: 1, maximum: 8 }, 'xdevAi.squad.approver': { type: 'string', enum: ['human', 'ai'] },
+    'xdevAi.mcp.squadControl': { type: 'string' }, 'xdevAi.claudeExecutable': { type: 'string' }
+  };
+  const settingValues = { 'xdevAi.squad.maxParallelRuns': 2, 'xdevAi.squad.approver': 'human', 'xdevAi.mcp.squadControl': 'off', 'xdevAi.claudeExecutable': '' };
   let pool;
   const host = {
     level: () => level,
     usage: id => usage[id],
     refreshUsage: async () => {},
     perform: async (action, id) => { performed.push([action, id]); return action !== 'remove' || answer; },
+    openTerminals: () => remembered,
+    reopenTerminals: async () => { const closed = remembered.filter(terminal => !terminal.open); closed.forEach(terminal => { terminal.open = true; }); return closed.length; },
+    closeTerminal: id => { const before = remembered.length; remembered = remembered.filter(terminal => terminal.id !== id); return remembered.length < before; },
+    terminalSession: async id => {
+      if (id !== remembered[0].id) throw new Error('Unknown terminal id. Call xdev_terminals_list.');
+      return { account: 'Busy', sessionId: 's', items: transcript };
+    },
+    auditLog: async last => audited.slice(-last),
+    overview: async () => ({
+      attention: ['Lan asks you: approve the plan', 'Review (1/1) of “x” asks: y', 'Out needs sign-in'], totals: {},
+      team: { shared: true, members: [{ name: 'Lan' }], requests: [{ from: 'Lan', summary: 'approve the plan' }] }, accounts: [], terminals: [], workflow: null, plan: null,
+      roles: [{ role: 'Lead' }], runs: [{ id: 'r', step: 'Review (1/1)' }], library: {}, mcp: null, activity: []
+    }),
+    settings: () => ({ values: settingValues, locked: Object.keys(settingSchemas).filter(lockedSetting) }),
+    setting: (key, value) => {
+      const checked = checkSettingValue(settingSchemas, key, value);
+      return { from: settingValues[key], apply: async () => { settingValues[key] = checked; } };
+    },
     changed: () => {},
     confirm: async (title, detail) => { confirmations.push({ title, detail }); return answer; },
     audit: (action, ok, details) => audited.push({ action, ok, details }),
@@ -160,6 +188,14 @@ test('MCP account tools follow the access level, confirm risky changes, and neve
   level = 'read';
   session = await connect();
   assert.ok(session.names.includes('xdev_accounts_pick'));
+  assert.ok(session.names.includes('xdev_terminals_list'));
+  assert.ok(session.names.includes('xdev_settings_get') && session.names.includes('xdev_audit_log'));
+  // With Squad control off, the overview leaves Squad out.
+  const overview = await session.call('overview');
+  assert.deepEqual(overview.attention, ['Out needs sign-in']);
+  assert.equal('runs' in overview || 'roles' in overview || 'workflow' in overview || 'team' in overview, false);
+  assert.ok(!session.names.includes('xdev_terminal_session') && !session.names.includes('xdev_settings_set'));
+  assert.ok(!session.names.includes('xdev_terminals_reopen'));
   assert.ok(!session.names.includes('xdev_account_remove'));
   const listing = await session.call('accounts_list');
   assert.doesNotMatch(JSON.stringify(listing), /secret-key|xdev-mcp-accounts|configDir/);
@@ -189,6 +225,57 @@ test('MCP account tools follow the access level, confirm risky changes, and neve
   assert.equal((await invoke('account_rename', { id: 'claude:missing', name: 'x' })).isError, true);
 
   assert.deepEqual(await call('terminal_open', { id: ids.Busy }), { done: true });
+  assert.deepEqual((await call('terminals_list')).terminals.map(terminal => terminal.open), [true, false]);
+  const reopened = await call('terminals_reopen');
+  assert.equal(reopened.opened, 1);
+  assert.deepEqual(reopened.terminals.map(terminal => terminal.open), [true, true]);
+  assert.deepEqual(await call('terminal_close', { id: '21111111-2222-4333-8444-555555555555' }), { done: true });
+  assert.equal((await invoke('terminal_close', { id: '21111111-2222-4333-8444-555555555555' })).isError, true);
+  assert.equal((await call('terminals_list')).terminals.length, 1);
+
+  // A terminal's session is followed from where the client left off.
+  const terminal = '11111111-2222-4333-8444-555555555555';
+  const first = await call('terminal_session', { id: terminal });
+  assert.equal(first.entries, 2);
+  assert.deepEqual(first.items.map(item => item.text), ['fix the bug', 'Looking.']);
+  setTimeout(() => transcript.push({ kind: 'tool', text: 'Read src/a.ts' }), 100);
+  const next = await call('terminal_session', { id: terminal, after: 2, waitSeconds: 5 });
+  assert.equal(next.new, 1);
+  assert.equal(next.entries, 3);
+  assert.deepEqual(next.items.map(item => item.text), ['Read src/a.ts']);
+  assert.equal((await call('terminal_session', { id: terminal, after: 3, waitSeconds: 0 })).new, 0);
+  assert.equal((await invoke('terminal_session', { id: 'nope' })).isError, true);
+
+  // Settings: read at any level above off; a change asks the user and never reaches what clients may do.
+  const read = await call('settings_get', { prefix: 'xdevAi.squad' });
+  assert.deepEqual(Object.keys(read.settings), ['xdevAi.squad.maxParallelRuns', 'xdevAi.squad.approver']);
+  assert.deepEqual(read.lockedForClients, ['xdevAi.mcp.squadControl', 'xdevAi.claudeExecutable']);
+  answer = false;
+  assert.equal((await call('settings_set', { key: 'xdevAi.squad.maxParallelRuns', value: 4 })).done, false);
+  assert.equal(settingValues['xdevAi.squad.maxParallelRuns'], 2);
+  assert.match(confirmations.at(-1).detail, /From:\n2\n\nTo:\n4/);
+  answer = true;
+  assert.deepEqual(await call('settings_set', { key: 'xdevAi.squad.maxParallelRuns', value: 4 }), { done: true });
+  assert.equal(settingValues['xdevAi.squad.maxParallelRuns'], 4);
+  await call('settings_set', { key: 'xdevAi.squad.maxParallelRuns', value: null });
+  assert.equal(settingValues['xdevAi.squad.maxParallelRuns'], undefined);
+  for (const [key, value] of [['xdevAi.mcp.squadControl', 'run'], ['xdevAi.claudeExecutable', 'C:/x.exe'], ['xdevAi.nope', 1],
+    ['xdevAi.squad.maxParallelRuns', 99], ['xdevAi.squad.maxParallelRuns', 'two'], ['xdevAi.squad.approver', 'nobody']]) {
+    assert.equal((await invoke('settings_set', { key, value })).isError, true, key);
+  }
+  assert.equal(settingValues['xdevAi.mcp.squadControl'], 'off');
+  answer = false;
+
+  // A new account is created only after the user's yes, and then its sign-in opens.
+  assert.equal((await call('account_add', { provider: 'codex', name: 'Second' })).done, false);
+  assert.equal((await profiles.list('codex')).length, 1);
+  answer = true;
+  const added = await call('account_add', { provider: 'codex', name: 'Second' });
+  assert.equal(added.account.name, 'Second');
+  assert.equal(added.signInOpened, true);
+  assert.deepEqual(performed.pop(), ['signIn', added.account.id]);
+  answer = false;
+  assert.ok((await call('audit_log', { last: 5 })).entries.some(entry => entry.action === 'account_add' && entry.ok));
   assert.equal((await call('terminal_sign_in', { id: ids['Signed out'] })).done, false);
   assert.equal(confirmations.at(-1).detail.includes('xDev AI MCP'), true);
   answer = true;

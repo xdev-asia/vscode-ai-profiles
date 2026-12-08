@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, extname, join } from 'node:path';
@@ -14,6 +14,10 @@ import {
 import { highestUse, planLabel, registerUsageStatus, type UsageStatus } from './usage-status';
 import type { AuditLog } from './audit';
 import { mcpControl } from './mcp-control';
+import {
+  claudeConversationFile, openTerminalsKey, readOpenTerminals, sessionArguments, terminalIdVariable, type OpenTerminal, type OpenTerminalInfo
+} from './terminal-restore';
+import { readTranscript, type TranscriptItem } from './squad-transcript';
 
 type Action = 'add' | 'open' | 'bypass' | 'signIn' | 'usage' | 'rename' | 'remove' | 'edit';
 
@@ -34,6 +38,17 @@ export interface TerminalAccounts {
    * Undefined when the CLI is missing (the user was told) or the account is gone.
    */
   launch(id: string, launch: TerminalLaunch): Promise<vscode.Terminal | undefined>;
+  /** The AI terminals of this workspace that xDev AI remembers, open or not. */
+  openTerminals(): OpenTerminalInfo[];
+  /** Opens the remembered terminals that are not open, with their sessions. Resolves the number opened. */
+  reopenTerminals(): Promise<number>;
+  /** Closes a remembered terminal and forgets it. False when the id is unknown. */
+  closeTerminal(id: string): boolean;
+  /**
+   * What was said and done in the Claude Code session of a remembered terminal, read from the session file as it
+   * grows. Empty before the first message. Throws for a terminal of another CLI.
+   */
+  terminalSession(id: string): Promise<{ account: string; sessionId: string; items: TranscriptItem[] }>;
 }
 
 /** Extra arguments, a terminal name, and the folder for a session another feature opens. */
@@ -159,6 +174,59 @@ export function registerAiTerminals(context: vscode.ExtensionContext, profiles: 
   shortcut.command = 'xdevAi.openTerminal';
   shortcut.show();
 
+  // AI terminals are transient: VS Code does not restore them. xDev AI opens them again itself, with their sessions.
+  let openTerminals = readOpenTerminals(context.workspaceState.get(openTerminalsKey));
+  const pending = new Map<string, OpenTerminal>();
+  const restoreEnabled = () => vscode.workspace.getConfiguration('xdevAi').get<boolean>('restoreTerminals', true);
+  const saveOpenTerminals = (next: OpenTerminal[]) => {
+    openTerminals = readOpenTerminals(next);
+    void context.workspaceState.update(openTerminalsKey, openTerminals.length ? openTerminals : undefined);
+  };
+  const terminalId = (terminal: vscode.Terminal): string | undefined => {
+    const options = terminal.creationOptions;
+    const id = 'env' in options ? options.env?.[terminalIdVariable] : undefined;
+    return typeof id === 'string' ? id : undefined;
+  };
+
+  async function reopenTerminals(): Promise<number> {
+    if (!restoreEnabled()) {
+      if (openTerminals.length) saveOpenTerminals([]);
+      return 0;
+    }
+    // After an extension host restart the terminals are still there.
+    const alive = new Set(vscode.window.terminals.map(terminalId));
+    const closed = openTerminals.filter(record => !alive.has(record.id));
+    if (!closed.length) return 0;
+    const accounts = new Set((await profiles.list()).map(terminalProfileId));
+    const resumed = new Set<string>();
+    let first = true;
+    let count = 0;
+    for (const record of closed) {
+      let opened = false;
+      try {
+        const folder = record.cwd ? vscode.Uri.parse(record.cwd, true) : undefined;
+        if (accounts.has(record.profileId) && (!folder || await vscode.workspace.fs.stat(folder).then(() => true, () => false))) {
+          const place = `${record.profileId}
+${record.cwd ?? ''}`;
+          const terminal = await prepareTerminal(record.bypass ? 'bypass' : 'open', record.profileId, undefined, undefined, false, undefined,
+            { record, latest: !resumed.has(place) });
+          resumed.add(place);
+          if (terminal) {
+            const created = vscode.window.createTerminal(terminal.options);
+            if (first) created.show(true);
+            first = false;
+            opened = true;
+            count++;
+          }
+        }
+      } catch {
+        // The account, folder, or workspace trust changed: the terminal is not opened again.
+      }
+      if (!opened) saveOpenTerminals(openTerminals.filter(candidate => candidate.id !== record.id));
+    }
+    return count;
+  }
+
   function askProfileName(title: string, token?: vscode.CancellationToken, value?: string) {
     return vscode.window.showInputBox({
       title,
@@ -219,7 +287,8 @@ export function registerAiTerminals(context: vscode.ExtensionContext, profiles: 
     token?: vscode.CancellationToken,
     provider?: TerminalProvider,
     confirmed = false,
-    extra?: TerminalLaunch
+    extra?: TerminalLaunch,
+    reopen?: { record: OpenTerminal; latest: boolean }
   ): Promise<{ options: vscode.TerminalOptions; provider: TerminalProvider; signIn: boolean } | undefined> {
     const bypass = action === 'bypass';
     if (bypass && !vscode.workspace.isTrusted) throw new Error('Trust this workspace before opening a bypass session.');
@@ -272,7 +341,9 @@ export function registerAiTerminals(context: vscode.ExtensionContext, profiles: 
     const env = terminalProfileEnv(profile);
     // The address and token of xDev AI MCP, which a .mcp.json written by "Set up for this folder" refers to.
     Object.assign(env, await mcpControl()?.environment().catch(() => ({})));
-    const folder = extra ? { uri: extra.cwd } : await pickWorkspaceFolder('Open the AI terminal in which folder?', token);
+    const folder = extra ? { uri: extra.cwd }
+      : reopen ? (reopen.record.cwd ? { uri: vscode.Uri.parse(reopen.record.cwd, true) } : undefined)
+        : await pickWorkspaceFolder('Open the AI terminal in which folder?', token);
     if (!extra && folder === null) return;
     if (provider === 'claude' && signIn) await unlink(join(profile.configDir, claudeQuotaFile)).catch(() => undefined);
     let settingsFile: string | undefined;
@@ -292,6 +363,17 @@ export function registerAiTerminals(context: vscode.ExtensionContext, profiles: 
     }
     if (!signIn && settingsFile) args.push('--settings', settingsFile);
     if (extra) args.push(...extra.args);
+    if (!signIn && !extra && restoreEnabled()) {
+      // Remembered while the terminal is open, so the next window can open it again with its session.
+      const record: OpenTerminal = reopen?.record ?? {
+        id: randomUUID(), profileId: terminalProfileId(profile), bypass,
+        ...(folder ? { cwd: folder.uri.toString() } : {}),
+        ...(provider === 'claude' ? { sessionId: randomUUID() } : {})
+      };
+      args.push(...await sessionArguments(profile, record, Boolean(reopen), reopen?.latest));
+      env[terminalIdVariable] = record.id;
+      pending.set(record.id, record);
+    }
     let shellPath = cli;
     let shellArgs = args;
     if (process.platform === 'win32' && extname(cli).toLowerCase() === '.cmd') {
@@ -551,6 +633,22 @@ export function registerAiTerminals(context: vscode.ExtensionContext, profiles: 
     vscode.window.onDidChangeWindowState(state => {
       if (state.focused && view.visible) accountsChanged.fire();
     }),
+    vscode.window.onDidOpenTerminal(terminal => {
+      const id = terminalId(terminal);
+      const record = id && pending.get(id);
+      if (!record) return;
+      pending.delete(record.id);
+      saveOpenTerminals([...openTerminals.filter(candidate => candidate.id !== record.id), record]);
+    }),
+    vscode.window.onDidCloseTerminal(terminal => {
+      const id = terminalId(terminal);
+      const reason = terminal.exitStatus?.reason;
+      // A terminal that VS Code closes on shutdown stays remembered; one that the user or its CLI ended does not.
+      if (!id || (reason !== vscode.TerminalExitReason.User && reason !== vscode.TerminalExitReason.Process
+        && reason !== vscode.TerminalExitReason.Extension)) return;
+      pending.delete(id);
+      if (openTerminals.some(candidate => candidate.id === id)) saveOpenTerminals(openTerminals.filter(candidate => candidate.id !== id));
+    }),
     vscode.commands.registerCommand('xdevAi.manageTerminalAccounts', focus),
     command('xdevAi.addAiAccount', 'add'),
     command('xdevAi.openTerminal', 'open'),
@@ -578,11 +676,43 @@ export function registerAiTerminals(context: vscode.ExtensionContext, profiles: 
   );
   usageStatus = registerUsageStatus(context, shortcut, profiles, accountsChanged.event);
   context.subscriptions.push(usageStatus.onDidChange(() => treeChanged.fire()));
+  void reopenTerminals();
   return {
     onDidChange: accountsChanged.event,
     usage: usageStatus,
     changed: () => accountsChanged.fire(),
     perform: (action, id, confirmed) => perform(action, undefined, id, 'mcp', confirmed === true),
+    openTerminals() {
+      const alive = new Set(vscode.window.terminals.map(terminalId));
+      return openTerminals.map(({ id, profileId, bypass, cwd, sessionId }) => {
+        const folder = cwd ? vscode.Uri.parse(cwd) : undefined;
+        return {
+          id, account: profileId, bypass, open: alive.has(id),
+          ...(folder ? { folder: folder.scheme === 'file' ? folder.fsPath : cwd } : {}),
+          ...(sessionId ? { sessionId } : {})
+        };
+      });
+    },
+    reopenTerminals,
+    async terminalSession(id) {
+      const record = openTerminals.find(candidate => candidate.id === id);
+      if (!record) throw new Error('Unknown terminal id. Call xdev_terminals_list.');
+      const profile = (await profiles.list()).find(candidate => terminalProfileId(candidate) === record.profileId);
+      if (!profile) throw new Error('The account of this terminal was removed.');
+      if (profile.provider !== 'claude' || !record.sessionId) {
+        throw new Error(`Only a Claude Code terminal can be read. This one runs ${terminalProviders[profile.provider].name}.`);
+      }
+      const file = await claudeConversationFile(profile.configDir, record.sessionId);
+      const cwd = record.cwd ? vscode.Uri.parse(record.cwd).fsPath : homedir();
+      return { account: profile.name, sessionId: record.sessionId, items: file ? await readTranscript(file, cwd) : [] };
+    },
+    closeTerminal(id) {
+      if (!openTerminals.some(candidate => candidate.id === id)) return false;
+      // Closing by the extension makes the close handler forget an open terminal.
+      for (const terminal of vscode.window.terminals) if (terminalId(terminal) === id) terminal.dispose();
+      saveOpenTerminals(openTerminals.filter(candidate => candidate.id !== id));
+      return true;
+    },
     async launch(id, launch) {
       const terminal = await prepareTerminal('open', id, undefined, undefined, false, launch);
       if (!terminal) return undefined;

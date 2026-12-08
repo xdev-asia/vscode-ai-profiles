@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { TeamMemberSummary } from './team-board';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Memento } from 'vscode';
@@ -590,12 +591,35 @@ export interface SquadDelivery {
   push(runId: string, options: { target?: string; title?: string }): Promise<DeliveryPlan>;
   /** A string when there is nothing to deploy. */
   deploy(runId: string): Promise<DeliveryPlan | string>;
+  /** Calls each deployed repository's health address, records the status, and returns one line per repository. */
+  health?(runId: string): Promise<string[]>;
+  /** Opens the current step of a run in an interactive Claude Code terminal at VS Code. */
+  openStep?(runId: string, brief?: string): Promise<void>;
+  /** Opens a worker session of a run in a terminal at VS Code. */
+  resumeSession?(runId: string, sessionId: string): Promise<void>;
+  /** Gives a role, or every role with `all`, an account; an empty account takes it away from one role. */
+  assignRole?(role: Role | 'all', account: string): Promise<void>;
+  /** After skills changed: shares them with the Claude Code accounts when that is turned on. */
+  skillsChanged?(): Promise<void>;
+  /** Shows a change made outside the view. */
+  refresh?(): Promise<void>;
+}
+
+/** Notion for shared documents, in a window where it is registered. */
+export interface SquadNotion {
+  status(): Promise<{ connected: boolean; parentPage?: string; syncArtifacts: boolean; publishReportOnRelease: boolean }>;
+  /** Publishes the SDLC report, one shared artifact, or a document of the workspace, and returns its page. */
+  publish(what: 'report' | 'artifact' | 'file', name?: string): Promise<{ title: string; url: string; created: boolean }>;
 }
 
 /** Teammates' requests on the shared board that wait for this member's answer. */
 export interface SquadTeamRequests {
   waiting(): { id: string; kind: string; from: string; summary: string; at: number }[];
   answer(id: string, choice: 'apply' | 'decline'): Promise<{ result: string; note?: string }>;
+  /** Every member's published board in a line, this member first. */
+  summary?(): { members: TeamMemberSummary[]; synced?: number; error?: string };
+  /** Fetches the team branch and publishes this member's board now. */
+  sync?(): Promise<void>;
 }
 
 export class SquadChat {
@@ -624,6 +648,7 @@ export class SquadChat {
   delivery?: SquadDelivery;
   /** Set by the Squad view while the team board is shared. */
   teamRequests?: SquadTeamRequests;
+  notion?: SquadNotion;
 
   constructor(
     private readonly storage: Memento,

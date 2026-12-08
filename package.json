@@ -84,6 +84,12 @@
         "category": "xDev AI"
       },
       {
+        "command": "xdevAi.overview",
+        "title": "Open Project Overview",
+        "category": "xDev AI",
+        "icon": "$(dashboard)"
+      },
+      {
         "command": "xdevAi.squad.board",
         "title": "Open Squad Board",
         "category": "xDev AI",
@@ -388,6 +394,16 @@
           "command": "xdevAi.squad.board",
           "when": "view == xdevAi.squad",
           "group": "navigation@2"
+        },
+        {
+          "command": "xdevAi.overview",
+          "when": "view == xdevAi.squad",
+          "group": "navigation@3"
+        },
+        {
+          "command": "xdevAi.overview",
+          "when": "view == xdevAi.claude.accounts",
+          "group": "1_workspace@1"
         },
         {
           "command": "xdevAi.squad.board",
@@ -732,6 +748,11 @@
           "default": "",
           "scope": "machine",
           "description": "Absolute path to Gemini CLI on the workspace host. Leave empty to detect the installation automatically."
+        },
+        "xdevAi.restoreTerminals": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Open the AI terminals of this workspace again when VS Code starts, if they were open when it closed. Claude Code continues the same session, Codex continues the most recent session of the folder, and Gemini CLI starts a new one. A bypass session asks for confirmation again."
         },
         "xdevAi.quotaAlertPercent": {
           "type": "number",

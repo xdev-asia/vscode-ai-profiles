@@ -1226,7 +1226,9 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       changed: () => this.postBoard(),
       record: (action, ok, details, error) => void this.audit?.record('team', action, ok, details, error)
     });
-    this.teamChat.teamRequests = { waiting: () => team.waiting(), answer: (id, choice) => team.answer(id, choice) };
+    this.teamChat.teamRequests = {
+      waiting: () => team.waiting(), answer: (id, choice) => team.answer(id, choice), summary: () => team.summary(), sync: () => team.sync()
+    };
     const tick = () => void team.sync().catch(() => undefined);
     tick();
     this.teamTimer = setInterval(tick, seconds * 1000);
@@ -1797,7 +1799,28 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
   readonly delivery: SquadDelivery = {
     merge: runId => this.mergePlan(runId),
     push: (runId, options) => this.pushPlan(runId, options),
-    deploy: runId => this.deployPlan(runId)
+    deploy: runId => this.deployPlan(runId),
+    health: runId => this.checkHealth(runId, false, true),
+    openStep: (runId, brief) => this.terminalStep(runId, brief),
+    resumeSession: (runId, sessionId) => this.resumeSession(runId, sessionId),
+    assignRole: async (role, account) => {
+      if (this.running.size) throw new Error('Wait for the API responses or cancel them.');
+      const profile = account ? (await this.profilesForBoard()).find(candidate => candidate.id === account || candidate.id === `api:${account}`) : undefined;
+      if (account && !profile) throw new Error('Unknown account id. Call xdev_accounts_list.');
+      if (role === 'all') {
+        if (!profile) throw new Error('Name the account every role gets.');
+        await this.store.assignAll(profile.id, roles);
+      } else {
+        const seat = this.store.seat(role);
+        await this.store.save(role, { account: profile?.id ?? '', brief: seat.brief, status: seat.status, blocker: seat.blocker });
+      }
+      await this.refresh();
+    },
+    skillsChanged: async () => {
+      await this.syncProfiles();
+      await this.refresh();
+    },
+    refresh: () => this.refresh()
   };
 
   private async mergeRun(id: unknown): Promise<void> {
@@ -1966,15 +1989,15 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
   }
 
   /** Calls each deployed repository's health address and records the HTTP status (0 when it does not answer). */
-  private async checkHealth(id: unknown, report: boolean): Promise<void> {
+  private async checkHealth(id: unknown, report: boolean, required = report): Promise<string[]> {
     const run = this.requireRun(id);
     const checks = (run.trees ?? []).flatMap(tree => {
       const health = deployFor(tree.target)?.health;
       return health ? [{ tree, health }] : [];
     });
     if (!checks.length) {
-      if (report) throw new Error('Set a "health" address for this repository in xdevAi.squad.deployTargets.');
-      return;
+      if (required) throw new Error('Set a "health" address for this repository in xdevAi.squad.deployTargets.');
+      return [];
     }
     const results: string[] = [];
     for (const { tree, health } of checks) {
@@ -1988,6 +2011,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       results.push(`${tree.target}: ${status || 'no answer'}`);
     }
     if (report) void vscode.window.showInformationMessage(`Health: ${results.join(' · ')}`);
+    return results;
   }
 
   private requireArtifacts(): SquadArtifacts {

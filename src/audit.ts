@@ -1,4 +1,4 @@
-import { appendFile, mkdir, rename, stat } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, rename, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 export type AuditSource = 'mcp' | 'user' | 'team';
@@ -46,5 +46,19 @@ export class AuditLog {
     });
     this.writes = pending.catch(() => undefined);
     return pending.catch(() => undefined);
+  }
+
+  /** The newest entries, oldest first, from the current file and the one before it. */
+  async read(last: number): Promise<AuditEntry[]> {
+    await this.writes;
+    const lines = (await Promise.all([`${this.file}.1`, this.file].map(file => readFile(file, 'utf8').catch(() => ''))))
+      .flatMap(text => text.split('\n')).filter(Boolean).slice(-Math.max(1, Math.floor(last)));
+    return lines.flatMap(line => {
+      try {
+        return [JSON.parse(line) as AuditEntry];
+      } catch {
+        return [];
+      }
+    });
   }
 }

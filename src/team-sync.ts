@@ -1,7 +1,8 @@
 import type { KanbanSource } from './kanban';
 import {
   checkTeamAction, parseTeamAction, parseTeamDoc, pendingTeamActions, teamAction, teamBoard, teamCardRequest, teamDoc, teamDocKey,
-  teamPaths, type TeamAction, type TeamBoard, type TeamDoc, type TeamHandled, type TeamMember, type TeamRequest, type TeamResult
+  teamPaths, teamSummary, type TeamAction, type TeamBoard, type TeamDoc, type TeamHandled, type TeamMember, type TeamMemberSummary, type TeamRequest,
+  type TeamResult
 } from './team-board';
 import type { TeamBranch } from './team-git';
 
@@ -85,6 +86,14 @@ export class TeamSync {
     return {
       ...teamBoard(this.docs, this.me?.id ?? '', this.sent),
       ...(this.me ? { me: this.me.name } : {}), ...(this.synced ? { synced: this.synced } : {}), ...(this.error ? { error: this.error } : {})
+    };
+  }
+
+  /** Every member's board in a line, with when this machine last synced and why the last sync failed. */
+  summary(): { members: TeamMemberSummary[]; synced?: number; error?: string } {
+    return {
+      members: teamSummary(this.docs, this.me?.id ?? ''),
+      ...(this.synced ? { synced: this.synced } : {}), ...(this.error ? { error: this.error } : {})
     };
   }
 

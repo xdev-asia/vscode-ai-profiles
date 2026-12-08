@@ -89,7 +89,7 @@ test('an MCP client leads Squad: it hands tasks to accounts, runs the steps, and
   const names = () => xdevMcpTools(chat, accounts, list, host).map(tool => tool.name).filter(name => name.startsWith('xdev_squad'));
   assert.deepEqual(names(), []);
   squadLevel = 'read';
-  assert.deepEqual(names(), ['xdev_squad_status', 'xdev_squad_run', 'xdev_squad_team_requests', 'xdev_squad_wait', 'xdev_squad_session']);
+  assert.deepEqual(names(), ['xdev_squad_status', 'xdev_squad_run', 'xdev_squad_team_requests', 'xdev_squad_wait', 'xdev_squad_session', 'xdev_squad_chats']);
   squadLevel = 'run';
   const call = caller(xdevMcpTools(chat, accounts, list, host));
 
@@ -438,4 +438,125 @@ test('teammates\' requests are listed, and answering one asks the user first', {
   assert.deepEqual(answered, [], 'nothing runs before the user says yes');
   assert.deepEqual(await call('confirm', { confirmId: asked.confirmId, approve: true }), { summary: 'Kim\'s request: applied.', links: [] });
   assert.deepEqual(answered, [['kim-1', 'apply']]);
+});
+
+test('chats, memory, skills, roles, terminal steps, and Notion are led through MCP; removals ask the user first', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  const list = { list: async () => profiles };
+  let yes = false;
+  const dialogs = [];
+  const host = {
+    level: () => 'read', squadLevel: () => 'run',
+    confirm: async (title, detail, label) => { dialogs.push({ title, label }); return yes; }
+  };
+  const done = [];
+  const published = [];
+  chat.delivery = {
+    health: async runId => { done.push(['health', runId]); return ['.: 200']; },
+    openStep: async (runId, brief) => { done.push(['openStep', runId, brief]); },
+    resumeSession: async (runId, sessionId) => { done.push(['resume', runId, sessionId]); },
+    assignRole: async (role, account) => { done.push(['assign', role, account]); },
+    skillsChanged: async () => { done.push(['skills']); },
+    refresh: async () => {}
+  };
+  chat.notion = {
+    status: async () => ({ connected: true, parentPage: 'abc', syncArtifacts: false, publishReportOnRelease: false }),
+    publish: async (what, name) => { published.push([what, name]); return { title: name ?? 'Report', url: 'https://www.notion.so/p', created: true }; }
+  };
+  const call = caller(xdevMcpTools(chat, accounts, list, host));
+
+  // Chat sessions.
+  const [first] = (await call('squad_chats')).chats;
+  assert.equal(first.active, true);
+  // An empty chat is not kept, so this one gets a message first.
+  const draft = await call('squad_submit_plan', { request: 'Ship', summary: 'One step', tasks: [{ role: 'Review', brief: 'Look' }] });
+  await call('squad_discard_plan', { planId: draft.plan.id });
+  await call('squad_new_chat');
+  const chats = (await call('squad_chats')).chats;
+  assert.equal(chats.length, 2);
+  const kept = chats.find(item => !item.active);
+  assert.equal((await call('squad_delete_chat', { chatId: kept.id })).done, false);
+  assert.equal((await call('squad_chats')).chats.length, 2);
+  yes = true;
+  assert.equal((await call('squad_delete_chat', { chatId: kept.id })).done, true);
+  assert.equal((await call('squad_chats')).chats.length, 1);
+  await assert.rejects(call('squad_delete_chat', { chatId: 'nope' }), /Unknown chat id/);
+
+  // Memory.
+  await call('memory_add', { text: 'Use pnpm, not npm.' });
+  const [note] = (await call('memory_list')).notes;
+  assert.equal(note.by, 'MCP client');
+  await call('memory_edit', { id: note.id, pinned: true, text: 'Use pnpm.' });
+  assert.deepEqual((await call('memory_list')).notes.map(item => [item.text, item.pinned]), [['Use pnpm.', true]]);
+  await call('memory_remove', { id: note.id });
+  assert.deepEqual((await call('memory_list')).notes, []);
+  await assert.rejects(call('memory_remove', { id: note.id }), /Unknown memory note/);
+
+  // Skills: saved without asking, deleted only after the user's yes.
+  const { skill } = await call('skill_save', { name: 'Style', instructions: 'Two spaces.' });
+  assert.equal(skill.enabled, true);
+  assert.equal((await call('skills_list')).skills[0].characters, 11);
+  assert.equal((await call('skills_list', { id: skill.id })).skill.instructions, 'Two spaces.');
+  await call('skill_save', { id: skill.id, name: 'Style', instructions: 'Tabs.', enabled: false });
+  assert.equal((await call('skills_list')).skills[0].enabled, false);
+  yes = false;
+  assert.equal((await call('skill_remove', { id: skill.id })).done, false);
+  assert.equal((await call('skills_list')).skills.length, 1);
+  yes = true;
+  assert.equal((await call('skill_remove', { id: skill.id })).done, true);
+  assert.deepEqual((await call('skills_list')).skills, []);
+  assert.ok(done.filter(item => item[0] === 'skills').length >= 3);
+
+  // Roles and steps that go to VS Code.
+  await call('squad_assign_role', { role: 'Review', account: idOf(1) });
+  await call('squad_assign_role', { role: 'all', account: idOf(0) });
+  await assert.rejects(call('squad_assign_role', { role: 'Boss', account: idOf(0) }), /Unknown role/);
+  const { plan } = await call('squad_submit_plan', { request: 'Ship', summary: 'One step', tasks: [{ role: 'Implement', brief: 'Do it' }] });
+  const { run } = await call('squad_approve_plan', { planId: plan.id, approver: 'human' });
+  await call('squad_step_terminal', { runId: run.id, brief: 'Do it by hand' });
+  await call('squad_session_resume', { runId: run.id, sessionId: 'Implement-session' });
+  assert.deepEqual((await call('squad_health', { runId: run.id })).health, ['.: 200']);
+  assert.deepEqual(done.filter(item => item[0] !== 'skills'), [
+    ['assign', 'Review', idOf(1)], ['assign', 'all', idOf(0)], ['openStep', run.id, 'Do it by hand'], ['resume', run.id, 'Implement-session'], ['health', run.id]
+  ]);
+  // Only a step that is in a terminal can be marked done.
+  await assert.rejects(call('squad_complete_step', { runId: run.id, summary: 'Done' }), /after continuing it in a terminal/);
+
+  // A changed file is put back, and a run removed, only after the user's yes.
+  await assert.rejects(call('squad_discard_file', { runId: run.id, file: 'nope.ts' }), /no changes in this run/);
+  yes = false;
+  assert.equal((await call('squad_discard_file', { runId: run.id, file: 'src/a.ts' })).done, false);
+  assert.equal((await call('squad_remove_run', { runId: run.id })).done, false);
+  assert.equal((await call('squad_status')).runs.length, 1);
+  yes = true;
+  assert.equal((await call('squad_discard_file', { runId: run.id, file: 'src/a.ts' })).done, true);
+  assert.equal((await call('squad_remove_run', { runId: run.id })).done, true);
+  assert.equal((await call('squad_status')).runs.length, 0);
+
+  // Notion: publishing sends content out, so it asks every time.
+  assert.equal((await call('notion_status')).connected, true);
+  yes = false;
+  assert.equal((await call('notion_publish', { what: 'report' })).done, false);
+  assert.deepEqual(published, []);
+  yes = true;
+  assert.equal((await call('notion_publish', { what: 'file', name: 'docs/spec.md' })).page.url, 'https://www.notion.so/p');
+  assert.deepEqual(published, [['file', 'docs/spec.md']]);
+  await assert.rejects(call('notion_publish', { what: 'artifact' }), /Give the name/);
+  assert.ok(dialogs.every(dialog => dialog.label));
+});
+
+test('the workflow is reset through MCP only after the user\'s yes', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  let yes = false;
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, { level: () => 'read', squadLevel: () => 'off', confirm: async () => yes }));
+  const { workflow } = await call('workflow_start', { brief: 'Build a thing' });
+  await assert.rejects(call('workflow_reset', { workflowId: 'other' }), /workflow has changed/);
+  assert.equal((await call('workflow_reset', { workflowId: workflow.id })).done, false);
+  assert.ok((await call('workflow_status')).workflow);
+  yes = true;
+  const reset = await call('workflow_reset', { workflowId: workflow.id });
+  assert.equal(reset.done, true);
+  assert.equal(reset.workflow, null);
 });

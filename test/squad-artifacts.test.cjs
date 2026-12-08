@@ -185,7 +185,7 @@ test('artifact tools follow the Squad control level', async t => {
   level = 'read';
   assert.deepEqual(names(), ['xdev_artifacts_list', 'xdev_artifact_read']);
   level = 'run';
-  assert.deepEqual(names(), ['xdev_artifacts_list', 'xdev_artifact_read', 'xdev_artifact_save']);
+  assert.deepEqual(names(), ['xdev_artifacts_list', 'xdev_artifact_read', 'xdev_artifact_remove', 'xdev_artifact_save']);
 });
 
 const windows = [];
