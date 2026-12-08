@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { TeamMemberSummary } from './team-board';
+import type { TeamBoard, TeamMemberSummary } from './team-board';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Memento } from 'vscode';
@@ -650,6 +650,29 @@ export interface SquadNotion {
   publish(what: 'report' | 'artifact' | 'file', name?: string): Promise<{ title: string; url: string; created: boolean }>;
 }
 
+/** GitHub Spec Kit in the workspace, in a window where it is registered. */
+export interface SquadSpecKit {
+  /** Whether a workspace folder is set up, and its specs. `folder` names one folder of a multi-root workspace. */
+  status(folder?: string): Promise<{ folder: string; installed: boolean; specs: { name: string; path: string }[]; folders: string[] }>;
+  /**
+   * Works out the `specify` command that sets a workspace folder up for an agent, without running it. A string
+   * when it cannot run, such as when the specify CLI is not installed.
+   */
+  setUp(agent: TerminalProvider, folder?: string): Promise<SpecKitSetup | string>;
+}
+
+export interface SpecKitSetup {
+  /** The workspace folder's name and its path, where the command runs. */
+  folder: string;
+  path: string;
+  /** The command as the terminal runs it. */
+  command: string;
+  /** True when the folder already has Spec Kit and the command only adds the agent. */
+  installed: boolean;
+  /** Opens the terminal that runs the command; the user answers its questions there. */
+  open(): void;
+}
+
 /** Teammates' requests on the shared board that wait for this member's answer. */
 export interface SquadTeamRequests {
   waiting(): { id: string; kind: string; from: string; summary: string; at: number }[];
@@ -658,6 +681,10 @@ export interface SquadTeamRequests {
   summary?(): { members: TeamMemberSummary[]; synced?: number; error?: string };
   /** Fetches the team branch and publishes this member's board now. */
   sync?(): Promise<void>;
+  /** Teammates' cards and workflows, with this member's name and the last sync. */
+  board?(): TeamBoard & { me?: string; synced?: number; error?: string };
+  /** Sends a request to a teammate: for one of their cards (with the answer for a blocked step), or for their stage draft. */
+  request?(target: { card: string; answer?: string } | { member: string }): Promise<string>;
 }
 
 export class SquadChat {
@@ -687,6 +714,7 @@ export class SquadChat {
   /** Set by the Squad view while the team board is shared. */
   teamRequests?: SquadTeamRequests;
   notion?: SquadNotion;
+  specKit?: SquadSpecKit;
 
   constructor(
     private readonly storage: Memento,

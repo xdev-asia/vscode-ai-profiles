@@ -1285,7 +1285,8 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       record: (action, ok, details, error) => void this.audit?.record('team', action, ok, details, error)
     });
     this.teamChat.teamRequests = {
-      waiting: () => team.waiting(), answer: (id, choice) => team.answer(id, choice), summary: () => team.summary(), sync: () => team.sync()
+      waiting: () => team.waiting(), answer: (id, choice) => team.answer(id, choice), summary: () => team.summary(), sync: () => team.sync(),
+      board: () => team.view(), request: target => team.request(target)
     };
     const tick = () => void team.sync().catch(() => undefined);
     tick();

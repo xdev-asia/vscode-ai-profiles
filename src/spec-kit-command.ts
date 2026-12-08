@@ -4,14 +4,55 @@ import type { AuditLog } from './audit';
 import type { SquadChat } from './squad-chat';
 import { terminalProviderIds, terminalProviders } from './terminal-profiles';
 import {
-  findSpecify, hasSpecKit, listSpecs, specifyArguments, specKitInstallCommand, specKitInstallUrl, specKitIntegrations
+  findSpecify, hasSpecKit, listSpecs, specifyArguments, specKitFolder, specKitInstallCommand, specKitInstallUrl, specKitIntegrations
 } from './spec-kit';
+import type { TerminalProvider } from './terminal-profiles';
 
 /**
  * GitHub Spec Kit commands: set a folder up with the specify CLI in a terminal the user can answer, and start an SDLC
  * workflow from a spec Spec Kit wrote.
  */
 export function registerSpecKit(context: vscode.ExtensionContext, squad: SquadChat, audit?: AuditLog): void {
+  /** Runs specify in a visible terminal: it asks before it writes into a folder that has files, and the user answers there. */
+  function openTerminal(folder: vscode.WorkspaceFolder, executable: string, args: string[], provider: TerminalProvider, source: 'user' | 'mcp'): void {
+    const windowsScript = process.platform === 'win32' && /\.cmd$/i.test(executable);
+    const terminal = vscode.window.createTerminal({
+      name: `Spec Kit · ${folder.name}`,
+      cwd: folder.uri,
+      shellPath: windowsScript ? process.env.ComSpec || 'cmd.exe' : executable,
+      shellArgs: windowsScript ? ['/d', '/c', executable, ...args] : args
+    });
+    terminal.show();
+    void audit?.record(source, 'spec_kit_setup', true, { folder: folder.name, integration: specKitIntegrations[provider], command: args[0] });
+  }
+
+  // For MCP clients: the same setup, without pickers or dialogs. The tool asks the user first.
+  const localFolders = () => (vscode.workspace.workspaceFolders ?? []).filter(folder => folder.uri.scheme === 'file');
+  squad.specKit = {
+    async status(name) {
+      const folders = localFolders();
+      const folder = specKitFolder(folders, name);
+      const [installed, specs] = await Promise.all([hasSpecKit(folder.uri.fsPath), listSpecs(folder.uri.fsPath)]);
+      return { folder: folder.name, installed, specs: specs.map(path => ({ name: path.split('/')[1], path })), folders: folders.map(item => item.name) };
+    },
+    async setUp(agent, name) {
+      if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace to set up GitHub Spec Kit.');
+      if (!terminalProviderIds.includes(agent)) throw new Error(`Set Spec Kit up for one of: ${terminalProviderIds.join(', ')}.`);
+      const folder = specKitFolder(localFolders(), name);
+      const executable = await findSpecify();
+      if (!executable) {
+        return `The specify CLI of GitHub Spec Kit was not found. The user installs it with “${specKitInstallCommand}” (${specKitInstallUrl}); then call this again.`;
+      }
+      const installed = await hasSpecKit(folder.uri.fsPath);
+      const args = specifyArguments(agent, process.platform, installed);
+      return {
+        folder: folder.name, path: folder.uri.fsPath, installed,
+        command: [executable, ...args].map(part => /\s/.test(part) ? `"${part}"` : part).join(' '),
+        open: () => openTerminal(folder, executable, args, agent, 'mcp')
+      };
+    }
+  };
+
   async function setUp(): Promise<void> {
     if (!vscode.workspace.isTrusted) {
       void vscode.window.showErrorMessage('Trust this workspace to set up GitHub Spec Kit.');
@@ -43,16 +84,7 @@ export function registerSpecKit(context: vscode.ExtensionContext, squad: SquadCh
     }
     const installed = await hasSpecKit(folder.uri.fsPath);
     const args = specifyArguments(agent.provider, process.platform, installed);
-    // specify asks before it writes into a folder that has files: a visible terminal lets the user answer.
-    const windowsScript = process.platform === 'win32' && /\.cmd$/i.test(executable);
-    const terminal = vscode.window.createTerminal({
-      name: `Spec Kit · ${folder.name}`,
-      cwd: folder.uri,
-      shellPath: windowsScript ? process.env.ComSpec || 'cmd.exe' : executable,
-      shellArgs: windowsScript ? ['/d', '/c', executable, ...args] : args
-    });
-    terminal.show();
-    void audit?.record('user', 'spec_kit_setup', true, { folder: folder.name, integration: specKitIntegrations[agent.provider], command: args[0] });
+    openTerminal(folder, executable, args, agent.provider, 'user');
     void vscode.window.showInformationMessage(
       `Spec Kit is ${installed ? 'adding the commands for' : 'setting up'} ${terminalProviders[agent.provider].name} in ${folder.name}. ` +
       'In the agent, write the spec with /speckit.specify, then run “Start SDLC Workflow from Spec”.');

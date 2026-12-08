@@ -110,6 +110,23 @@ export function specBrief(spec: ParsedSpec, path: string, text: string, files: r
   return `${head}\n\n${body.length > room ? `${body.slice(0, room - 1)}…` : body}`;
 }
 
+/**
+ * The workspace folder a Spec Kit request is for: the one named, or the only one. A workspace with several folders
+ * needs the name, and a name that is not one of them is refused, so a request never leaves the workspace.
+ */
+export function specKitFolder<T extends { name: string }>(folders: readonly T[], name?: string): T {
+  if (!folders.length) throw new Error('Open a local folder to use GitHub Spec Kit.');
+  const wanted = typeof name === 'string' ? name.trim() : '';
+  const names = folders.map(folder => folder.name).join(', ');
+  if (!wanted) {
+    if (folders.length > 1) throw new Error(`This workspace has several folders. Name one of them: ${names}.`);
+    return folders[0];
+  }
+  const found = folders.find(folder => folder.name === wanted);
+  if (!found) throw new Error(`“${wanted.slice(0, 100)}” is not a folder of this workspace. Its folders: ${names}.`);
+  return found;
+}
+
 const specFileLimit = 1024 * 1024;
 
 const missing = (error: unknown) => ['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '');
