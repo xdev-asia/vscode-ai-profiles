@@ -625,26 +625,11 @@
         "description": "Ask Squad's Lead for work, or run the SDLC workflow",
         "isSticky": true,
         "commands": [
-          {
-            "name": "status",
-            "description": "Show the SDLC stage, the pending plan, and the Squad board"
-          },
-          {
-            "name": "start",
-            "description": "Start an SDLC workflow from an issue (#12, owner/repo#12, URL) or a brief"
-          },
-          {
-            "name": "draft",
-            "description": "Do the current SDLC stage's work with its role"
-          },
-          {
-            "name": "report",
-            "description": "Show the SDLC report: requirements, tasks, checks, and approvals"
-          },
-          {
-            "name": "board",
-            "description": "Open the Squad Board"
-          }
+          { "name": "status", "description": "Show the SDLC stage, the pending plan, and the Squad board" },
+          { "name": "start", "description": "Start an SDLC workflow from an issue (#12, owner/repo#12, URL) or a brief" },
+          { "name": "draft", "description": "Do the current SDLC stage's work with its role" },
+          { "name": "report", "description": "Show the SDLC report: requirements, tasks, checks, and approvals" },
+          { "name": "board", "description": "Open the Squad Board" }
         ]
       }
     ],
@@ -865,11 +850,7 @@
         },
         "xdevAi.squad.team.teammateApprovals": {
           "type": "string",
-          "enum": [
-            "ask",
-            "apply",
-            "ignore"
-          ],
+          "enum": ["ask", "apply", "ignore"],
           "enumDescriptions": [
             "Ask before running a teammate's approval or answer on this machine.",
             "Run a teammate's approval or answer without asking, once it still fits your board.",
