@@ -15,7 +15,7 @@ import { readCodexTranscript, readTranscript, type TranscriptItem } from './squa
 import { suggestRepository } from './squad-codegraph';
 import { codexGitReadOnly } from './squad-codex';
 import {
-  limitReached, parseGateOutput, parsePlanOutput, parseWorkerOutput, summaryLimit, withTrailers, workerEffort, workerEfforts, workerModel, type ActivityKind, type WorkerEffort, type WorkerActivity, type WorkerMode, type WorkerRequest,
+  limitReached, parseGateOutput, parsePlanOutput, parseWorkerOutput, shellProblem, shellStuck, summaryLimit, withTrailers, workerEffort, workerEfforts, workerModel, type ActivityKind, type WorkerEffort, type WorkerActivity, type WorkerMode, type WorkerRequest,
   type WorkerResult, type WorkerSettings, type DroppedCommand
 } from './squad-worker';
 import type { FileChange, PushResult, RunWorktree, Worktrees } from './squad-worktree';
@@ -157,6 +157,8 @@ export interface RunStep extends Job {
   tookOver?: string[];
   /** Commands the allowed list blocked, over all attempts. */
   problems?: number;
+  /** Commands that did not run because Git Bash could not start, over all attempts. */
+  shellCrashed?: number;
   /** The step was added from review feedback on the changes. */
   feedback?: boolean;
   /** What a blocked worker asked, until the step runs again. */
@@ -303,6 +305,8 @@ export interface LiveActivity {
   problems?: number;
   /** Commands the allowed list blocked; counted against the step's first-pass rate. */
   denied?: number;
+  /** Commands that did not run because Git Bash could not start. */
+  shellCrashed?: number;
 }
 
 interface ActiveRun {
@@ -1908,6 +1912,9 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         let stopped: string | undefined;
         const tried = new Set([agent.id]);
         let problems = 0;
+        /** Commands the worker tried, and those of them that did not run because Git Bash could not start. */
+        let ranCommands = 0;
+        let crashed = 0;
         let result: WorkerResult;
         for (;;) {
           const configured = this.host!.settings(step.role, tree.target);
@@ -1959,14 +1966,18 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
                     changed_files: changed.length ? changed : undefined
                   })
                 }, [tree.repo]);
-              } catch {
+              } catch (error) {
                 run.signal.throwIfAborted();
+                // The shell was probed until the step was refused; a start without the session would only probe again.
+                if (shellStuck(error)) throw error;
                 request.onActivity = this.track(run, step.role, worker.name);
               }
             }
             stdout ??= await this.work(request, [tree.repo]);
             run.signal.throwIfAborted();
             problems += run.live?.denied ?? 0;
+            ranCommands += run.live?.commands ?? 0;
+            crashed += run.live?.shellCrashed ?? 0;
             result = parseWorkerOutput(stdout);
             break;
           } catch (error) {
@@ -2025,7 +2036,9 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         await this.memory.add(result.memory, step.role);
         // Saved under the account that wrote them, so every other account can read them later.
         const documents = result.artifacts.length ? await this.artifacts?.saveAll(result.artifacts, worker.name, id).catch(() => []) ?? [] : [];
-        const reported = documents.length ? `${workerText(result)}\nArtifacts: ${documents.map(item => item.name).join(', ')}` : workerText(result);
+        // The worker's own status stays; the line says what its report could not rest on.
+        const told = [workerText(result), shellProblem(crashed, ranCommands)].filter(Boolean).join('\n');
+        const reported = documents.length ? `${told}\nArtifacts: ${documents.map(item => item.name).join(', ')}` : told;
         await this.updateRun(id, (saved, state) => {
           saved.costUsd += result.costUsd;
           // A resumed session reports its total again; only what this run added counts.
@@ -2045,6 +2058,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
             status: result.status, summary: result.summary, files: result.filesChanged, ms: elapsed(current),
             ...(step.role === 'Implement' && result.commitMessage ? { commitMessage: result.commitMessage } : {}),
             costUsd: (current.costUsd ?? 0) + result.costUsd, problems: (current.problems ?? 0) + problems,
+            ...(crashed ? { shellCrashed: (current.shellCrashed ?? 0) + crashed } : {}),
             ...(tokens ? { tokens: (current.tokens ?? 0) + tokens } : {})
           });
           state.entries.push({ ...this.reply(step.role, worker, reported, result.costUsd, tokens), run: id });
@@ -3007,7 +3021,7 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
     const live = run.live;
     return activity => {
       if (run.live !== live) return;
-      live.items = [...live.items, { ...activity, time: Date.now() }].slice(-liveItems);
+      live.items = [...live.items, { kind: activity.kind, text: activity.text, time: Date.now() }].slice(-liveItems);
       run.logged = (run.logged ?? 0) + 1;
       run.log = [...(run.log ?? []), { n: run.logged, kind: activity.kind, text: activity.text, time: Date.now() }].slice(-stepLogLimit);
       if (activity.kind === 'read' || activity.kind === 'search') live.reads++;
@@ -3015,6 +3029,7 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
       else if (activity.kind === 'run') live.commands++;
       else if (activity.kind === 'denied' || activity.kind === 'failed') live.problems = (live.problems ?? 0) + 1;
       if (activity.kind === 'denied') live.denied = (live.denied ?? 0) + 1;
+      if (activity.shell) live.shellCrashed = (live.shellCrashed ?? 0) + 1;
       this.notifySoon();
     };
   }

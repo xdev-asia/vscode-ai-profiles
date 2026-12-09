@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Squad on Windows: a worker whose shell cannot start no longer works blind.** Git Bash sometimes cannot start for a few minutes (its error names `add_item` and `errno 1`), and every command of a worker then fails. Before a work step starts, xDev AI now checks that Git Bash can start. It tries four times, 15 seconds apart, and then stops the step and says what to do, before the worker spends anything. A step whose commands hit this says how many did not run.
+
 ## 0.39.1 - 2026-12-09
 
 ### Changed

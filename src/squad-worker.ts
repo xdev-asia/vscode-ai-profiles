@@ -1,10 +1,12 @@
 import { spawn as spawnProcess, type ChildProcess, type SpawnOptions } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { isAbsolute, join, relative, sep, win32 } from 'node:path';
+import { gitProgram } from './git-program';
 import type { Role } from './squad';
 import { envDenyRules, rulePath } from './squad-env';
 import type { WorkerMcp } from './squad-mcp';
+import { shellCrashed } from './team-git';
 import { terminalProfileEnv, type TerminalProfile } from './terminal-profiles';
 
 export const workerStatuses = ['done', 'blocked'] as const;
@@ -110,6 +112,8 @@ export type ActivityKind ='read' | 'search' | 'edit' | 'run' | 'tool' | 'denied'
 export interface WorkerActivity {
   kind: ActivityKind;
   text: string;
+  /** On a failed command: it did not run, because Git Bash could not start (`shellCrashed`). */
+  shell?: true;
 }
 
 export interface WorkerRequest {
@@ -540,8 +544,20 @@ export function streamActivities(event: unknown, cwd: string, calls = new Map<st
     if (!call) return [];
     const detail = typeof item.content === 'string' ? item.content : JSON.stringify(item.content ?? '');
     const denied = /permission|not allowed|denied|haven't granted|requires approval/i.test(detail);
-    return [{ kind: denied ? 'denied' : 'failed', text: call.text } satisfies WorkerActivity];
+    // Only a command starts Git Bash; a file or a search result that quotes the text is not this fault.
+    const shell = !denied && call.kind === 'run' && shellCrashed(detail);
+    return [{ kind: denied ? 'denied' : 'failed', text: call.text, ...(shell ? { shell: true } : {}) } satisfies WorkerActivity];
   });
+}
+
+/**
+ * One line for a step some of whose commands did not run because Git Bash could not start; '' when none.
+ * `commands` is how many commands the worker tried.
+ */
+export function shellProblem(crashed: number | undefined, commands: number): string {
+  if (!crashed || crashed < 0) return '';
+  const tried = Math.max(commands, crashed);
+  return `Git Bash could not start for ${crashed} of the worker's ${tried} command${tried === 1 ? '' : 's'}, so ${crashed === 1 ? 'it' : 'they'} did not run.`;
 }
 
 function readResult(stdout: string): ResultMessage {
@@ -799,11 +815,178 @@ export function runProcess(run: ProcessRun): Promise<void> {
   });
 }
 
+const isFile = (file: string): boolean => {
+  try {
+    return statSync(file).isFile();
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * The bash Claude Code starts for a worker's commands on Windows: the one CLAUDE_CODE_GIT_BASH_PATH names, else
+ * `bin\bash.exe` of the Git for Windows that `git` belongs to. Undefined on other systems and when no such file is
+ * found; a variable that names no file is not replaced by a guess.
+ */
+export function workerBash(
+  env: NodeJS.ProcessEnv, git: () => string = gitProgram, exists: (file: string) => boolean = isFile, platform: NodeJS.Platform = process.platform
+): string | undefined {
+  if (platform !== 'win32') return undefined;
+  const named = Object.entries(env).find(([name, value]) => name.toUpperCase() === 'CLAUDE_CODE_GIT_BASH_PATH' && value)?.[1];
+  if (named) return exists(named) ? named : undefined;
+  let program: string;
+  try {
+    program = git();
+  } catch {
+    return undefined;
+  }
+  // git.exe is in <Git>\cmd or <Git>\bin, or in <Git>\mingw64\bin and its like.
+  const folder = win32.dirname(program);
+  const beside = win32.join(folder, '..', 'bin', 'bash.exe');
+  if (exists(beside)) return beside;
+  const above = win32.join(folder, '..', '..', 'bin', 'bash.exe');
+  return /^(mingw|clang|ucrt)/i.test(win32.basename(win32.dirname(folder))) && exists(above) ? above : undefined;
+}
+
+/** What one start of the worker's bash gave. `crashed`: it ended with the "add_item" fault and ran nothing. */
+export interface ShellProbe {
+  ok: boolean;
+  crashed: boolean;
+  code: number | null;
+  /** The end of what bash wrote to standard error. */
+  stderr: string;
+}
+
+/**
+ * Starts bash once, as a worker's command would: in `cwd`, with `env`. Resolves with undefined when bash did not
+ * start at all, which says nothing about the fault. The process gets no time limit and is never ended from here:
+ * Git Bash keeps one table for all its processes, and a bash ended while it sets that table up leaves it stuck for
+ * every other one. In the fault, bash ends by itself after about 15 seconds.
+ */
+export function probeShell(
+  bash: string, cwd: string, env: NodeJS.ProcessEnv, spawn: Spawn = spawnProcess, started?: (child: ChildProcess) => void
+): Promise<ShellProbe | undefined> {
+  return new Promise(resolve => {
+    let child: ChildProcess;
+    try {
+      child = spawn(bash, ['-c', 'echo xdev-shell-ok'], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    } catch {
+      return resolve(undefined);
+    }
+    started?.(child);
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.on('error', () => undefined).setEncoding('utf8').on('data', (chunk: string) => { stdout = (stdout + chunk).slice(-2_000); });
+    child.stderr?.on('error', () => undefined).setEncoding('utf8').on('data', (chunk: string) => { stderr = (stderr + chunk).slice(-2_000); });
+    child.on('error', () => resolve(undefined));
+    child.on('close', code => resolve({ ok: code === 0 && stdout.includes('xdev-shell-ok'), crashed: shellCrashed(stderr), code, stderr }));
+  });
+}
+
+/** The parts of the check of a worker's shell; a test supplies its own. */
+export interface ShellCheck {
+  platform?: NodeJS.Platform;
+  /** The bash to probe for a worker with this environment; undefined when there is none to probe. */
+  bash?: (env: NodeJS.ProcessEnv) => string | undefined;
+  spawn?: Spawn;
+  /** Waits between two probes, and rejects when `signal` stops the run. */
+  wait?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** How long one probe is waited for. After that it is left running and the worker starts without its answer. */
+  patienceMs?: number;
+}
+
+/** How often the worker's shell is probed before the step is refused, and the wait between two probes. */
+const shellProbes = 4;
+const shellProbeWaitMs = 15_000;
+/** The fault ends a probe after about 15 seconds. One that takes this long shows something else, which is not looked for here. */
+const shellPatienceMs = 60_000;
+
+export const shellStuckMessage = 'Git Bash could not start on this machine (its shared state is stuck: "add_item … errno 1"), so the worker could run no command. '
+  + 'Close other Git Bash windows and programs that use it, or wait a few minutes, then run the step again.';
+
+/** Whether a worker was refused because its shell could not start. Starting it again at once would only probe again. */
+export function shellStuck(error: unknown): boolean {
+  return error instanceof Error && error.message === shellStuckMessage;
+}
+
+const stopReason = (signal?: AbortSignal): Error => signal?.reason instanceof Error ? signal.reason : new Error('The worker was stopped.');
+
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const stop = () => {
+      clearTimeout(timer);
+      reject(stopReason(signal));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', stop);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', stop, { once: true });
+    if (signal?.aborted) stop();
+  });
+}
+
+/** One probe, waited for until it ends, the run is stopped, or `patienceMs` have passed. The process is left alone in each case. */
+function probeOnce(bash: string, cwd: string, env: NodeJS.ProcessEnv, check: ShellCheck, signal?: AbortSignal): Promise<ShellProbe | undefined> {
+  return new Promise((resolve, reject) => {
+    let child: ChildProcess | undefined;
+    const leave = (act: () => void) => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', stop);
+      act();
+    };
+    // Not waited for any longer: it must not keep the extension host from closing either.
+    const stop = () => leave(() => {
+      child?.unref?.();
+      reject(stopReason(signal));
+    });
+    const timer = setTimeout(() => leave(() => {
+      child?.unref?.();
+      resolve(undefined);
+    }), check.patienceMs ?? shellPatienceMs);
+    signal?.addEventListener('abort', stop, { once: true });
+    void probeShell(bash, cwd, env, check.spawn ?? spawnProcess, made => { child = made; }).then(result => leave(() => resolve(result)));
+  });
+}
+
+/**
+ * Before a work step on Windows: starts the worker's bash where the worker will run, with the worker's environment.
+ * Git Bash sometimes cannot start for a while on a machine ("fatal error - add_item … errno 1"); a worker started
+ * then can run no command, and still costs its tokens. On that fault the probe is repeated after a wait, and the
+ * step is refused when the last probe still shows it. Anything else, such as no bash to probe or a probe that
+ * failed in another way, starts the worker as before: the check looks for this one fault only.
+ */
+async function shellReady(request: WorkerRequest, env: NodeJS.ProcessEnv, check: ShellCheck): Promise<void> {
+  if ((check.platform ?? process.platform) !== 'win32' || request.mode !== 'work') return;
+  let bash: string | undefined;
+  try {
+    bash = (check.bash ?? (worker => workerBash(worker)))(env);
+  } catch {
+    return;
+  }
+  if (!bash) return;
+  for (let probe = 1; ; probe++) {
+    request.signal?.throwIfAborted();
+    const result = await probeOnce(bash, request.cwd, env, check, request.signal);
+    if (!result?.crashed) return;
+    if (probe >= shellProbes) throw new Error(shellStuckMessage);
+    try {
+      request.onActivity?.({ kind: 'tool', text: `Git Bash did not start (add_item). Trying again in ${shellProbeWaitMs / 1_000} seconds: probe ${probe + 1} of ${shellProbes}.` });
+    } catch {
+      // The activity feed is informational; never let it break the run.
+    }
+    await (check.wait ?? pause)(shellProbeWaitMs, request.signal);
+  }
+}
+
 /**
  * Runs Claude Code once in print mode under the given terminal profile. Events stream as JSON lines:
  * tool calls feed `onActivity`, and the final result line is returned for the parse functions.
+ *
+ * Before a work step on Windows the worker's shell is probed (`shellReady`). A caller that gives its own `spawn`
+ * gets no probe unless it gives `shell` too, so a stand-in for the CLI never starts the machine's real Git Bash.
  */
-export function runClaude(request: WorkerRequest, spawn: Spawn = spawnProcess): Promise<string> {
+export function runClaude(request: WorkerRequest, spawn: Spawn = spawnProcess, shell: ShellCheck | undefined = spawn === spawnProcess ? {} : undefined): Promise<string> {
   const { executable, profile, cwd, settings, signal } = request;
   if (profile.provider !== 'claude') return Promise.reject(new Error('Headless workers need a Claude Code terminal account.'));
   signal?.throwIfAborted();
@@ -813,13 +996,15 @@ export function runClaude(request: WorkerRequest, spawn: Spawn = spawnProcess): 
   const folder = mkdtempSync(join(tmpdir(), 'xdev-squad-run-'));
   let result = '';
   const calls = new Map<string, WorkerActivity>();
-  return Promise.resolve().then(() => {
+  // One environment for the probe and for the CLI.
+  const env = workerEnvironment(profile, { ...process.env, ...settings.env });
+  return Promise.resolve().then(() => shell ? shellReady(request, env, shell) : undefined).then(() => {
     const files: WorkerFiles = { system: join(folder, 'system.md'), ...(mcp ? { mcp: join(folder, 'mcp.json') } : {}) };
     writeFileSync(files.system, request.system, { mode: 0o600 });
     if (files.mcp) writeFileSync(files.mcp, JSON.stringify({ mcpServers: mcp!.servers }), { mode: 0o600 });
     return runProcess({
       name: 'Claude Code', start: launch(executable, workerArguments(request, files)), cwd,
-      env: workerEnvironment(profile, { ...process.env, ...settings.env }), input: request.prompt, signal, timeoutMs: settings.timeoutMs, spawn,
+      env, input: request.prompt, signal, timeoutMs: settings.timeoutMs, spawn,
       hint: 'Sign in to the terminal account again if its session expired.',
       line: (event, text) => {
         if (event.type === 'result') result = text;

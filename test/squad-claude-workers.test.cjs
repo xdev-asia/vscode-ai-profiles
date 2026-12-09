@@ -193,6 +193,62 @@ test('a failing worker marks the step failed and the run stays open', async t =>
   assert.equal(run.steps[0].status, 'failed');
 });
 
+test('a step whose commands did not run because Git Bash could not start says so, and keeps its status', async t => {
+  const { open } = await setup(t, request => {
+    if (request.mode === 'plan') return report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do' }, { role: 'Tests', brief: 'Test' }] });
+    if (request.role === 'Implement') {
+      for (const command of ['npx vitest run', 'npm test', 'echo hi']) request.onActivity?.({ kind: 'run', text: command });
+      request.onActivity?.({ kind: 'failed', text: 'npx vitest run', shell: true });
+      request.onActivity?.({ kind: 'failed', text: 'npm test' });
+      request.onActivity?.({ kind: 'failed', text: 'echo hi', shell: true });
+    } else {
+      request.onActivity?.({ kind: 'run', text: 'npm test' });
+      request.onActivity?.({ kind: 'failed', text: 'npm test' });
+    }
+    return report({ status: 'done', summary: `${request.role} finished`, files_changed: [], tests: 'none', memory: [] });
+  });
+  const chat = open();
+  await chat.send('Do something');
+  await settle(chat);
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  const runId = chat.snapshot().runs[0].id;
+  await (await chat.runStep(runId)).finished;
+  await (await chat.runStep(runId)).finished;
+  const { entries, runs: [run] } = open().snapshot();
+  const line = 'Git Bash could not start for 2 of the worker\'s 3 commands, so they did not run.';
+  const implement = entries.filter(entry => entry.author === 'Implement').at(-1);
+  assert.equal(implement.text, `Implement finished\nTests: none\n${line}`);
+  assert.deepEqual(run.steps.map(step => [step.role, step.status, step.shellCrashed ?? null, step.problems]), [['Implement', 'done', 2, 0], ['Tests', 'done', null, 0]],
+    'the worker\'s own status stays, and these are not commands the allowed list blocked');
+  assert.ok(entries.filter(entry => entry.author === 'Tests').every(entry => !/Git Bash/.test(entry.text)), 'a step without the fault has no such line');
+});
+
+test('a worker refused because Git Bash is stuck fails the step with the whole reason, and a continued session is not started a second time', async t => {
+  const { shellStuckMessage } = require('../dist/squad-worker.js');
+  let refuse = false;
+  const { open, runs } = await setup(t, request => {
+    if (request.mode === 'plan') return report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do' }] });
+    if (refuse) throw new Error(shellStuckMessage);
+    return report({ status: 'blocked', summary: 'Which table?', question: 'Which table?', files_changed: [], tests: '', memory: [] }, { session_id: 'impl-session' });
+  });
+  const chat = open();
+  await chat.send('Do something');
+  await settle(chat);
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  const runId = chat.snapshot().runs[0].id;
+  await (await chat.runStep(runId)).finished;
+  assert.equal(chat.snapshot().runs[0].steps[0].status, 'blocked');
+  refuse = true;
+  const started = runs.length;
+  const entries = await (await chat.runStep(runId, undefined, undefined, 'The bills table')).finished;
+  assert.equal(runs.length, started + 1, 'the refusal already took four probes; the step does not start again without the session');
+  assert.equal(runs.at(-1).resume, 'impl-session');
+  assert.ok(entries.some(entry => entry.text === `Implement: ${shellStuckMessage}`));
+  const [run] = open().snapshot().runs;
+  assert.equal(run.steps[0].status, 'failed');
+  assert.equal(run.steps[0].summary, shellStuckMessage, 'the reason is kept whole');
+});
+
 function gatedSetup(t, verdicts) {
   return setup(t, request => {
     if (request.mode === 'plan') {
