@@ -42,6 +42,17 @@ exports.run = async () => {
     if (missing.length) throw new Error(`missing ${missing.join(', ')}`);
   });
 
+  // The stale-window notice rests on this: a setting this window does not know has no default value, so every declared one must have one.
+  await mainStep('every setting xDev AI declares is known to this window', async () => {
+    const { extensionPath } = vscode.extensions.getExtension('xdev-asia.xdev-ai');
+    const { missingSettings } = require(join(extensionPath, 'dist', 'stale-window.js'));
+    const configuration = JSON.parse(readFileSync(join(extensionPath, 'package.json'), 'utf8')).contributes.configuration;
+    const declared = (Array.isArray(configuration) ? configuration : [configuration]).flatMap(block => Object.keys(block.properties ?? {}));
+    const missing = missingSettings(declared, key => vscode.workspace.getConfiguration().inspect(key)?.defaultValue !== undefined);
+    if (missing.length) throw new Error(`no default value for ${missing.join(', ')}`);
+    return `${declared.length} settings, all known to this window`;
+  });
+
   await step('setup refuses an invalid .mcp.json before it changes any setting', async () => {
     const valid = readFileSync(file, 'utf8');
     const before = JSON.stringify(levels());
