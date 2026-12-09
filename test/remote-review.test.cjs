@@ -66,6 +66,8 @@ test('the lead is told to ask the reviewer before every approval and never to by
   for (const tool of approvalTools) assert.ok(prompt.includes(tool), tool);
   assert.match(prompt, /only after the reviewer said yes to that exact request/);
   assert.match(prompt, /never ask them to turn on bypass permissions/);
+  assert.match(prompt, /xdev_skills_list/);
+  assert.match(prompt, /plan the spec first, and plan the code only after the reviewer approved the spec/);
   const args = launchArguments('SDLC · shop-api', 'manual', 'shop-api');
   assert.deepEqual(args.slice(0, 5), ['--remote-control', 'SDLC · shop-api', '--permission-mode', 'manual', '--append-system-prompt']);
   assert.equal(args[5], prompt);

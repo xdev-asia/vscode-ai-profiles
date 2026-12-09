@@ -350,13 +350,16 @@ export function registerSquad(
     })
   );
   view.teamChat.delivery = view.delivery;
-  // Every project starts with the ways of writing tasks; one the user deleted stays deleted.
-  void view.teamChat.customizations.addDefaults(defaultSkills).then(added => added ? view.delivery.skillsChanged?.() : undefined, () => undefined);
+  // Every project starts with the ways of writing tasks, kept up to date unless the user edited them; one the user
+  // deleted stays deleted.
+  void view.teamChat.customizations.addDefaults(defaultSkills).then(({ added, updated }) => added || updated ? view.delivery.skillsChanged?.() : undefined, () => undefined);
   context.subscriptions.push(vscode.commands.registerCommand('xdevAi.squad.addDefaultSkills', async () => {
     try {
-      const added = await view.teamChat.customizations.addDefaults(defaultSkills, true);
-      if (added) await view.delivery.skillsChanged?.();
-      void vscode.window.showInformationMessage(added ? `Added ${added} default skill${added === 1 ? '' : 's'}. See them in xDev Squad → Skills & Tools.` : 'This workspace already has the default skills.');
+      const { added, updated } = await view.teamChat.customizations.addDefaults(defaultSkills, true);
+      if (added || updated) await view.delivery.skillsChanged?.();
+      const changed = [added && `added ${added}`, updated && `updated ${updated}`].filter(Boolean).join(' and ');
+      void vscode.window.showInformationMessage(changed
+        ? `Default skills: ${changed}. See them in xDev Squad → Skills & Tools.` : 'This workspace already has the default skills.');
     } catch (error) {
       void vscode.window.showErrorMessage(error instanceof Error ? error.message : 'Could not add the default skills.');
     }

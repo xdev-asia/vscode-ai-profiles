@@ -7,18 +7,27 @@
  */
 import type { Skill } from './squad-customizations';
 
+/**
+ * A default skill. "replaces" holds the sha256 of earlier default instructions (trimmed): a workspace whose skill of the
+ * same name still has one of them, unchanged, gets the current text; a skill the user edited is left as it is.
+ */
+export type DefaultSkill = Pick<Skill, 'name' | 'description' | 'instructions'> & { replaces?: readonly string[] };
+
 /** A skill whose name starts with this says how to write tasks, and Lead receives it with a request. */
 export const taskSkillPrefix = 'Tasks:';
 /** The most task skills Lead receives, and the most characters of their instructions together. */
 const taskSkillLimit = 4;
 const taskSkillBudget = 6_000;
 
-export const defaultSkills: readonly Pick<Skill, 'name' | 'description' | 'instructions'>[] = [
+export const defaultSkills: readonly DefaultSkill[] = [
   {
     name: 'Tasks: Superpowers plan',
-    description: 'Use for a bug fix, a refactor, or a change whose design is already clear and that has no Spec Kit spec: small test-first steps with exact files and commands.',
+    description: 'Use for a bug fix, a refactor, or a change that has no Spec Kit spec: a short design spec first when the design is not settled, then small test-first steps with exact files and commands.',
+    replaces: ['73d02bd89ceb44c9590ed831f904ff8dca020fe057b30af8db45af7c048993f1'],
     instructions: `Write the plan for a worker who knows nothing about this codebase and cannot see the chat.
 
+0. Spec first. When the request adds behaviour whose design is not settled, and no design spec exists for it (docs/specs/*-design.md, or a spec the request names), plan only the spec: one Implement task that writes docs/specs/<YYYY-MM-DD>-<topic>-design.md and changes no other file, and one Review task that checks the spec against the request. The spec holds the goal, the non-goals, the design and the options turned down, the files and symbols to change, the acceptance checks, and open questions. Say in the reply that the code plan follows when the reviewer approves the spec. A bug fix or a refactor with a clear design skips this step.
+   When a design spec exists, it is the source of truth: name its path in every brief, and ask in the reply where the code and the spec disagree.
 1. Read the code the change touches before writing a task. Name exact file paths and the symbols to change in every brief, and name the existing file to mirror when there is one.
 2. Write the Implement brief as numbered steps, each one action of a few minutes:
    - write the failing test: name the test file and what it asserts
@@ -34,9 +43,11 @@ export const defaultSkills: readonly Pick<Skill, 'name' | 'description' | 'instr
   },
   {
     name: 'Tasks: Spec Kit',
-    description: 'Use when the work has a Spec Kit spec (specs/<feature>/spec.md), or is a new feature described as user stories: tasks derived from the spec and plan, story by story.',
+    description: 'Use when the work has a Spec Kit spec (specs/<feature>/spec.md), or is a new feature described as user stories: the spec first when there is none, then tasks from it, story by story.',
+    replaces: ['126441f7819b15555e7f769dac0a3c16645bee0bf4ddab4215c4e5a467fad47d'],
     instructions: `The spec is the source of truth. Read specs/<feature>/spec.md, and plan.md, data-model.md, contracts/ and tasks.md when they are next to it. When tasks.md exists, follow it instead of inventing tasks.
 
+0. Spec first. When the request is a new feature and no specs/<feature>/spec.md covers it, plan only the spec: one Implement task that writes specs/<NNN-feature>/spec.md the Spec Kit way (user stories with priorities P1, P2, acceptance scenarios as Given, When, Then, functional requirements FR-001, success criteria SC-001, and [NEEDS CLARIFICATION] where only the user can decide) and changes no code, and one Review task that checks it against the request. Say in the reply that the tasks follow when the reviewer approves the spec.
 1. Order the work as Spec Kit does: setup, then the foundation every story needs, then one phase per user story in priority order (P1 first), then polish.
 2. Write the Implement brief as numbered steps T001, T002, and so on. Each step names one file path and one action. Mark a step [P] when it touches a different file and needs no unfinished step, and tag the steps of a story [US1], [US2].
 3. Inside a story: tests first when the spec asks for tests, then models, then services, then endpoints or screens, then wiring.

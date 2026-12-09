@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import type { DefaultSkill } from './default-skills';
 import type { Memento } from 'vscode';
 import { workflowText } from './workflow';
 
@@ -108,19 +109,33 @@ export class SquadCustomizations {
    * Adds the default skills this workspace has not been given yet, and returns how many. With `again`, also
    * those the user deleted. A skill of the same name is left as it is.
    */
-  addDefaults(defaults: readonly Pick<Skill, 'name' | 'description' | 'instructions'>[], again = false): Promise<number> {
+  /**
+   * Adds the defaults this workspace lacks, and brings a default whose text the user never changed up to date. A default
+   * the user deleted is added again only with `again`. Resolves how many skills were added and how many were updated.
+   */
+  addDefaults(defaults: readonly DefaultSkill[], again = false): Promise<{ added: number; updated: number }> {
     let added = 0;
+    let updated = 0;
     return this.update(state => {
       const seeded = new Set(state.seeded ?? []);
-      for (const skill of defaults) {
+      for (const { replaces, ...skill } of defaults) {
         const given = seeded.has(skill.name);
         seeded.add(skill.name);
-        if ((given && !again) || state.skills.length >= skillLimit || state.skills.some(candidate => candidate.name.toLowerCase() === skill.name.toLowerCase())) continue;
+        const existing = state.skills.find(candidate => candidate.name.toLowerCase() === skill.name.toLowerCase());
+        if (existing) {
+          if (replaces?.includes(createHash('sha256').update(existing.instructions.trim()).digest('hex'))) {
+            existing.description = skill.description;
+            existing.instructions = skill.instructions;
+            updated++;
+          }
+          continue;
+        }
+        if ((given && !again) || state.skills.length >= skillLimit) continue;
         state.skills.push({ id: randomUUID(), ...skill, enabled: true });
         added++;
       }
       state.seeded = [...seeded];
-    }).then(() => added);
+    }).then(() => ({ added, updated }));
   }
 
   /** Replaces the skill list after a sync with the operations web. The folder sync keeps its own base. */

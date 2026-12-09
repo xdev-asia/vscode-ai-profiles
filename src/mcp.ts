@@ -1427,11 +1427,15 @@ ${item.entry}`, item);
         await squad.delivery?.skillsChanged?.();
       }, squadStillRuns);
     }),
-    squadRunTool('skills_add_defaults', 'Add the default skills this workspace is missing: the ways of writing tasks ("Tasks: Superpowers plan" for a change whose design is clear, "Tasks: Spec Kit" for work with a spec or user stories). A skill of the same name is left as it is. Returns the names that were added.', {}, async () => {
-      const before = new Set(squad.customizations.read().skills.map(skill => skill.name));
-      const added = await squad.customizations.addDefaults(defaultSkills, true);
-      if (added) await squad.delivery?.skillsChanged?.();
-      return { added: squad.customizations.read().skills.filter(skill => !before.has(skill.name)).map(skill => skill.name) };
+    squadRunTool('skills_add_defaults', 'Add the default skills this workspace is missing: the ways of writing tasks ("Tasks: Superpowers plan" for a change whose design is clear, "Tasks: Spec Kit" for work with a spec or user stories). A skill of the same name is left as it is, unless it still has an earlier default text, which is brought up to date. Returns the names that were added and updated.', {}, async () => {
+      const before = new Map(squad.customizations.read().skills.map(skill => [skill.name, skill.instructions]));
+      const { added, updated } = await squad.customizations.addDefaults(defaultSkills, true);
+      if (added || updated) await squad.delivery?.skillsChanged?.();
+      const skills = squad.customizations.read().skills;
+      return {
+        added: skills.filter(skill => !before.has(skill.name)).map(skill => skill.name),
+        updated: skills.filter(skill => before.has(skill.name) && before.get(skill.name) !== skill.instructions).map(skill => skill.name)
+      };
     }),
     squadRunTool('observe_push', 'Send this window’s picture to the operations web now instead of waiting for the next round, and sync the library when it is shared. Sends only what the user agreed to when connecting. Fails when the project is not connected.', {}, async () => {
       if (!squad.observe) throw new Error('The operations web is not available in this window.');
