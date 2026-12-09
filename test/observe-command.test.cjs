@@ -361,3 +361,41 @@ test('the library goes up from one machine and comes down on another, with remov
   assert.equal((await shelf()).skills.length, count);
   assert.equal((await shelf()).artifacts.length, 1);
 });
+
+test('what the workspace shares comes down on a machine of any project, and the status names the workspace', { timeout: 60_000 }, async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { page, machine } = await site(t);
+  const a = await machine('linh');
+  const rules = { name: 'Conventions', kind: 'markdown', description: 'For every project', content: '# Rules' };
+  assert.equal((await page('/api/library/shared', { document: rules })).ok, true);
+  // A note of the project, so that the library is never empty: a machine reads an empty one as a server that lost it.
+  await a.squad.memory.add(['Use pnpm, not npm.'], 'You');
+
+  await a.connect();
+  assert.match(a.asked.find(item => item.kind === 'warning').detail, /signs this machine in as LINH, machine “linh-pc”, into workspace “Workspace”/);
+  assert.equal((await a.as(() => a.squad.observe.status())).workspace, 'Workspace');
+  const copy = await a.squad.artifacts.read('Conventions');
+  assert.deepEqual([copy.content, copy.description, copy.author], ['# Rules', 'For every project', 'Admin']);
+  const sync = () => a.as(() => a.squad.observe.syncLibrary());
+  const shelves = async () => (({ projects, shared }) => [projects[0].artifacts.map(item => item.name), shared.artifacts.map(item => [item.name, item.version])])(await page('/api/library'));
+  assert.equal((await sync()).summary, 'In step with the operations web');
+  assert.deepEqual(await shelves(), [[], [['Conventions', 1]]], 'a shared document is not sent back up as the project’s own');
+
+  // Changed on the machine, it becomes the project's own copy; the one the workspace shares stays as it was.
+  await a.squad.artifacts.save({ ...rules, content: '# Ours' }, 'Linh');
+  assert.equal((await sync()).sent, 1);
+  assert.deepEqual(await shelves(), [['Conventions'], [['Conventions', 1]]]);
+  assert.equal((await sync()).summary, 'In step with the operations web');
+
+  // Deleted on the machine, the project's copy goes and the shared one comes back.
+  await a.squad.artifacts.remove('Conventions');
+  await sync();
+  await sync();
+  assert.equal((await a.squad.artifacts.read('Conventions')).content, '# Rules');
+  assert.deepEqual(await shelves(), [[], [['Conventions', 1]]]);
+
+  // Taken back on the web, it leaves the machine.
+  assert.equal((await page('/api/library/shared', { remove: { kind: 'artifact', key: 'Conventions' } })).ok, true);
+  assert.equal((await sync()).removed, 1);
+  assert.deepEqual((await a.squad.artifacts.list()).map(item => item.name), []);
+});

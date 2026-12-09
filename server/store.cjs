@@ -243,9 +243,9 @@ class Store {
     return fresh.length;
   }
 
-  /** Records that a user's machine works on a project. */
-  touchProject(p, name, owner) {
-    const now = this.now(), project = this.projects.get(p) ?? { id: p, name, first: now, members: [] };
+  /** Records that a user's machine works on a project. A new project belongs to the workspace `w` of that machine. */
+  touchProject(p, name, owner, w) {
+    const now = this.now(), project = this.projects.get(p) ?? { id: p, name, first: now, members: [], w };
     if (name) project.name = name;
     project.last = now;
     if (!project.members.includes(owner)) project.members.push(owner);
@@ -257,7 +257,7 @@ class Store {
   /** Keeps what one machine sent for one project. `machine` is the token's record: its id and the user it belongs to. */
   ingest(machine, payload) {
     const now = this.now(), m = machine.owner, p = payload.project.id;
-    this.touchProject(p, payload.project.name, m);
+    this.touchProject(p, payload.project.name, m, machine.w);
     this.machines.set(machine.id, { ...this.machines.get(machine.id), last: now, version: payload.extension, project: p });
 
     const seen = new Set();
@@ -336,14 +336,14 @@ class Store {
       documents++;
     }
 
-    this.accounts.set(machine.id, { m, at: now, list: payload.accounts });
+    this.accounts.set(machine.id, { m, w: machine.w, at: now, list: payload.accounts });
 
     let entries = 0;
     for (const entry of payload.audit) {
       const key = `${machine.id}|${entry.t}|${entry.source}|${entry.action}`;
       if (this.auditKeys.has(key)) continue;
       this.auditKeys.add(key);
-      this.audit.push({ ...entry, m, machine: machine.id });
+      this.audit.push({ ...entry, m, machine: machine.id, w: machine.w });
       entries++;
     }
     if (entries) this.audit.sort((a, b) => a.t - b.t);
@@ -379,6 +379,25 @@ class Store {
     if (changed) this.save();
   }
 
+  /** Removes a project with its runs, logs, workflows, documents and daily figures. A machine that still sends it brings it back. */
+  forgetProject(p) {
+    if (!this.projects.delete(p)) return false;
+    for (const [key, run] of this.runs) {
+      if (run.p !== p) continue;
+      rmSync(this.logFile(key), { force: true });
+      this.tails.delete(key);
+      this.runs.delete(key);
+    }
+    for (const [key, workflow] of this.workflows) {
+      if (workflow.p !== p) continue;
+      rmSync(join(this.documentFile(key, 'x'), '..'), { recursive: true, force: true });
+      this.workflows.delete(key);
+    }
+    for (const [key, row] of this.daily) if (row.p === p) this.daily.delete(key);
+    this.save();
+    return true;
+  }
+
   /** Forgets a machine whose token was withdrawn. Its runs and documents stay. */
   forgetMachine(id) {
     this.machines.delete(id);
@@ -386,10 +405,13 @@ class Store {
     this.save();
   }
 
-  /** Which projects and whose machines a user may see. */
+  /** Which projects and whose machines a user may see, in the workspace `user.w` the user has open. */
   scope(user) {
     const everything = user.role === 'Admin' || user.projects === 'all';
-    const project = p => everything || (Array.isArray(user.projects) && user.projects.includes(p)) || Boolean(this.projects.get(p)?.members.includes(user.username));
+    const project = p => {
+      const item = this.projects.get(p);
+      return Boolean(item) && item.w === user.w && (everything || (Array.isArray(user.projects) && user.projects.includes(p)) || item.members.includes(user.username));
+    };
     const owners = new Set();
     for (const item of this.projects.values()) if (project(item.id)) for (const member of item.members) owners.add(member);
     // A member sees teammates' runs in shared projects, but only their own accounts and audit entries.
@@ -408,9 +430,11 @@ class Store {
     const projects = [...this.projects.values()].filter(project => scope.project(project.id));
     const lastOf = owner => Math.max(0, ...directory.machines.filter(machine => machine.owner === owner).map(machine => seen(machine.id)));
     const details = user.role !== 'Viewer';
+    // The storage figures are those of the workspace the user has open.
+    const here = p => this.projects.get(p)?.w === user.w, count = list => { let total = 0; for (const item of list) if (here(item.p)) total++; return total; };
     let documents = 0, documentBytes = 0, logs = 0, logLines = 0;
-    for (const workflow of this.workflows.values()) for (const doc of workflow.docs) { documents++; documentBytes += doc.size; }
-    for (const run of this.runs.values()) if (run.log?.seq) { logs++; logLines += Math.min(run.log.seq, limits.logFile); }
+    for (const workflow of this.workflows.values()) if (here(workflow.p)) for (const doc of workflow.docs) { documents++; documentBytes += doc.size; }
+    for (const run of this.runs.values()) if (here(run.p) && run.log?.seq) { logs++; logLines += Math.min(run.log.seq, limits.logFile); }
     return {
       now, today: dayOf(now),
       me: { username: user.username, name: user.name, role: user.role, details },
@@ -431,8 +455,8 @@ class Store {
         }),
       workflows: [...this.workflows.values()].filter(workflow => scope.project(workflow.p)).sort((a, b) => b.updated - a.updated)
         .map(({ machine, docs, ...workflow }) => ({ ...workflow, key: `${workflow.p}/${workflow.m}/${workflow.id}`, docs: docs.map(({ name, size, time }) => ({ name, size, time })) })),
-      accounts: [...this.accounts].filter(([, value]) => scope.machineOf(value.m)).flatMap(([id, value]) => value.list.map(account => ({ ...account, m: value.m, machine: label(id), at: value.at }))),
-      audit: this.audit.filter(entry => scope.machineOf(entry.m)).slice(-limits.served.audit).reverse().map(({ machine, ...entry }) => ({ ...entry, machine: label(machine) })),
+      accounts: [...this.accounts].filter(([, value]) => value.w === user.w && scope.machineOf(value.m)).flatMap(([id, value]) => value.list.map(account => ({ ...account, m: value.m, machine: label(id), at: value.at }))),
+      audit: this.audit.filter(entry => entry.w === user.w && scope.machineOf(entry.m)).slice(-limits.served.audit).reverse().map(({ machine, ...entry }) => ({ ...entry, machine: label(machine) })),
       daily: [...this.daily.values()].filter(row => row.day >= firstDay && scope.project(row.p)).map(({ groups, acct, ...row }) => ({
         ...row, g: [...groups].map(([key, total]) => [...key.split('\n'), Number(total.cost.toFixed(4)), Math.round(total.tokens), total.steps]),
         // What each AI account was used for that day: account, cost, tokens, steps.
@@ -443,8 +467,10 @@ class Store {
         label: machine.label, m: machine.owner, version: this.machines.get(machine.id)?.version, last: seen(machine.id), project: this.machines.get(machine.id)?.project
       })),
       storage: {
-        runs: this.runs.size, workflows: this.workflows.size, documents, documentBytes, logs, logLines, audit: this.audit.length, days: this.daily.size,
-        bytes: existsSync(this.file) ? statSync(this.file).size : 0, keep: this.keep
+        runs: count(this.runs.values()), workflows: count(this.workflows.values()), documents, documentBytes, logs, logLines,
+        audit: this.audit.filter(entry => entry.w === user.w).length, days: count(this.daily.values()),
+        // The size of the whole store on disk is a figure of the server, for its owners.
+        bytes: user.owner && existsSync(this.file) ? statSync(this.file).size : 0, keep: this.keep
       }
     };
   }

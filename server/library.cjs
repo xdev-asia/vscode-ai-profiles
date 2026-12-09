@@ -135,10 +135,18 @@ class Library {
     return { applied, skipped, ...this.index(project) };
   }
 
-  /** How much the library holds, for the storage figures. */
-  totals() {
+  /** Removes everything a project's library holds. */
+  forget(project) {
+    if (!this.projects.delete(project)) return;
+    rmSync(join(this.dir, project), { recursive: true, force: true });
+    this.save();
+  }
+
+  /** How much the library holds, for the storage figures; with `wanted`, only the shelves it accepts. */
+  totals(wanted = () => true) {
     let skills = 0, notes = 0, artifacts = 0, bytes = 0;
-    for (const shelf of this.projects.values()) {
+    for (const [id, shelf] of this.projects) {
+      if (!wanted(id)) continue;
       skills += shelf.skills.size;
       notes += shelf.memory.size;
       artifacts += shelf.artifacts.size;

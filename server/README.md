@@ -52,17 +52,27 @@ A forgotten password is reset on the server:
 node server/ops-server.cjs --data /var/lib/xdev-ops reset-password admin
 ```
 
+### Workspaces
+
+A workspace is one team: its own people with their roles, machines, projects, and a library that all of its projects share. The page works in one workspace at a time; the box at the top switches between those you are in.
+
+- The server starts with one workspace. Whoever made the first admin account owns the server: an owner is Admin in every workspace, makes a workspace with **Tạo workspace** in **Quản trị**, and removes one that has no machines and no projects left.
+- An Admin of a workspace adds people, sets roles, revokes machines, removes projects, and renames the workspace. It sees nothing of another workspace.
+- A role is per workspace: **Mời người đã có tài khoản** lets a person who has an account join with a role of its own here, with the same password. For such an account, an Admin here changes the role and the projects; the name, the password, and locking it are for an owner of the server.
+- A machine sends into the workspace it was let into, and a project belongs to the workspace whose machine sent it first. The same repository cannot be sent into two workspaces.
+- Data from a server before workspaces opens as one workspace named `Workspace`, and the admins of then own the server. Rename it in **Quản trị**.
+
 ### Add the team
 
-In **Quản trị**:
+In **Quản trị**, with the workspace open:
 
 1. **Thêm người dùng** for each member, with a role.
 2. Machines need nothing from the admin: a member connects a computer by signing in with the browser (below). **Cấp token cho máy** is for a computer that cannot open a browser on the site; its token is shown once. Every machine is listed here with its owner, and **Thu hồi** ends what it may send.
 
 | Role | Sees |
 | --- | --- |
-| Admin | Everything, and manages users and machines. |
-| Lead | Every figure of the projects it is given (all by default). |
+| Admin | Everything in the workspace, and manages its users, machines, and projects. |
+| Lead | Every figure of the projects it is given (all by default). Keeps the library the workspace shares. |
 | Member | The projects its own machines send, and projects an admin adds. Teammates' runs in those projects, but only its own accounts and audit entries. |
 | Viewer | Overview and cost. No logs, stage documents, artifact content, or skill instructions. |
 
@@ -71,7 +81,7 @@ In **Quản trị**:
 On the member's computer, in VS Code with the project open, run **xDev AI: Connect Operations Web**:
 
 1. Paste the address of the site and choose **Sign in with the browser**.
-2. The site opens. Sign in with your own account, check that the code on the page is the code VS Code shows, and press **Cho phép**. The site hands the machine its token once; it is kept in VS Code secret storage, bound to that address. Admins, Leads, and Members can allow a machine; a Viewer cannot. What the machine sends is shown under the name of the person who allowed it.
+2. The site opens. Sign in with your own account, check that the code on the page is the code VS Code shows, and press **Cho phép**. The site hands the machine its token once; it is kept in VS Code secret storage, bound to that address. Admins, Leads, and Members can allow a machine; a Viewer cannot. What the machine sends is shown under the name of the person who allowed it. A person in several workspaces chooses on that page which one the machine sends into; VS Code names it before you confirm.
 3. Choose what else the project sends: the live log of working steps, the stage documents, the team library.
 4. Read what will be sent and confirm.
 
@@ -119,7 +129,26 @@ With `xdevAi.observe.library`, a machine syncs about once a minute and when you 
 - When you and a teammate changed the same skill, yours stays and theirs is added as a disabled “(sync copy)”. For a note or an artifact, the machine that syncs later wins.
 - A server whose library is empty or was restored from an older copy is filled again from the machines. Nothing is deleted on them.
 
-Skills and notes that come down are given to that member's agents as instructions. Every machine with a token can read and change the library of any project whose id it knows, so give tokens only to people who may instruct the team's agents, and revoke the token of a machine you no longer trust.
+### What the workspace shares
+
+Each project has its own shelf. The workspace has one more, for what every project needs: conventions, a review checklist, an analysis or a design that several repositories build on. In **Thư viện**, an Admin or a Lead:
+
+- adds a document with **Thêm tài liệu dùng chung** (typed, or read from a Markdown, text, HTML, or JSON file of up to 200,000 characters); saving it again makes its next version;
+- shares a skill, a note, or a document of a project with **Dùng chung**, and takes one back with **Bỏ**.
+
+A machine of any project of the workspace receives these with its next sync, marked **Cả workspace** on the page. When a project has an item of the same name, the project's own is used there. A shared item that a member deletes or edits on a machine comes back or stays the project's own copy: the shelf of the workspace changes only on the site.
+
+Where a document belongs:
+
+| Document | Keep it |
+| --- | --- |
+| Documentation that changes with the code | In the repository, reviewed with the code. |
+| Analysis, design, spec, or report of one project | As an artifact in VS Code; it syncs to the project's shelf. |
+| The approved result of each SDLC stage | Sent with `xdevAi.observe.documents`; read in **Lưu trữ**. |
+| Conventions and references for several projects | On the shelf of the workspace. |
+| A short rule every agent must follow | As a Squad memory note, shared with **Dùng chung** when it holds for every project. |
+
+Skills and notes that come down are given to that member's agents as instructions. A machine with a token can read and change the library of every project of its workspace whose id it knows, and reads what the workspace shares, so give tokens only to people who may instruct the team's agents, and revoke the token of a machine you no longer trust. Do not put passwords or keys in the library.
 
 ## What the server keeps
 
@@ -131,10 +160,10 @@ Everything is in the data folder. Back it up as files; stop the server or copy `
 | Audit entries | 36 months |
 | Step logs | 3 months, 4,000 lines per run |
 | Stage documents | Until the folder is cleared |
-| Library | Until a member deletes the item in VS Code |
-| Users and machines (`users.json`) | Passwords as scrypt hashes, tokens as SHA-256 hashes |
+| Library | Until a member deletes the item in VS Code, or an Admin or a Lead takes a shared item back |
+| Users, machines, and workspaces (`users.json`) | Passwords as scrypt hashes, tokens as SHA-256 hashes |
 
-Removing a user ends that user's sessions and tokens. What their machines sent stays.
+Removing a user from a workspace ends the tokens of the machines that person connected to it; what they sent stays. An account that is in no workspace any more is removed. **Xoá** on a project in **Quản trị** removes its runs, logs, workflows, stage documents, daily figures, and library; a machine that still sends the project brings it back with the runs that machine still has.
 
 ## Security
 

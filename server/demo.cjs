@@ -35,9 +35,9 @@ async function main() {
   await ops.createUser({ username: 'guest', name: 'Khách xem', role: 'Viewer', password });
 
   let cookie = '';
-  const page = async (path, body) => {
+  const page = async (path, body, method) => {
     const response = await fetch(base + path, {
-      method: body ? 'POST' : 'GET', headers: { 'X-Requested-With': 'xdev-ops', 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}) }, body: body ? JSON.stringify(body) : undefined
+      method: method ?? (body ? 'POST' : 'GET'), headers: { 'X-Requested-With': 'xdev-ops', 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}) }, body: body ? JSON.stringify(body) : undefined
     });
     cookie = response.headers.get('set-cookie')?.split(';')[0] ?? cookie;
     if (!response.ok) throw new Error(`${path}: ${response.status} ${await response.text()}`);
@@ -164,6 +164,18 @@ async function main() {
     ] }
   });
 
+  // Two workspaces: the first holds everything above and shares a few things with all of its projects; the second starts with one person.
+  // The sample days above moved the clock two weeks on, which ended the session.
+  const [{ id: first }] = (await page('/api/login', { username: 'admin', password })).workspaces;
+  await page(`/api/admin/workspaces/${first}`, { name: 'Nền tảng' }, 'PUT');
+  await page('/api/library/shared', { document: { name: 'Quy ước review', kind: 'markdown', description: 'Áp dụng cho mọi dự án của workspace',
+    content: '# Quy ước review\n\n1. Mỗi merge request một việc.\n2. Có test cho hành vi mới.\n3. Không merge khi CI đỏ.' } });
+  await page('/api/library/shared', { add: { project: projects.shop.id, kind: 'skill', key: 'Quy ước API' } });
+  await page('/api/library/shared', { add: { project: projects.shop.id, kind: 'note', key: 'note-pnpm' } });
+  const { workspace: mobile } = await page('/api/admin/workspaces', { name: 'Mobile' });
+  await page(`/api/admin/users?w=${mobile.id}`, { username: 'an', name: 'Phạm An', role: 'Admin', password });
+  await page(`/api/admin/users?w=${mobile.id}`, { existing: true, username: 'linh', role: 'Viewer' });
+
   // The working step goes on, a call every few seconds, and starts again when it has run through.
   const beat = setInterval(() => {
     if (shown >= calls.length) {
@@ -176,7 +188,7 @@ async function main() {
   }, 4_000);
 
   console.log(`xDev AI operations web, sample data: ${base}`);
-  console.log(`Sign in as admin, linh, khoa (Member) or guest (Viewer). Password: ${password}`);
+  console.log(`Sign in as admin (owns the server), linh, khoa (Member), guest (Viewer), or an (Admin of the workspace Mobile). Password: ${password}`);
   console.log('Ctrl+C stops it and removes the sample data.');
   const stop = () => {
     clearInterval(beat);
