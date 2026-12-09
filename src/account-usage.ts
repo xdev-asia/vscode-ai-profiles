@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, extname, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { powershellArguments } from './powershell';
 import { findTerminalExecutable, terminalArguments, terminalProfileEnv, type TerminalProfile } from './terminal-profiles';
 
 export interface UsageWindow {
@@ -84,7 +85,7 @@ function commandLine(executable: string, args: readonly string[], env: NodeJS.Pr
   return {
     executable: join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
-      `& $env:XDEV_AI_QUOTA_CLI ${args.map(arg => `'${arg.replace(/'/g, "''")}'`).join(' ')}; exit $LASTEXITCODE`],
+      `& $env:XDEV_AI_QUOTA_CLI ${powershellArguments(args)}; exit $LASTEXITCODE`],
     env: { ...env, XDEV_AI_QUOTA_CLI: executable }
   };
 }

@@ -1,0 +1,205 @@
+# Platform gaps design
+
+Status: the reviewer answered the open questions on 2026-12-09 (see Decisions). It changes no code; each item gets its own plan. It says where xDev AI stands on 2026-12-09, what a complete platform of this kind has, and the order to close the gaps.
+
+How to read it:
+
+- "Where xDev AI stands" comes from this repository: its tests, the six end-to-end suites, and one day of real use through Remote SDLC Review.
+- "What a complete platform has" comes from the public docs of other products, read on 2026-12-09 by a research agent through a tool that summarizes pages. **[Unverified]** applies to that whole section: check a source before a decision rests on it. Numbers in brackets are the sources at the end.
+- The UI was reviewed from the code, the two screenshots in `docs/images/`, and use. Nobody was observed using it.
+
+## Goal
+
+A team can give xDev AI a project and finish it: every task goes Lead → workers → reviewer, the reviewer always knows what waits for them, and "done" means the change was run and checked.
+
+## Non-goals
+
+- Cloud machines for agents. Workers stay on the member's computer in git worktrees.
+- A replacement for CI or for the issue tracker. xDev AI reads and follows them.
+- A mobile app. The Claude app with Remote Control is the phone surface.
+- New agent CLIs. Claude Code and Codex workers stay the two.
+
+## Where xDev AI stands
+
+Size: 54 commands, 64 settings (38 under `xdevAi.squad`), 101 MCP tools, 19,000 lines in `src/`, 52 unit test files, 6 e2e suites. `src/squad-chat.ts` has 3,315 lines, `src/squad-view.ts` 2,297, `src/mcp.ts` 2,075.
+
+Grades: **A** unit tests and an e2e suite pass in a real VS Code window. **B** unit tests only. **C** built, but failed or could not be proven in real use. **D** missing. The e2e suites use a stand-in for Claude Code (`e2e/fake-claude.cjs`), so A means the extension works, not that real agents do good work.
+
+| Area | Feature | Grade | Evidence |
+| --- | --- | --- | --- |
+| MCP | Server, token, `.mcp.json` setup, confirmations in the client, control levels | A | `e2e/run.cjs` main, busy |
+| Squad | Lead from an MCP client: plan, approval, worktree, steps, finish | A | main suite |
+| Squad | Parallel runs, combine, conflict merge by a worker, blocked step with an answer, switch account at the usage limit | A | main suite |
+| Squad | Worker commands per folder, worktree setup, commits with trailers, `xdev_squad_verify` | A | commands suite |
+| SDLC | Six stages to a release commit, report, shared team board, remote merge and push with approval | A | sdlc suite |
+| Views | Project Overview, a step watched live on the board and over MCP | A | views suite |
+| Terminals | AI terminal opens again after VS Code restarts | A | restore suite |
+| Remote | Start Remote SDLC Review, refuses unsafe permission rules | A | main suite (fixed today, see below) |
+| Remote | Continue a review after a restart | B | built today; restart not run by hand |
+| Workspace | Several folders in one workspace | B | built today; not run in a real multi-root window |
+| Accounts | Quota, tags, export and import, health check | B | unit tests |
+| Workers | Codex workers | B | `test/squad-codex.test.cjs` |
+| Team | Operations web, team library sync, Notion | B | unit tests; server has password accounts and four roles, no SSO |
+| Specs | Spec Kit, task skills, issue in and out (GitHub, GitLab) | B | unit tests, fake `gh` in the sdlc suite |
+| Chat | `@xdev` participant, three Copilot tools | B | `test/xdev-chat.test.cjs` |
+| Ship | Deploy targets and health check | B | `test/squad-env-deploy.test.cjs` |
+| Workers | Real workers on a real project | **C** | run `d7727634`, below |
+| SDLC | CI follow and gate, version bump (roadmap Phase 3) | D | |
+| SDLC | Several workflows, templates, policy (Phase 4) | D | |
+| SDLC | Metrics (Phase 5) | D | |
+| First run | Walkthrough, health check of the setup | D | `contributes.walkthroughs` is empty |
+
+### What one day of real use showed
+
+Run `d7727634` (22 files, $5.92) and this review session, 2026-12-09:
+
+1. **A run ended "done" with tests that never ran.** The workers had no Postgres or Redis. The database tests and the smoke script were written and never executed; the last step was skipped and the run closed.
+2. **A worker's shell was broken** in one step (`bash.exe … add_item … failed, errno 1`): it could run nothing and still reported a result. Cause not found.
+3. **A worker stopped at its budget** in the middle of a task. 69% of the spend went to Implement steps on the default model.
+4. **Allowed commands were dropped silently** until the result of a run named them (Windows paths, PowerShell syntax).
+5. **Implement and Review were the same account**, so one account reviewed its own work.
+6. **Squad worked in the wrong repository.** The session started in one folder of the workspace and Squad used the first one. Fixed today (`docs/specs/2026-12-09-multi-root-design.md`).
+7. **Remote SDLC Review did not start on Windows with `claude.cmd`**, since fc66807. Fixed today.
+8. **The remote review was started four times**, because nothing continued a session after VS Code closed. Built today.
+9. **“xdevAi.observe.url is not a registered configuration”** when connecting the operations web. Cause found on 2026-12-09: the window had opened before the update, so it ran the new code with the old list of settings (`xdev_settings_get` listed no `xdevAi.observe.*` key in that window). The machine was let in on the web, the settings were not saved, and nothing was sent. **Connect Operations Web** now asks to reload first. The same can happen to any setting a later update adds.
+10. **Work does not follow the roadmap.** Five releases in three days (0.34 to 0.38) added the operations web, the team library, remote review, and spec-first tasks. None is in `docs/sdlc-roadmap.md`; its Phases 3 to 5 are untouched.
+
+Items 1 to 5 are one problem: xDev AI trusts a worker's own report. That is the first thing to fix.
+
+## What a complete platform has
+
+**[Unverified]** for every line; sources at the end.
+
+| Table stakes | Who has it | xDev AI |
+| --- | --- | --- |
+| One worktree or workspace per agent | Claude Code [5][9], Codex [23], Vibe Kanban [44], Conductor [51] | Yes |
+| A plan or spec approved before code | Kiro [38], Jules [26], Claude Code plan mode [6], Spec Kit [41] | Yes |
+| One list of all sessions, "needs input" first | Claude Code agent view [5], Vibe Kanban [44], Factory [34] | Partly: Overview, board, Squad tab, and operations web each show a part |
+| Steer and approve from a phone | Claude Code Remote Control [2], Codex [23], Vibe Kanban [47] | Yes, through Claude Code |
+| Comments on diff lines, sent to the agent as one batch | Claude Code [3][9], Vibe Kanban [45], Conductor [51] | No: free text in **Request changes** |
+| Per-repository setup script, cached environment, secrets store | Claude Code [4], Cursor [12], Copilot [18], Jules [27], Vibe Kanban [46] | Partly: `worktreeSetupCommands`, `worktreeLinks`, `workerEnvFiles`; no services |
+| Checks in one place that can block a merge | Conductor [51][52], Copilot rulesets [17][19] | Workflow Verify stage only; a plain run merges unchecked |
+| Fix CI failures and review comments on the agent's pull request | Claude Code [3], Cursor Bugbot [14], Conductor [51] | No (Phase 3) |
+| A UI change shown as a screenshot or video | Claude Code desktop [9], Cursor [12], Devin [31] | No |
+| Resume after a restart | Claude Code [5][2], Conductor [51] | Terminals yes; remote review built today; a working step is lost |
+| Notify only when the person is away | Claude Code [2][9], Jules [26] | No: status bar and the panel |
+| Start from an issue, Slack, or a schedule | Claude Code [1], Cursor [12], Codex [23], Factory [33] | Issue yes; no schedule, no chat trigger |
+| Permission modes, sandbox, protected approvals | Claude Code [6], Codex [25], Cursor [15] | Yes: allowed commands, denied paths, ask rules for approval tools |
+| Checkpoints and rewind | Claude Code [8] | Partly: discard a file, remove a run |
+| Any agent CLI | Vibe Kanban [44], Conductor [50] | Claude Code and Codex workers; Gemini as a terminal |
+| SSO, roles, audit, usage analytics | Cursor [16], Factory [33], Devin [30], Claude Code [7] | Roles and audit yes; password sign-in; cost by role and model, no trends |
+| First run in one step | Vibe Kanban [49], Jules [26] | No walkthrough; 64 settings |
+
+No product was found with a built-in DORA dashboard; Claude Code's analytics says to use it next to DORA metrics [7]. DORA now names five metrics [57].
+
+## Design: the order of work
+
+One rule first: **`docs/sdlc-roadmap.md` is the list.** A request that is not on it gets a line there, approved by the reviewer, before a spec. This spec adds one phase in front of Phase 3.
+
+### Phase S: Stabilize (before anything new)
+
+**S1. "Done" means checked.** A run gets a check state next to its status: `unchecked`, `passed`, `failed`, `overridden`.
+- A step report that says tests were not run (the `tests` field is empty or says so) leaves the run `unchecked`.
+- **Merge** and **Push** of an `unchecked` or `failed` run show a warning that names what was not checked, and go on when the person confirms (decision 3: warn, do not block). The warning and the confirmation are written to the audit log. `xdev_squad_merge` and `xdev_squad_push` return the same warning in their confirmation.
+- The board, Overview, and operations web show the state. Files: `src/squad-chat.ts` (`RunRecord`, finish, merge), `src/sdlc-check.ts`, `src/kanban.ts`, `src/overview.ts`.
+- Done when: merging a run whose Tests step reports "not run" shows the warning and records it, in a unit test and in the main e2e suite.
+
+**S2. Workers get the services their tests need.** New setting `xdevAi.squad.services`, per repository: a start command, a ready check, a stop command, and the variables workers get (for example a database URL with the run id in the name).
+- Started before the first step of a run, stopped when the run finishes or is removed. Runs through the existing `check()` with the allowed-command rules. Nothing in an untrusted workspace.
+- Turned down: starting containers from xDev AI's own code. A command keeps it to what the project already has (`docker compose up -d db`).
+- Done when: the commands suite starts a stand-in service, a worker's step sees its variable, and the service is stopped after the run.
+
+**S3. Check the setup before the plan is approved, not after the run.** A preflight on the plan card and in `xdev_squad_submit_plan`'s result:
+- dropped command entries, with the reason (today in the result of a run);
+- a worker shell that cannot run `echo` (item 2 above);
+- a repository with no verify command;
+- Review on the same account as Implement;
+- a brief that asks for a command that is not allowed.
+- **xDev AI: Check Setup** runs the same list for the workspace.
+- Done when: each case shows on the plan card in `test/squad-webview.test.cjs`, and approval of a plan with a broken shell is refused.
+
+**S4. Per-repository settings in a workspace with several folders.** `xdevAi.sdlc.verifyCommands` and `xdevAi.squad.workerAllowedCommands` are one list for the whole workspace, so a second folder gets the first folder's commands. Verify commands keyed by repository, and the Project tab shows each repository with its commands.
+
+**S5. Split the three large files** by responsibility (plan, run, merge, workflow in `squad-chat.ts`; host and messages in `squad-view.ts`; tools by group in `mcp.ts`), with no behaviour change, each split one pull request with the suites green.
+
+**S6. Find the open defects:** the broken worker shell on Windows. (The `xdevAi.observe.url` error is found and fixed, finding 9.) At activation, tell the user when the window is older than the installed xDev AI, for every setting and not only the operations web.
+
+**S7. The rest of several folders in one workspace:** **Set up for this folder** on the MCP tab asks for the folder, and CodeGraph is used per folder.
+
+### Phase U: One place to look
+
+**U1. Overview becomes the home.** One list ordered by attention: needs an answer, needs review, failed, working, done. The Squad view's title shows the count as a badge. The board, the Squad tab, and the operations web link into it instead of repeating it.
+
+**U2. Comments on the diff.** In the changes view of a run, a comment on a line is kept; **Request changes** sends all of them with file and line as one Implement step [45][51].
+
+**U3. Tell the person only when they are away.** A setting for an OS notification when a step is blocked or a run waits for review and VS Code is not focused [2][9]. A remote review already reaches the phone through Claude Code.
+
+**U4. First run.** A walkthrough (`contributes.walkthroughs`) of four steps: add an account, check the setup (S3), set up the folder, run a sample task. Presets already exist for MCP; add one for Squad so a new project needs no setting by hand.
+
+**U5. English everywhere.** The extension is in English and the operations web in Vietnamese; the operations web moves to English (decision 8).
+
+**U6. A UI change is shown.** A worker that changes a screen adds a screenshot to its step, shown in the review [9][12][31].
+
+### Phase T: Team data and administration
+
+The rule stays as it is today: **each machine holds the working copy, the server keeps the team in step.** A machine works without the server; a server that lost its data is filled again from the machines.
+
+What exists (`server/`, grade B: unit tests, no deployment checked):
+
+| Data | Where the main copy is | How it reaches teammates |
+| --- | --- | --- |
+| Code, docs that change with the code, specs (`docs/specs/`) | The git repository | git |
+| Skills, Squad memory notes, shared artifacts | Each machine (VS Code storage) | Two ways through the server, about once a minute (`xdevAi.observe.library`) |
+| Conventions and references for several projects | The server, on the shelf of the workspace, with versions | Down to every machine of the workspace |
+| Approved result of each SDLC stage, the report | The machine that ran it | One way up, kept on the server (`xdevAi.observe.documents`) |
+| Runs, steps, cost, audit actions | The machine that ran them | One way up; 24 to 36 months on the server |
+| The Squad board shared with teammates | A branch of the repository | git |
+| Settings: allowed commands, verify commands, role models, approvals | Each machine's VS Code settings | Not shared, except what is in a committed `.vscode/settings.json` |
+
+The server is one Node.js process with its data in files, one replica, password sign-in, four roles per workspace (Admin, Lead, Member, Viewer). It runs with `node server/ops-server.cjs` or on Kubernetes with `kubectl apply -k server`. On 2026-12-09 this workspace was not connected to any server (`xdevAi.observe.enabled` is off).
+
+What is missing:
+
+- **T1. Every workspace folder is a project.** Only the first folder is sent today. Each folder with a repository connects as its own project, with one consent for the workspace.
+- **T2. No silent loss.** For a note or an artifact the machine that syncs later wins, and the earlier text is gone. The server keeps the earlier versions, and a change on both sides is kept as a copy, as skills already are.
+- **T3. Team settings from the server.** An Admin or a Lead sets, per project: allowed commands, verify commands, services (S2), models and efforts per role, and policies (reviewer is not the implementer, a cost cap per run). Machines receive them with the library sync. A machine may tighten them and may not loosen them. Today every member configures the same thing by hand, and two machines can run the same plan under different rules.
+- **T4. Specs and the roadmap on the site.** Read from the repository at each sync and shown next to the runs they belong to. They are edited only in git. Members, Leads, and Admins read them; a Viewer does not.
+- **T5. Sign-in with the company's identity provider (OIDC)**, and a record of who read a document. Built first in this phase (decision 10).
+- **T6. Backup and restore** as one command, and a check that warns when the data folder was not backed up.
+- **T7. A knowledge repository as a source of the library (proposed 2026-12-09, waits for the reviewer).** The team keeps its shared documents in a git repository (here `ai-sdlc-knowledge-base`, a folder of the workspace). Today nothing reads it: a machine connected to the operations web shares only the skills, memory, and artifacts made in xDev AI. Proposed: a workspace names one repository and the folders in it; its documents show in the workspace library, read from git at each sync and edited only in git, and workers get them with their task. Needs its own spec: which folders, how much reaches a worker, and who may name the repository.
+- Done when, for each: `test/ops-server.test.cjs` and `test/observe-command.test.cjs` cover it against a real server, and two machines in the test end with the same library and the same team settings.
+
+### Then the roadmap as written
+
+- **Phase 3, CI and merge gates**, with two additions: on a CI failure, the failed job's log becomes an Implement step [3][14]; and a task can start on a schedule or from an issue label or a chat message [1][12][23].
+- **Phase 4, workflows and policy**, with two policies first: reviewer is not the implementer; a cost cap per run.
+- **Phase 5, metrics**: lead time, cost per merged run, first-pass check rate, override count; then DORA's five [57].
+
+## Acceptance checks
+
+This spec is accepted when the reviewer has answered the open questions and `docs/sdlc-roadmap.md` holds Phase S and Phase U. Each item above then gets its own plan with the "Done when" line as its check; `npm test` and the six e2e suites stay green after every one.
+
+## Decisions (reviewer, 2026-12-09)
+
+1. Order: S, then T, then U, then Phase 3.
+2. The server is tried on the reviewer's machine first; a deployment for the team is planned after that.
+3. S1: an unchecked run is merged or pushed after a warning, not blocked.
+4. S2: services start with a command the project declares; xDev AI does not manage containers.
+5. T3: a machine may tighten the team's settings and may not loosen them.
+6. S5: the three large files are split in Phase S, not only when touched.
+7. T4: Members and above read specs on the site.
+8. U5: every surface is in English.
+9. Needed soon, so moved into the phases: screenshots of UI changes (U6), schedules and chat triggers (Phase 3), the rest of several folders (S7).
+10. Sign-in with the identity provider (T5) is built first in Phase T.
+11. Phase S is built through Squad, after the development build is installed and this repository has its own allowed commands.
+
+## Open questions
+
+1. Who is the Admin of the team's server, and where does it run after the trial?
+2. S5: the order of the splits, and whether each waits for a quiet week on that file.
+
+## Sources
+
+[1] https://code.claude.com/docs/en/overview · [2] https://code.claude.com/docs/en/remote-control · [3] https://code.claude.com/docs/en/claude-code-on-the-web · [4] https://code.claude.com/docs/en/cloud-environments.md · [5] https://code.claude.com/docs/en/agent-view.md · [6] https://code.claude.com/docs/en/permission-modes.md · [7] https://code.claude.com/docs/en/analytics.md · [8] https://code.claude.com/docs/en/checkpointing.md · [9] https://code.claude.com/docs/en/desktop.md · [12] https://cursor.com/docs/cloud-agent · [14] Cursor Bugbot docs · [15] Cursor run modes docs · [16] Cursor docs index · [17] https://docs.github.com/en/copilot/concepts/agents/coding-agent/about-coding-agent · [18] https://docs.github.com/en/copilot/how-tos/use-copilot-agents/coding-agent/customize-the-agent-environment · [19] https://docs.github.com/en/copilot/concepts/agents/enterprise-management · [23] OpenAI Codex docs index · [25] OpenAI Codex approvals and security docs · [26] https://jules.google/docs/ · [27] https://jules.google/docs/environment/ · [30] https://docs.devin.ai/llms.txt · [31] https://docs.devin.ai/work-with-devin/computer-use · [33] https://docs.factory.ai/llms.txt · [34] Factory Missions docs · [38] https://kiro.dev/docs/specs/ · [41] https://github.com/github/spec-kit · [44] https://vibekanban.com/docs/llms.txt · [45] https://vibekanban.com/docs/reviewing-code.md · [46] https://vibekanban.com/docs/settings/projects-repositories.md · [47] https://vibekanban.com/docs/remote-access.md · [49] https://www.vibekanban.com/docs · [50] https://www.conductor.build/docs · [51] https://www.conductor.build/docs/concepts/workflow · [52] https://www.conductor.build/docs/reference/checks · [57] https://dora.dev/guides/dora-metrics/
+
+The research agent reported that several of these docs now redirect to other hosts; the addresses above are the ones it started from or landed on.

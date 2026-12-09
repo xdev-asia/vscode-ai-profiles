@@ -3,7 +3,7 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { after, test } = require('node:test');
 const { JSDOM } = require('jsdom');
-const { hasXdevServer, withXdevServer } = require('../dist/mcp-control.js');
+const { hasXdevServer, mcpFileFor, withXdevServer } = require('../dist/mcp-control.js');
 const { squadPage } = require('../dist/squad-html.js');
 
 test('setting up a folder adds the xDev AI server to .mcp.json without the token and keeps the rest', () => {
@@ -173,4 +173,15 @@ test('the MCP tab explains itself when the window has no MCP or no trusted folde
   assert.match(ui.$('#mcp-summary').textContent, /trusted workspace folder/);
   assert.equal(ui.$('#mcp-setup').disabled, true);
   assert.equal(ui.$('#mcp-accountControl').disabled, false, 'levels are user settings and can be set before a folder opens');
+});
+
+test('the .mcp.json of a session is in the workspace folder it starts in', () => {
+  const first = join('/w', 'studio');
+  const second = join('/w', 'tools');
+  assert.equal(mcpFileFor([first, second]), join(first, '.mcp.json'), 'the first folder without a choice');
+  assert.equal(mcpFileFor([first, second], second), join(second, '.mcp.json'));
+  assert.equal(mcpFileFor([first, second], join(second, '.')), join(second, '.mcp.json'));
+  assert.equal(mcpFileFor([first, second], join('/w', 'elsewhere')), undefined, 'never a folder outside the workspace');
+  assert.equal(mcpFileFor([first, second], join(second, 'src')), undefined, 'nor a folder below one');
+  assert.equal(mcpFileFor([]), undefined);
 });

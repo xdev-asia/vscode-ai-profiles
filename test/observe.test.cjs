@@ -281,17 +281,17 @@ test('a workspace gets the default task skills once, and one the user deleted st
   const storage = memento();
   const customizations = new SquadCustomizations(storage);
   assert.equal(customizations.read().skills.length, 0, 'nothing is added until the extension asks');
-  assert.equal(await customizations.addDefaults(defaultSkills), 2);
-  assert.equal(await customizations.addDefaults(defaultSkills), 0);
+  assert.equal((await customizations.addDefaults(defaultSkills)).added, 2);
+  assert.equal((await customizations.addDefaults(defaultSkills)).added, 0);
   const [superpowers, specKit] = customizations.read().skills;
   assert.equal(superpowers.enabled, true);
   assert.match(superpowers.instructions, /failing test/);
   assert.match(specKit.instructions, /T001/);
 
   await customizations.removeSkill(specKit.id);
-  assert.equal(await new SquadCustomizations(storage).addDefaults(defaultSkills), 0, 'a reload does not bring it back');
+  assert.equal((await new SquadCustomizations(storage).addDefaults(defaultSkills)).added, 0, 'a reload does not bring it back');
   await customizations.saveSkill({ id: superpowers.id, name: superpowers.name, instructions: 'Our own way', enabled: true });
-  assert.equal(await customizations.addDefaults(defaultSkills, true), 1, 'asked for again, the missing one returns');
+  assert.equal((await customizations.addDefaults(defaultSkills, true)).added, 1, 'asked for again, the missing one returns');
   assert.deepEqual(customizations.read().skills.map(item => [item.name, item.instructions.slice(0, 11)]), [['Tasks: Superpowers plan', 'Our own way'], ['Tasks: Spec Kit', 'The spec is']]);
 });
 

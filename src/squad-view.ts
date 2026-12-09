@@ -30,7 +30,7 @@ import { gitIn, TeamBranch } from './team-git';
 import { TeamSync, type TeammateApprovals } from './team-sync';
 import { findCard, kanbanBoard, kanbanMove, kanbanPage, remainingSteps, type KanbanColumn } from './kanban';
 import { memoryTextLimit } from './squad-memory';
-import { exploreCode, findRepositories, hasCodegraph } from './squad-codegraph';
+import { exploreCode, hasCodegraph, labelRoots, resolveRepository, workspaceRepositories, type LabeledRoot } from './squad-codegraph';
 import { codexWindowsSandboxes, runWorker, sessionIdPattern } from './squad-codex';
 import { commandText, launch, readCommands, terminalArguments, workerSummary, type DroppedCommand, type WorkerSettings, workerEffort } from './squad-worker';
 import { git, validBranch, Worktrees, type LeftoverWorktree, type MergeRequestMode } from './squad-worktree';
@@ -70,6 +70,22 @@ function squadOptions(): SquadOptions {
 function workspaceFolder(): string | undefined {
   const folder = vscode.workspace.workspaceFolders?.[0]?.uri;
   return folder?.scheme === 'file' ? folder.fsPath : undefined;
+}
+
+/**
+ * The folders of the workspace that hold repositories: the first one, which names its repositories as a one-folder
+ * workspace does, then every other folder on disk under a label of its own. Empty when the first folder is not on disk.
+ */
+function workspaceRoots(): LabeledRoot[] {
+  const first = workspaceFolder();
+  if (!first) return [];
+  const folders = (vscode.workspace.workspaceFolders ?? []).filter(folder => folder.uri.scheme === 'file');
+  return labelRoots(folders.map(folder => ({ name: folder.name, path: folder.uri.fsPath })), name => existsSync(join(first, name)));
+}
+
+/** The folder on disk of a repository a run can target, in any workspace folder. */
+function repositoryPath(repo: string): string | undefined {
+  return resolveRepository(workspaceRoots(), repo);
 }
 
 /** Extra allowed commands per repository, keyed by its path in the workspace or by its folder name. */
@@ -252,8 +268,8 @@ function workerEnv(role: Role, repo?: string): Pick<WorkerSettings, 'env' | 'den
   const folder = workspaceFolder();
   if (!folder || !vscode.workspace.isTrusted) return {};
   const setting = squadSetting<unknown>('workerEnvFiles', {});
-  const denyRead = allEnvFiles(setting, folder).filter(file => !file.problem).map(file => file.path);
-  const own = repo && (role === 'Implement' || role === 'Tests') ? envFilesFor(setting, folder, repo) : [];
+  const denyRead = allEnvFiles(setting, folder, repositoryPath).filter(file => !file.problem).map(file => file.path);
+  const own = repo && (role === 'Implement' || role === 'Tests') ? envFilesFor(setting, folder, repo, repositoryPath) : [];
   const env = own.length ? loadEnv(own) : undefined;
   return { ...(env && Object.keys(env).length ? { env } : {}), ...(denyRead.length ? { denyRead } : {}) };
 }
@@ -350,13 +366,16 @@ export function registerSquad(
     })
   );
   view.teamChat.delivery = view.delivery;
-  // Every project starts with the ways of writing tasks; one the user deleted stays deleted.
-  void view.teamChat.customizations.addDefaults(defaultSkills).then(added => added ? view.delivery.skillsChanged?.() : undefined, () => undefined);
+  // Every project starts with the ways of writing tasks, kept up to date unless the user edited them; one the user
+  // deleted stays deleted.
+  void view.teamChat.customizations.addDefaults(defaultSkills).then(({ added, updated }) => added || updated ? view.delivery.skillsChanged?.() : undefined, () => undefined);
   context.subscriptions.push(vscode.commands.registerCommand('xdevAi.squad.addDefaultSkills', async () => {
     try {
-      const added = await view.teamChat.customizations.addDefaults(defaultSkills, true);
-      if (added) await view.delivery.skillsChanged?.();
-      void vscode.window.showInformationMessage(added ? `Added ${added} default skill${added === 1 ? '' : 's'}. See them in xDev Squad → Skills & Tools.` : 'This workspace already has the default skills.');
+      const { added, updated } = await view.teamChat.customizations.addDefaults(defaultSkills, true);
+      if (added || updated) await view.delivery.skillsChanged?.();
+      const changed = [added && `added ${added}`, updated && `updated ${updated}`].filter(Boolean).join(' and ');
+      void vscode.window.showInformationMessage(changed
+        ? `Default skills: ${changed}. See them in xDev Squad → Skills & Tools.` : 'This workspace already has the default skills.');
     } catch (error) {
       void vscode.window.showErrorMessage(error instanceof Error ? error.message : 'Could not add the default skills.');
     }
@@ -450,6 +469,8 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       commitOptions: commitOptions,
       prepare: async () => { await this.syncProfiles(); },
       repositories: () => this.repositories(),
+      repositoryPath,
+      otherFolders: () => workspaceRoots().slice(1).map(root => root.path),
       codeContext: async (request, signal) => {
         const folder = workspaceFolder();
         if (!folder || !squadSetting('codegraph', true) || Date.now() < this.codegraphPausedUntil) return undefined;
@@ -667,7 +688,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
         name: grant.name, source: grant.source, tools: grant.tools, roles: grant.roles, problem: grant.problem, server: describeServer(grant)
       })),
       // Variable names only; values never leave the extension host.
-      envFiles: folder && vscode.workspace.isTrusted ? allEnvFiles(squadSetting<unknown>('workerEnvFiles', {}), folder)
+      envFiles: folder && vscode.workspace.isTrusted ? allEnvFiles(squadSetting<unknown>('workerEnvFiles', {}), folder, repositoryPath)
         .map(({ repo, file, names, skipped, problem }) => ({ repo, file, names, skipped, problem })) : [],
       deploy: deployTargets(),
       mcpFile: Boolean(folder && existsSync(join(folder, '.mcp.json'))),
@@ -981,7 +1002,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     const folder = workspaceFolder();
     if (!folder) throw new Error('Open a workspace folder first.');
     const known = new Set(this.teamChat.snapshot().runs.flatMap(run => (run.trees ?? []).map(tree => tree.path)));
-    const repos = [...new Set(await Promise.all((await this.repositories()).map(repo => git(['rev-parse', '--show-toplevel'], repo === '.' ? folder : join(folder, repo)).then(top => top.trim(), () => ''))))].filter(Boolean);
+    const repos = [...new Set(await Promise.all((await this.repositories()).map(repo => git(['rev-parse', '--show-toplevel'], repositoryPath(repo) ?? folder).then(top => top.trim(), () => ''))))].filter(Boolean);
     return { folder, leftovers: (await Promise.all(repos.map(repo => this.worktrees.leftovers(repo, known)))).flat() };
   }
 
@@ -1014,15 +1035,20 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     void vscode.window.showInformationMessage(`Removed ${picked.length} worktree${picked.length === 1 ? '' : 's'}.${kept.length ? ` Kept unmerged branch${kept.length === 1 ? '' : 'es'}: ${kept.join(', ')}.` : ''}`);
   }
 
-  /** Git repositories in the workspace folder, cached for a minute because a large workspace is slow to scan. */
+  /**
+   * Git repositories in every folder of the workspace, cached for a minute because a large workspace is slow to scan.
+   * Those of the first folder keep the names of a one-folder workspace; the others start with their folder's label.
+   */
   repositories(): Promise<string[]> {
-    const folder = workspaceFolder();
-    if (!folder) return Promise.resolve([]);
+    const roots = workspaceRoots();
+    if (!roots.length) return Promise.resolve([]);
+    const folder = roots.map(root => `${root.label}\n${root.path}`).join('\n');
     const cached = this.repositoryCache;
     if (cached?.folder === folder && Date.now() - cached.time < 60_000) return cached.list;
-    // The folder counts when it sits anywhere inside a repository; nested folders only when they are a repository root.
-    const list = findRepositories(folder, path => git(['rev-parse', '--show-toplevel'], path)
-      .then(top => path === folder || relative(top.trim(), path) === '', () => false));
+    const tops = new Set(roots.map(root => root.path));
+    // A workspace folder counts when it sits anywhere inside a repository; nested folders only when they are a repository root.
+    const list = workspaceRepositories(roots, path => git(['rev-parse', '--show-toplevel'], path)
+      .then(top => tops.has(path) || relative(top.trim(), path) === '', () => false));
     this.repositoryCache = { folder, time: Date.now(), list };
     return list;
   }

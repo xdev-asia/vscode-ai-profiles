@@ -171,7 +171,7 @@ export interface RunStep extends Job {
 
 /** One repository's worktree in a run. */
 export interface RunTree extends RunWorktree {
-  /** The repository relative to the workspace folder, '.' for the folder itself. */
+  /** The repository as WorkerHost.repositories() names it: '.' for the first workspace folder itself. */
   target: string;
   commit?: string;
   stat?: string;
@@ -404,8 +404,15 @@ export interface WorkerHost {
   /** Allowed commands per repository that differ from the workspace default. */
   repositoryCommands?(): Record<string, readonly string[]>;
   prepare?(): Promise<void>;
-  /** Git repositories a run can target, relative to folder(); ['.'] when the folder is one. */
+  /**
+   * Git repositories a run can target. In the first workspace folder: '.' when the folder is one, else paths below
+   * it. In every other workspace folder: the folder's label, or the label and a path below it.
+   */
   repositories?(): Promise<string[]>;
+  /** The folder on disk of a name from repositories(). Without it, names are paths below folder(). */
+  repositoryPath?(repo: string): string | undefined;
+  /** The workspace folders besides folder(). Lead reads them to write briefs for their repositories; workers do not. */
+  otherFolders?(): readonly string[];
   /** A CodeGraph excerpt relevant to the request, or undefined when unavailable. */
   codeContext?(request: string, signal: AbortSignal): Promise<string | undefined>;
   /** The folder holding a CodeGraph index workers may query, if enabled. */
@@ -982,7 +989,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
           mode: role === 'Lead' ? 'plan' : 'ask', prompt: content, resume, persist: keepLead || undefined,
           system: (role === 'Lead' ? leadSystem : `You are ${role} in xDev Squad. Answer the question using the repository. Do not edit files.${dataNote} Reply in the user's language.`) + readOnlyGitNote(agent.profile),
           settings: graph ? { ...settings, codegraph: true } : settings, signal: run.signal, onActivity: this.track(run, role, agent.name)
-        });
+        }, this.host!.otherFolders?.() ?? []);
         let stdout: string | undefined;
         let excerpt: string | undefined;
         let resumed = lead;
@@ -1345,7 +1352,9 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
             if (!ready) await this.host!.prepare?.();
             ready = true;
             for (const [index, target] of targets.entries()) {
-              const worktree = await this.host!.worktrees.create(target !== '.' ? join(folder!, target) : folder!, runId,
+              const source = this.host!.repositoryPath ? this.host!.repositoryPath(target) : target !== '.' ? join(folder!, target) : folder!;
+              if (!source) throw new Error(`The repository ${shorten(target, 80)} is no longer in this workspace.`);
+              const worktree = await this.host!.worktrees.create(source, runId,
                 targets.length > 1 ? `${index + 1}-${target.split('/').at(-1)}` : undefined, this.host!.baseBranch?.(target));
               made.push({ ...worktree, target });
               if (worktree.fallbackFrom) {

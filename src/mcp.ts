@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { createServer as createProbe, type AddressInfo } from 'node:net';
-import { join } from 'node:path';
 import * as vscode from 'vscode';
 import { type Accounts } from './accounts';
 import type { AccountUsage } from './account-usage';
@@ -10,7 +9,7 @@ import type { AuditEntry, AuditLog } from './audit';
 import type { TerminalAccounts } from './ai-terminal';
 import { chat, providers, type Provider } from './core';
 import {
-  hasXdevServer, mcpSettingKeys, mcpTokenVariable, mcpUrlVariable, notifyMcpChanged, setMcpControl, withXdevServer,
+  hasXdevServer, mcpFileFor, mcpSettingKeys, mcpTokenVariable, mcpUrlVariable, notifyMcpChanged, setMcpControl, withXdevServer,
   type McpControl, type McpPanelState, type McpSettingKey
 } from './mcp-control';
 import type { McpConnection, McpTool } from './mcp-transport';
@@ -1427,11 +1426,15 @@ ${item.entry}`, item);
         await squad.delivery?.skillsChanged?.();
       }, squadStillRuns);
     }),
-    squadRunTool('skills_add_defaults', 'Add the default skills this workspace is missing: the ways of writing tasks ("Tasks: Superpowers plan" for a change whose design is clear, "Tasks: Spec Kit" for work with a spec or user stories). A skill of the same name is left as it is. Returns the names that were added.', {}, async () => {
-      const before = new Set(squad.customizations.read().skills.map(skill => skill.name));
-      const added = await squad.customizations.addDefaults(defaultSkills, true);
-      if (added) await squad.delivery?.skillsChanged?.();
-      return { added: squad.customizations.read().skills.filter(skill => !before.has(skill.name)).map(skill => skill.name) };
+    squadRunTool('skills_add_defaults', 'Add the default skills this workspace is missing: the ways of writing tasks ("Tasks: Superpowers plan" for a change whose design is clear, "Tasks: Spec Kit" for work with a spec or user stories). A skill of the same name is left as it is, unless it still has an earlier default text, which is brought up to date. Returns the names that were added and updated.', {}, async () => {
+      const before = new Map(squad.customizations.read().skills.map(skill => [skill.name, skill.instructions]));
+      const { added, updated } = await squad.customizations.addDefaults(defaultSkills, true);
+      if (added || updated) await squad.delivery?.skillsChanged?.();
+      const skills = squad.customizations.read().skills;
+      return {
+        added: skills.filter(skill => !before.has(skill.name)).map(skill => skill.name),
+        updated: skills.filter(skill => before.has(skill.name) && before.get(skill.name) !== skill.instructions).map(skill => skill.name)
+      };
     }),
     squadRunTool('observe_push', 'Send this window’s picture to the operations web now instead of waiting for the next round, and sync the library when it is shared. Sends only what the user agreed to when connecting. Fails when the project is not connected.', {}, async () => {
       if (!squad.observe) throw new Error('The operations web is not available in this window.');
@@ -1817,13 +1820,11 @@ export function registerXdevMcp(
 
   const ready = () => vscode.workspace.isTrusted && Boolean(vscode.workspace.workspaceFolders?.length);
 
-  const folderFile = () => {
-    const folder = vscode.workspace.workspaceFolders?.[0];
-    return folder && join(folder.uri.fsPath, '.mcp.json');
-  };
-  const readFolderFile = () => {
+  /** The .mcp.json of a workspace folder: the given one, else the first. */
+  const folderFile = (chosen?: string) => mcpFileFor((vscode.workspace.workspaceFolders ?? []).map(folder => folder.uri.fsPath), chosen);
+  const readFolderFile = (chosen?: string) => {
     try {
-      const file = folderFile();
+      const file = folderFile(chosen);
       return file ? readFileSync(file, 'utf8') : undefined;
     } catch {
       return undefined;
@@ -1842,12 +1843,12 @@ export function registerXdevMcp(
   };
   let toolCache: { key: string; tools: McpPanelState['tools'] } | undefined;
   let fileCache: { time: number; setUp: boolean } | undefined;
-  async function configureFolder(values: Record<string, unknown>, label: string): Promise<number> {
-    const folder = vscode.workspace.workspaceFolders?.[0];
-    const file = folderFile();
+  async function configureFolder(values: Record<string, unknown>, label: string, chosen?: string): Promise<number> {
+    const file = folderFile(chosen);
+    const folder = file && vscode.workspace.workspaceFolders?.find(candidate => folderFile(candidate.uri.fsPath) === file);
     if (!ready() || !folder || !file) throw new Error('Open a trusted workspace folder to set up xDev AI MCP.');
     const settings = mcpSettings();
-    withXdevServer(readFolderFile(), settings.port || 7788);
+    withXdevServer(readFolderFile(chosen), settings.port || 7788);
     const config = vscode.workspace.getConfiguration('xdevAi.mcp');
     const port = settings.port || await freePort(7788);
     configuring = true;
@@ -1862,7 +1863,7 @@ export function registerXdevMcp(
       configuring = false;
     }
     await restart();
-    await writeFile(file, withXdevServer(readFolderFile(), port));
+    await writeFile(file, withXdevServer(readFolderFile(chosen), port));
     fileCache = undefined;
     void audit?.record('user', 'mcp_setup_folder', true, { folder: folder.name, preset: label, port });
     notifyMcpChanged();

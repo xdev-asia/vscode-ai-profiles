@@ -533,6 +533,8 @@ exports.run = async () => {
       const after = (flag) => args[args.indexOf(flag) + 1];
       if (after('--remote-control') !== 'SDLC · project') throw new Error(`--remote-control ${after('--remote-control')}`);
       if (after('--permission-mode') !== 'manual') throw new Error(`--permission-mode ${after('--permission-mode')}`);
+      // The review starts under a session id, so it can be continued after VS Code restarts.
+      if (!/^[0-9a-f-]{36}$/.test(after('--session-id') ?? '') || args.includes('--resume')) throw new Error(`--session-id ${after('--session-id')}`);
       if (!/Never approve on the reviewer's behalf/.test(after('--append-system-prompt') ?? '')) throw new Error('the reviewer prompt did not arrive whole');
       if (!/xdev_squad_status/.test(args.at(-1))) throw new Error(`first prompt ${args.at(-1)}`);
       if (args.some(arg => /dangerously|bypass/i.test(arg) && arg.startsWith('--'))) throw new Error('a bypass flag was passed');

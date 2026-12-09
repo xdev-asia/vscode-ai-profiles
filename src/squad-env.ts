@@ -49,13 +49,20 @@ export function validEnvFile(file: unknown): file is string {
   return !normalize(file).split(/[\\/]/).includes('..');
 }
 
-/** Reads `xdevAi.squad.workerEnvFiles` ({ repo: [files] }) into entries, keyed by repository path or folder name. */
-export function envFilesFor(setting: unknown, folder: string, repo: string | undefined): EnvFile[] {
+/**
+ * Reads `xdevAi.squad.workerEnvFiles` ({ repo: [files] }) into entries, keyed by repository path or folder name.
+ * `rootOf` gives the folder of a repository when the workspace has several folders; without it the repository is
+ * a path below `folder`.
+ */
+export function envFilesFor(
+  setting: unknown, folder: string, repo: string | undefined, rootOf?: (repo: string) => string | undefined
+): EnvFile[] {
   if (!setting || typeof setting !== 'object' || Array.isArray(setting) || !repo) return [];
   const map = setting as Record<string, unknown>;
   const key = Object.hasOwn(map, repo) ? repo : Object.hasOwn(map, repo.split('/').at(-1)!) ? repo.split('/').at(-1)! : undefined;
   const files = key && Array.isArray(map[key]) ? (map[key] as unknown[]).filter(validEnvFile).slice(0, fileLimit) : [];
-  const root = repo === '.' ? folder : join(folder, repo);
+  const root = rootOf ? rootOf(repo) : repo === '.' ? folder : join(folder, repo);
+  if (!root) return files.map(file => ({ repo, file, path: '', names: [], skipped: [], problem: 'Repository not in this workspace.' }));
   return files.map(file => {
     const path = join(root, file);
     try {
@@ -69,9 +76,9 @@ export function envFilesFor(setting: unknown, folder: string, repo: string | und
 }
 
 /** Every repository in the setting with its files, for the Project tab. */
-export function allEnvFiles(setting: unknown, folder: string): EnvFile[] {
+export function allEnvFiles(setting: unknown, folder: string, rootOf?: (repo: string) => string | undefined): EnvFile[] {
   if (!setting || typeof setting !== 'object' || Array.isArray(setting)) return [];
-  return Object.keys(setting).slice(0, 40).flatMap(repo => envFilesFor(setting, folder, repo.replace(/\/+$/, '')));
+  return Object.keys(setting).slice(0, 40).flatMap(repo => envFilesFor(setting, folder, repo.replace(/\/+$/, ''), rootOf));
 }
 
 /** The variables to set for a worker, read fresh from the files; later files win. */

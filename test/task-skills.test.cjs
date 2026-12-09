@@ -73,6 +73,8 @@ test('Lead receives the enabled task skills and is told to pick one; workers do 
   assert.deepEqual(given.map(item => item.name), ['Tasks: Superpowers plan'], 'only enabled skills named "Tasks:"');
   assert.match(given[0].when, /bug fix, a refactor/);
   assert.match(given[0].how, /failing test/);
+  assert.match(given[0].how, /Spec first\. .*docs\/specs\/<YYYY-MM-DD>-<topic>-design\.md/);
+  assert.ok(!('replaces' in chat.customizations.read().skills[0]), 'the upgrade hashes stay out of the stored skill');
   assert.match(lead.system, /"task_skills" are this project's ways of writing tasks\. Choose the one whose "when" fits the request best/);
 
   await (await chat.approve(chat.snapshot().plan.id)).finished;
@@ -129,4 +131,35 @@ test('an MCP client adds the default skills, sees which skills write tasks, and 
   const off = xdevMcpTools(chat, accounts, { list: async () => profiles }, { level: () => 'off', squadLevel: () => 'read', confirm: async () => false });
   assert.ok(off.some(tool => tool.name === 'xdev_observe_status'));
   for (const name of ['xdev_observe_push', 'xdev_observe_sync_library', 'xdev_skills_add_defaults']) assert.ok(!off.some(tool => tool.name === name), `${name} needs the run level`);
+});
+
+test('a default skill the user never changed gets the new text; one the user edited is kept', async () => {
+  const { createHash } = require('node:crypto');
+  const { SquadCustomizations } = require('../dist/squad-customizations.js');
+  const [superpowers, specKit] = defaultSkills;
+  const hash = text => createHash('sha256').update(text.trim()).digest('hex');
+  const older = { ...superpowers, replaces: [hash('Old Superpowers text.')] };
+  const customizations = new SquadCustomizations(memento());
+  await customizations.addDefaults([{ name: superpowers.name, description: 'old', instructions: 'Old Superpowers text.' }, { name: specKit.name, description: 'old', instructions: 'Old Spec Kit text.' }]);
+  const edited = customizations.read().skills[1];
+  await customizations.saveSkill({ ...edited, instructions: 'Our own Spec Kit way.' });
+
+  assert.deepEqual(await customizations.addDefaults([older, { ...specKit, replaces: [hash('Old Spec Kit text.')] }]), { added: 0, updated: 1 });
+  const [upgraded, kept] = customizations.read().skills;
+  assert.equal(upgraded.instructions, superpowers.instructions);
+  assert.equal(upgraded.description, superpowers.description);
+  assert.equal(upgraded.enabled, true);
+  assert.equal(kept.instructions, 'Our own Spec Kit way.', 'an edited skill is the user’s');
+  assert.deepEqual(await customizations.addDefaults([older]), { added: 0, updated: 0 }, 'only once');
+});
+
+test('the default task skills fit what Lead receives, and each plans the spec first', () => {
+  const { taskSkills } = require('../dist/default-skills.js');
+  const given = taskSkills(defaultSkills.map((skill, index) => ({ id: String(index), ...skill, enabled: true })));
+  assert.deepEqual(given.map(item => item.name), defaultSkills.map(skill => skill.name), 'both fit the instruction budget');
+  for (const skill of defaultSkills) {
+    assert.match(skill.instructions, /^0\. Spec first\./m, skill.name);
+    assert.ok(skill.description.length <= 200, skill.name);
+    for (const old of skill.replaces) assert.match(old, /^[0-9a-f]{64}$/);
+  }
 });

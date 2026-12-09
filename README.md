@@ -229,6 +229,7 @@ Over MCP, `xdev_workflow_start` with `"spec": "specs/001-feature/spec.md"` (or `
 Assign a **Claude Code** terminal account (instead of an API profile) to a role under **Roles**. A **Codex** account works too; see [Run Codex workers on the repository](#run-codex-workers-on-the-repository) for what differs. **Use for all roles** under the profile gives every role the same account; a fresh workspace also offers this in Chat. That role then runs Claude Code headless (`claude -p`) under the account's own sign-in, and can read the repository and, for Implement and Tests, edit files and run allowed commands. A Claude Code account on Lead plans with the same subscription, without file tools.
 
 1. Open a workspace folder that is a git repository with at least one commit, or a folder that holds several repositories.
+   In a workspace with several folders, Squad works in the repositories of every folder. Those of the first folder keep their names (`.` or a path below it); those of another folder are named after it, such as `tools` or `tools/api`, and settings keyed by repository use these names. Squad's Lead works in the first folder and can read the others. **Set up for this folder** on the MCP tab, CodeGraph, specs, and the operations web still use the first folder.
 2. Send a request to Lead and review the plan. Each task shows whether it runs as **Claude Code** or **Text API**, and the plan shows the spending cap and allowed commands. In a folder with several repositories, each Claude Code task shows its **Repository**. Lead picks it (a backend API and the screen that calls it get one Implement task each); otherwise xDev suggests one from the brief. Change it before approving.
 3. Click **Approve plan**. This runs nothing yet. It lists the steps under **Worker runs** and, for Claude Code steps, creates a git worktree on a new local branch `xdev/squad/<id>` in each repository the tasks use, so your checkouts are not changed.
 4. You control every step. Edit the brief of the current step, then choose:
@@ -573,8 +574,12 @@ The command checks, in order:
 Then a dialog lists the MCP settings that change: **Squad tools** `run`, **Confirm changes in** `client`, **Account tools** `off` → `read` (`manage` is kept), start with VS Code, and a fixed port. After **Start Review**, xDev AI writes `.mcp.json` and opens the terminal **Claude Code · SDLC · <folder>** with:
 
 ```
-claude --remote-control "SDLC · <folder>" --permission-mode manual --append-system-prompt "<reviewer instructions>" "<first message>"
+claude --session-id <id> --remote-control "SDLC · <folder>" --permission-mode manual --append-system-prompt "<reviewer instructions>" "<first message>"
 ```
+
+In a workspace with several folders you choose the folder the session starts in. `.mcp.json` is written there, and the other folders are passed with `--add-dir`, so the lead works in all of them; the dialog names them.
+
+**After VS Code restarts.** A review that was open when VS Code closed is remembered (with `xdevAi.restoreTerminals` on). It never starts by itself. A notification offers **Continue** or **Forget**, and **Start Remote SDLC Review** in the same folder offers **Continue It** or **Start New**. Continue runs every check above again, shows the dialog again (with the bypass warning for a bypass session), and opens Claude Code with `--resume <id>` and Remote Control, without the first message, so the conversation with the lead goes on. A review you close yourself is forgotten.
 
 The instructions tell the lead to ask you, with a short summary, before every approval: plans, stage results, answers, finishing a run, merging, pushing, deploying, teammates' requests, account pools, and every `xdev_confirm`. It may approve only after your yes to that exact request, and it never asks for bypass mode. Its first message reads the Squad board and summarizes what waits for you.
 

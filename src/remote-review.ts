@@ -4,6 +4,8 @@
  * need VS Code, so they can be tested.
  */
 
+import { isAbsolute } from 'node:path';
+
 export const mcpServer = 'xdev_ai';
 
 /** Tools whose call is an approval the reviewer must give in person. None of them may be allowed without asking. */
@@ -144,6 +146,7 @@ export function reviewerPrompt(project: string, bypass = false): string {
   return [
     `You are the SDLC lead for the project “${project}”. The person talking to you through Remote Control is the reviewer: they decide, you do the work.`,
     `Use the ${mcpServer} MCP tools (xdev_squad_* and xdev_*) to read the Squad board, plan work, run steps, and report progress. Do not change xDev AI settings unless the reviewer asks.`,
+    'Every task goes through you: read the project’s task skills with xdev_skills_list, write the tasks the way the one that fits says, and submit them with xdev_squad_submit_plan. When a request adds behaviour whose design is not settled and has no spec, plan the spec first, and plan the code only after the reviewer approved the spec.',
     'Before every approval, stop and ask the reviewer in this conversation, with a short summary of what they approve and what changed: approving or discarding a plan (xdev_squad_approve_plan, xdev_squad_discard_plan), answering a step or resolving a stage (xdev_squad_answer, xdev_squad_resolve, xdev_squad_request_changes), finishing a run (xdev_squad_finish_run), merging, pushing, and deploying (xdev_squad_merge, xdev_squad_push, xdev_squad_deploy), requests from teammates on the shared board (xdev_squad_team_answer; list them with xdev_squad_team_requests), account pools (xdev_squad_set_pool), and any needsConfirmation result (xdev_confirm).',
     'Call xdev_confirm with approve true, or an approval tool, only after the reviewer said yes to that exact request. When the answer is unclear, ask again.',
     bypass
@@ -156,7 +159,67 @@ export function reviewerPrompt(project: string, bypass = false): string {
 /** The first message: report where the work stands, then wait. */
 export const firstPrompt = 'Read the Squad board with xdev_squad_status and give me a short summary: what is running, what waits for my review, and what you suggest next. Then wait for me.';
 
+/** What a session is started or continued with besides its name and mode. */
+export interface SessionOptions {
+  /** The Claude Code session id, so the conversation can be continued after VS Code restarts. */
+  sessionId?: string;
+  /** Folders besides the working directory that the session may read: the other folders of the workspace. */
+  addDirs?: readonly string[];
+}
+
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** `--add-dir` takes several values, so each folder gets its own flag and an option with one value follows. */
+function sessionStart(flag: '--session-id' | '--resume', options: SessionOptions): string[] {
+  if (options.sessionId !== undefined && !uuid.test(options.sessionId)) throw new Error('The session id is not a UUID.');
+  return [...(options.addDirs ?? []).flatMap(dir => ['--add-dir', dir]), ...(options.sessionId ? [flag, options.sessionId] : [])];
+}
+
 /** The CLI arguments, as an array so no shell quoting is involved. */
-export function launchArguments(name: string, mode: string, project: string, bypass = false): string[] {
-  return ['--remote-control', name, '--permission-mode', mode, '--append-system-prompt', reviewerPrompt(project, bypass), firstPrompt];
+export function launchArguments(name: string, mode: string, project: string, bypass = false, options: SessionOptions = {}): string[] {
+  return [...sessionStart('--session-id', options),
+    '--remote-control', name, '--permission-mode', mode, '--append-system-prompt', reviewerPrompt(project, bypass), firstPrompt];
+}
+
+/**
+ * The CLI arguments that continue a review after VS Code restarted: the saved conversation, with Remote Control and
+ * the reviewer's rules again, and no first prompt, because the lead already reported.
+ */
+export function resumeArguments(name: string, mode: string, project: string, bypass: boolean, options: SessionOptions & { sessionId: string }): string[] {
+  return [...sessionStart('--resume', options),
+    '--remote-control', name, '--permission-mode', mode, '--append-system-prompt', reviewerPrompt(project, bypass)];
+}
+
+/** A Remote SDLC Review session that was open in this workspace, kept so the person can continue it after a restart. */
+export interface RemoteReviewRecord {
+  /** The Claude Code session id the review started under. */
+  sessionId: string;
+  /** `terminalProfileId` of the Claude Code account. */
+  profileId: string;
+  /** The folder the session started in, as a path on disk. */
+  cwd: string;
+  bypass: boolean;
+  /** The Remote Control session name. */
+  name: string;
+}
+
+export const remoteReviewsKey = 'xdevAi.remoteReviews';
+const maxRemoteReviews = 5;
+
+/** The valid records of a stored value, without duplicates, newest last. */
+export function readRemoteReviews(value: unknown): RemoteReviewRecord[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const result: RemoteReviewRecord[] = [];
+  for (const item of value as unknown[]) {
+    if (!item || typeof item !== 'object') continue;
+    const { sessionId, profileId, cwd, bypass, name } = item as Record<string, unknown>;
+    if (typeof sessionId !== 'string' || !uuid.test(sessionId) || seen.has(sessionId)) continue;
+    if (typeof profileId !== 'string' || !/^claude:[a-f0-9-]{36}$/.test(profileId)) continue;
+    if (typeof cwd !== 'string' || !isAbsolute(cwd) || cwd.length > 4096) continue;
+    if (typeof name !== 'string' || !name.trim() || name.length > 80 || /[\u0000-\u001f\u007f]/.test(name)) continue;
+    seen.add(sessionId);
+    result.push({ sessionId, profileId, cwd, bypass: bypass === true, name });
+  }
+  return result.slice(-maxRemoteReviews);
 }
