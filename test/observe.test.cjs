@@ -60,7 +60,7 @@ function source(extra = {}) {
       ],
       verify: { time: now - 1000, checks: [{ ok: true }, { ok: false }] }
     },
-    { id: 'r2', prompt: 'Old', title: 'Shipped', time: now - 9_000_000, finished: now - 8_000_000, status: 'done', steps: [{ role: 'Implement', status: 'done', costUsd: 0.5 }] }
+    { id: 'r2', prompt: 'Old', title: 'Shipped', time: now - 9_000_000, finished: now - 8_000_000, status: 'done', steps: [{ role: 'Implement', status: 'done', costUsd: 0.5, profile: 'Max (jane.doe@example.com)' }] }
   ];
   return {
     now, extension: '0.38.0', project: { id: 'a'.repeat(16), name: 'shop' }, runs, currentStep: () => 1, planTasks: 2,
@@ -89,6 +89,8 @@ test('the payload carries runs, steps, the workflow, quotas, and audit actions, 
   });
   assert.equal(payload.runs[1].title, 'Shipped');
   assert.equal(payload.runs[1].steps[0].attempts, 1, 'a step that cost something ran once');
+  assert.equal(payload.runs[1].steps[0].account, 'Max (j…@example.com)', 'a step names its account, with the email address shortened');
+  assert.ok(!JSON.stringify(payload).includes('jane.doe'));
   assert.deepEqual(payload.workflow, {
     id: 'w1', title: 'Probe', stages: payload.workflow.stages, stage: 2, draft: true, planWaiting: false, startedAt: new Date(now - 10_000_000).toISOString(), issue: '#12', runs: ['r1']
   });

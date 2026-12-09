@@ -1384,7 +1384,7 @@
         "xdevAi.observe.enabled": {
           "type": "boolean",
           "default": false,
-          "markdownDescription": "Send this project to your team's operations web (see `server/` in the xDev AI repository): run titles; each step's role, model, effort, state, tokens, cost and time; the workflow's stage; account names with quota percentages; and the audit log's actions. Never API keys, sign-in data, source code, diffs, prompts, or chat text. Nothing is sent until you run **xDev AI: Connect Operations Web**, which saves the machine token and asks you to agree for this project."
+          "markdownDescription": "Send this project to your team's operations web (see `server/` in the xDev AI repository): run titles; each step's role, model, effort, state, tokens, cost, time and account name; the workflow's stage; account names with quota percentages; and the audit log's actions. Never API keys, sign-in data, source code, diffs, prompts, or chat text. Nothing is sent until you run **xDev AI: Connect Operations Web**, which signs this machine in through the browser (or with a token an admin issued) and asks you to agree for this project."
         },
         "xdevAi.observe.url": {
           "type": "string",
@@ -1396,7 +1396,7 @@
           "default": 60,
           "minimum": 15,
           "maximum": 3600,
-          "markdownDescription": "Seconds between two sends to the operations web. A picture that did not change is sent again only every five minutes. While a step works and `xdevAi.observe.activity` is on, its log is sent every few seconds."
+          "markdownDescription": "Seconds between two sends to the operations web. A picture that did not change is sent again only every five minutes. A change in a run or the workflow is sent within a second, whatever this is. While a step works and `xdevAi.observe.activity` is on, its log is sent every two seconds."
         },
         "xdevAi.observe.activity": {
           "type": "boolean",

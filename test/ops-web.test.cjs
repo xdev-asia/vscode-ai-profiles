@@ -43,7 +43,7 @@ async function site(t) {
     v: 1, extension: '0.38.0', project, planTasks: 1,
     runs: [
       { id: 'run-1', title: `Working ${hostile}`, status: 'active', state: 'working', step: 0, startedAt: new Date(now - 600_000).toISOString(), branch: `b${hostile}`, mergeRequest: 'javascript:window.pwned=3',
-        steps: [{ role: 'Implement', model: `m${hostile}`, effort: 'high', status: 'running', attempts: 1, costUsd: 1.5, tokens: 1000, ms: 60_000 }, { role: 'Review', status: 'pending' }] },
+        steps: [{ role: 'Implement', model: `m${hostile}`, effort: 'high', status: 'running', attempts: 1, costUsd: 1.5, tokens: 1000, ms: 60_000, account: `Acc ${hostile}` }, { role: 'Review', status: 'pending' }] },
       { id: 'run-2', title: 'Asks', status: 'active', state: 'blocked', step: 0, startedAt: new Date(now - 900_000).toISOString(), note: `Which? ${hostile}`,
         steps: [{ role: 'Review', model: 'opus', effort: 'high', status: 'blocked', attempts: 1, costUsd: 0.5, tokens: 500, ms: 30_000 }] }
     ],
@@ -144,6 +144,9 @@ test('the page shows every view, and text a machine sent is never read as markup
   assert.match(seen['Giám sát'], /npm test/);
   assert.match(seen.Run, /Asks/);
   assert.match(seen['Chi phí'], /\$2\.00/);
+  assert.match(seen['Chi phí'], /Tổng token1\.5K/, 'the total of the tokens');
+  assert.match(seen['Chi phí'], /Token theo tài khoản AI.*Acc <img.*1\.0K.*67%/s, 'the tokens of each account');
+  assert.match(seen['Điều hành'], /Acc <img[^·]*· max · Admin <img[^·]*· 1\.0K token/, 'the quota of an account names its tokens');
   assert.match(seen['Thư viện'], /Note <img/);
   assert.match(seen['Thư viện'], /Design doc/);
   assert.match(seen['Lưu trữ'], /Flow <img/);
@@ -172,6 +175,36 @@ test('the page shows every view, and text a machine sent is never read as markup
   // Signing out goes back to the form and forgets what was shown.
   page.document.getElementById('logout').click();
   await page.until(() => !page.document.getElementById('login').hidden && page.document.getElementById('app').hidden, 'signing out');
+});
+
+test('a machine that asks to connect is allowed by its code on the page, and a viewer cannot allow one', { timeout: 60_000 }, async t => {
+  const { base, open } = await site(t);
+  const ask = async (path, body) => (await fetch(base + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json();
+  const asked = await ask('/api/connect', { label: `LAPTOP ${hostile}` });
+  assert.match(asked.code, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
+
+  // The link VS Code opens: the person signs in first, then sees the machine and its code.
+  const page = await open(`?connect=${asked.code}`);
+  await page.signIn('admin');
+  const drawer = page.document.getElementById('drawer');
+  await page.until(() => !drawer.hidden && page.document.getElementById('connect-code'), 'the request to connect');
+  assert.equal(page.document.getElementById('connect-code').textContent, asked.code);
+  assert.match(drawer.textContent, /LAPTOP <img/, 'the machine names itself, as text');
+  assert.equal(page.window.location.search, '', 'the code leaves the address bar');
+  assert.deepEqual(await ask('/api/connect/poll', { secret: asked.secret }), { state: 'waiting' });
+  page.document.getElementById('connect-allow').click();
+  await page.until(() => /Đã cho phép máy này/.test(drawer.textContent), 'allowing the machine');
+  const allowed = await ask('/api/connect/poll', { secret: asked.secret });
+  assert.equal(allowed.state, 'allowed');
+  assert.match(allowed.token, /^xdo_[A-Za-z0-9_-]{43}$/);
+  assert.equal(page.window.pwned, undefined);
+  assert.deepEqual(page.problems, []);
+
+  const second = await ask('/api/connect', { label: 'PC-2' });
+  const guest = await open(`?connect=${second.code}`);
+  await guest.signIn('guest');
+  await guest.until(() => /Viewer chỉ xem/.test(guest.document.getElementById('drawer').textContent), 'the refusal for a viewer');
+  assert.deepEqual(await ask('/api/connect/poll', { secret: second.secret }), { state: 'waiting' });
 });
 
 test('a viewer gets no admin view, no logs, and nothing to open in the library', { timeout: 60_000 }, async t => {

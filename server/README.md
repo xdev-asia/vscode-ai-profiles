@@ -57,7 +57,7 @@ node server/ops-server.cjs --data /var/lib/xdev-ops reset-password admin
 In **Quản trị**:
 
 1. **Thêm người dùng** for each member, with a role.
-2. **Cấp token cho máy** for each computer that will send data, and choose its owner. The token is shown once. What the machine sends is shown under its owner's name.
+2. Machines need nothing from the admin: a member connects a computer by signing in with the browser (below). **Cấp token cho máy** is for a computer that cannot open a browser on the site; its token is shown once. Every machine is listed here with its owner, and **Thu hồi** ends what it may send.
 
 | Role | Sees |
 | --- | --- |
@@ -70,9 +70,14 @@ In **Quản trị**:
 
 On the member's computer, in VS Code with the project open, run **xDev AI: Connect Operations Web**:
 
-1. Paste the address of the site, then the machine token. The token is kept in VS Code secret storage, bound to that address.
-2. Choose what else the project sends: the live log of working steps, the stage documents, the team library.
-3. Read what will be sent and confirm.
+1. Paste the address of the site and choose **Sign in with the browser**.
+2. The site opens. Sign in with your own account, check that the code on the page is the code VS Code shows, and press **Cho phép**. The site hands the machine its token once; it is kept in VS Code secret storage, bound to that address. Admins, Leads, and Members can allow a machine; a Viewer cannot. What the machine sends is shown under the name of the person who allowed it.
+3. Choose what else the project sends: the live log of working steps, the stage documents, the team library.
+4. Read what will be sent and confirm.
+
+A request to connect waits ten minutes. Allow one only when you started it yourself: a machine that is let in sends data under your name and can read the team library. **Paste a machine token** in step 1 uses a token an admin issued instead.
+
+A change in a run or the workflow is sent within a second, and the log of a working step every two seconds. The site tells open pages at once over one long-lived request per page (server-sent events); a proxy in front of it must not buffer responses. A page that cannot listen asks again every few seconds.
 
 Each project is agreed to by itself. Settings in `.vscode/settings.json` alone send nothing: without the token and the confirmation on that computer, the extension stays quiet. The same holds for the three extras: a setting that a teammate commits does not turn one on for a computer whose user did not pick it when connecting. **xDev AI: Disconnect Operations Web** stops sending.
 
@@ -80,8 +85,8 @@ Each project is agreed to by itself. Settings in `.vscode/settings.json` alone s
 | --- | --- | --- |
 | `xdevAi.observe.enabled` | `false` | Send this project. |
 | `xdevAi.observe.url` | | Address of the site. |
-| `xdevAi.observe.intervalSeconds` | `60` | Seconds between sends. An unchanged picture is sent every five minutes. |
-| `xdevAi.observe.activity` | `false` | Also send the live log of working steps, every few seconds while a step works. |
+| `xdevAi.observe.intervalSeconds` | `60` | Seconds between sends while nothing in the runs changes (quotas and audit). An unchanged picture is sent every five minutes. |
+| `xdevAi.observe.activity` | `false` | Also send the live log of working steps, every two seconds while a step works. |
 | `xdevAi.observe.documents` | `false` | Also send the approved result of each workflow stage and the SDLC report. |
 | `xdevAi.observe.library` | `false` | Keep skills, Squad memory and shared artifacts in step with the site. |
 

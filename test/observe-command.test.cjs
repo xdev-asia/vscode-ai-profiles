@@ -23,7 +23,7 @@ const vscode = {
   ConfigurationTarget: { Global: 1, Workspace: 2 },
   ProgressLocation: { Notification: 15 },
   Uri: { parse: value => ({ toString: () => value }) },
-  env: { openExternal: async uri => { current.opened.push(uri.toString()); return true; } },
+  env: { openExternal: async uri => { const window = current; window.opened.push(uri.toString()); await window.onOpen?.(uri.toString()); return true; } },
   workspace: {
     get isTrusted() { return current.trusted; },
     get workspaceFolders() { return [{ uri: { scheme: 'file', fsPath: current.folder } }]; },
@@ -119,10 +119,11 @@ async function site(t) {
         current = self;
         return task();
       },
-      connect(extras = ['activity', 'documents', 'library']) {
+      /** Connects as a user would: `way` is how the machine signs in, 'token' (pasted) or 'browser'. */
+      connect(extras = ['activity', 'documents', 'library'], way = 'token') {
         self.answers = {
           input: options => /address/.test(options.title) ? base : self.token,
-          pick: (_options, items) => items.filter(item => extras.includes(item.key)),
+          pick: (options, items) => options.canPickMany ? items.filter(item => extras.includes(item.key)) : items.find(item => item.way === way),
           warning: (_options, buttons) => buttons[0]
         };
         return self.as(() => vscode.commands.executeCommand('xdevAi.observe.connect'));
@@ -160,13 +161,14 @@ test('connecting asks for the address, the token, and consent; then the project 
   assert.equal((await page('/api/state')).runs.length, 0);
 
   // Declining the consent question saves nothing.
-  a.answers = { input: options => /address/.test(options.title) ? base : a.token, pick: (_options, items) => items, warning: () => undefined };
+  const pasted = (options, items) => options.canPickMany ? items : items.find(item => item.way === 'token');
+  a.answers = { input: options => /address/.test(options.title) ? base : a.token, pick: pasted, warning: () => undefined };
   await a.as(() => vscode.commands.executeCommand('xdevAi.observe.connect'));
   assert.equal(a.secrets.size, 0);
   assert.equal((await a.as(() => a.squad.observe.status())).connected, false);
 
   // A token the server does not know is reported, not saved.
-  a.answers = { input: options => /address/.test(options.title) ? base : `xdo_${'x'.repeat(43)}`, error: () => undefined };
+  a.answers = { input: options => /address/.test(options.title) ? base : `xdo_${'x'.repeat(43)}`, pick: pasted, error: () => undefined };
   await a.as(() => vscode.commands.executeCommand('xdevAi.observe.connect'));
   assert.match(a.asked.at(-1).message, /did not accept this token/);
   assert.equal(a.secrets.size, 0);
@@ -235,6 +237,51 @@ test('connecting asks for the address, the token, and consent; then the project 
   await a.as(() => vscode.commands.executeCommand('xdevAi.observe.disconnect'));
   assert.equal(a.settings['xdevAi.observe.enabled'], false);
   assert.equal((await a.as(() => a.squad.observe.status())).connected, false);
+});
+
+test('a machine signs in with the browser, without a token typed, and a change is sent on the next look', { timeout: 60_000 }, async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { base, page, machine } = await site(t);
+  const a = await machine('linh');
+  a.squad.runs = [run('run-1', 'Add /healthz')];
+  // The person looks at the request on the web and allows it; here the admin's page does.
+  let shown;
+  a.onOpen = async url => {
+    const code = new URL(url).searchParams.get('connect');
+    shown = await page(`/api/connect/request?code=${code}`);
+    await page('/api/connect/answer', { code, allow: true });
+  };
+  await a.connect(['activity'], 'browser');
+  assert.ok(a.opened[0].startsWith(`${base}/?connect=`), 'the browser opens the operations web with the code');
+  assert.equal(shown.label, require('node:os').hostname().slice(0, 40), 'the machine names itself');
+  assert.ok(!a.asked.some(item => item.kind === 'input' && /token/.test(item.title)), 'no token is typed');
+  assert.match(a.asked.find(item => item.kind === 'warning').detail, /signs this machine in as Admin, machine/);
+  const saved = JSON.parse(a.secrets.get('xdevAi.observe.connection'));
+  assert.match(saved.token, /^xdo_[A-Za-z0-9_-]{43}$/);
+  assert.notEqual(saved.token, a.token, 'the token came from the web, not from the one the admin issued by hand');
+  const status = await a.as(() => a.squad.observe.status());
+  assert.deepEqual([status.connected, status.lastResult], [true, 'sent']);
+  assert.ok(!JSON.stringify(status).includes(saved.token));
+  assert.deepEqual((await page('/api/state')).runs.map(item => [item.title, item.machine, item.cost]), [['Add /healthz', shown.label, 0.5]]);
+
+  // A step that used more is on the web after the next look, a second later, not after the interval.
+  a.squad.runs[0].steps[0].costUsd = 0.75;
+  current = a;
+  t.mock.timers.tick(1_000);
+  let cost;
+  for (let attempt = 0; attempt < 100 && cost !== 0.75; attempt++) {
+    await wait(20);
+    cost = (await page('/api/state')).runs[0].cost;
+  }
+  assert.equal(cost, 0.75);
+
+  // A request the person refuses saves nothing.
+  const b = await machine('khoa');
+  b.onOpen = async url => { await page('/api/connect/answer', { code: new URL(url).searchParams.get('connect'), allow: false }); };
+  await b.connect([], 'browser');
+  assert.match(b.asked.at(-1).message, /refused on the operations web/);
+  assert.equal(b.secrets.size, 0);
+  assert.equal((await b.as(() => b.squad.observe.status())).connected, false);
 });
 
 test('the library goes up from one machine and comes down on another, with removals and conflicts', { timeout: 60_000 }, async t => {

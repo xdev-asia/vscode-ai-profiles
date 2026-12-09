@@ -462,8 +462,8 @@ Each document becomes a page under the documents page. Publishing again finds th
 
 The Project Overview shows one window. The operations web is a site your team runs (`server/` in this repository, one Node.js program without dependencies) where everyone signs in and sees every member's runs, the log of a task while it works, the SDLC stage of each workflow, cost by role, model, effort, member and project, account quotas, and the audit log. It only shows: approving, merging, and deploying stay in VS Code and MCP.
 
-1. Someone runs the server and creates accounts and one machine token per computer. [server/README.md](server/README.md) has the steps, the roles, and what the server keeps. `node server/demo.cjs` shows the site with sample data.
-2. On your computer, run **xDev AI: Connect Operations Web**. Paste the address and your machine token, choose what else to send, and confirm. The token stays in VS Code secret storage and is sent only to that address.
+1. Someone runs the server and creates an account for each member. [server/README.md](server/README.md) has the steps, the roles, and what the server keeps. `node server/demo.cjs` shows the site with sample data.
+2. On your computer, run **xDev AI: Connect Operations Web**. Paste the address and choose **Sign in with the browser**: the site opens, you sign in with your account and allow the machine that shows the same code as VS Code. Then choose what else to send, and confirm. The machine's token stays in VS Code secret storage and is sent only to that address. A change in a run reaches the site within a second.
 
 Always sent for a connected project: run titles; each step's role, model, effort, state, tokens, cost and time; the question of a blocked step and the summary of a failed one; branch names and merge request links; the workflow's stage; account names with quota percentages; and the audit log's actions without their details. Never sent: API keys, sign-in data, source code, diffs, prompts, or chat text. Three more things go only when you turn them on:
 
