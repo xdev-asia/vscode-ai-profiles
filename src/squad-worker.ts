@@ -126,7 +126,10 @@ export interface WorkerRequest {
   resume?: string;
   /** Keep the session of a plan, ask, or gate run so a later run can resume it. Work runs always keep theirs. */
   persist?: boolean;
-  /** Folders outside `cwd` the worker may read, such as the main checkout its worktree links to. It edits none of them. */
+  /**
+   * Folders outside `cwd` the worker may read, such as the main checkout its worktree links to. It edits none of
+   * them: each is passed on with rules that say so (`readOnlyRules`), except one whose path no rule can express.
+   */
   readDirs?: readonly string[];
   /** The folder of every account. No worker reads another account's folder, or the sign-in files of its own. */
   accounts?: readonly string[];
@@ -225,6 +228,9 @@ export const signInFiles = ['.credentials.json', '.claude.json', 'auth.json', 'o
 const gitRead = ['Bash(git status:*)', 'Bash(git diff:*)', 'Bash(git log:*)', 'Bash(git show:*)'];
 const codegraphRead = ['Bash(codegraph explore:*)', 'Bash(codegraph node:*)', 'Bash(codegraph query:*)'];
 
+/** Whether a run may change files in its working directory: Implement and Tests at work. Every other run only reads. */
+export const editsFiles = (role: Role, mode: WorkerMode): boolean => mode === 'work' && (role === 'Implement' || role === 'Tests');
+
 /**
  * Tools each role may use. Built-in tools outside `tools` are not loaded at all, which keeps
  * tool schemas out of the context. In print mode Claude Code denies anything not allowed
@@ -239,9 +245,7 @@ export function workerTools(
 ): { tools: string[]; allowed: string[] } {
   const reads = [...gitRead, ...(codegraph ? codegraphRead : [])];
   // Lead plans and answers questions with read-only access, so it can check files instead of guessing.
-  if (mode === 'plan' || mode === 'ask' || mode === 'gate' || role === 'Lead' || role === 'Review') {
-    return { tools: [...readTools, 'Bash'], allowed: reads };
-  }
+  if (!editsFiles(role, mode)) return { tools: [...readTools, 'Bash'], allowed: reads };
   // "*" lets Implement and Tests run any shell command without asking.
   // Claude Code checks each part of `cd api && uv run pytest` on its own and lets `cd` into a folder of the working
   // directory pass, so a command for a folder is allowed by the rule for the command itself.
@@ -263,6 +267,64 @@ export function accountDenyRules(accounts: readonly string[], own?: string, plat
     // A rule cannot hold a comma or a parenthesis; such a folder is still outside every folder the worker may read.
     .filter(path => !/[,()]/.test(path))
     .flatMap(path => path === mine ? signInFiles.map(file => `Read(${path}/${file})`) : [`Read(${path}/**)`]);
+}
+
+/**
+ * The read-only git commands print what they find. None may write it to a file instead: the file could be anywhere,
+ * and the roles that edit nothing run these commands too.
+ */
+const gitPrintsOnly = 'Bash(git *--output*)';
+
+/** What the path of a rule may not hold: a comma ends the rule, a parenthesis ends its path, and the others are read as a pattern. */
+const notInRule = /[,()*?[\]\\]/;
+
+/**
+ * How a command may write the path of a folder: as it is, and on Windows also with the other slash, the other case
+ * of the drive letter, and the way Git Bash names a drive.
+ */
+function written(dir: string, platform: NodeJS.Platform): string[] {
+  const plain = dir.replace(/[\\/]+$/, '');
+  if (platform !== 'win32') return [plain];
+  const drives = (path: string) => [path, path.replace(/^[A-Za-z](?=:)/, letter => letter === letter.toLowerCase() ? letter.toUpperCase() : letter.toLowerCase())];
+  const forward = plain.replace(/\\/g, '/');
+  return [...new Set([...drives(forward), rulePath(plain, platform).slice(1), ...drives(forward.replace(/\//g, '\\'))])];
+}
+
+/** A folder as a rule names it, without a slash at the end. */
+const ruleFolder = (path: string, platform: NodeJS.Platform) => rulePath(path, platform).replace(/\/+$/, '');
+
+/** One text for a folder however its path is written: Windows ignores case and takes either slash. */
+const folderKey = (path: string, platform: NodeJS.Platform) => platform === 'win32' ? ruleFolder(path, platform).toLowerCase() : ruleFolder(path, platform);
+
+/** Whether two paths name one folder. */
+export const sameFolder = (a: string, b: string, platform: NodeJS.Platform = process.platform): boolean => folderKey(a, platform) === folderKey(b, platform);
+
+/**
+ * Why no rule can close a folder to a worker's edits; nothing when the rules of `readOnlyRules` close it.
+ * 'path': the path holds a character a rule cannot express. 'holds-work': the folder is, or holds, `editsIn`, the
+ * working directory of a worker that changes files there, so the rule would stop the worker's own edits. A worker
+ * that only reads has no `editsIn`.
+ */
+export function cannotClose(dir: string, editsIn?: string, platform: NodeJS.Platform = process.platform): 'path' | 'holds-work' | undefined {
+  const path = ruleFolder(dir, platform);
+  if (!path.replace(/^\/+/, '') || notInRule.test(path)) return 'path';
+  if (!editsIn) return undefined;
+  const [here, folder] = [folderKey(editsIn, platform), folderKey(dir, platform)];
+  return here === folder || here.startsWith(`${folder}/`) ? 'holds-work' : undefined;
+}
+
+/**
+ * Rules that keep a worker from changing the folders it may read besides its working directory: no tool edits a
+ * file there (an Edit rule covers every built-in tool that changes files), and none of its commands starts there.
+ * A folder that `cannotClose` names gets no rule and stays as it was before these rules: whoever must not hand a
+ * worker a folder it could change, as Squad must not for the knowledge repository, asks `cannotClose` first.
+ *
+ * These rules bind the worker's tools and the commands it writes. A program that an allowed command starts is not
+ * bound by them, which is why Squad also compares the knowledge repository before and after a run.
+ */
+export function readOnlyRules(dirs: readonly string[], editsIn?: string, platform: NodeJS.Platform = process.platform): string[] {
+  return [...new Set(dirs)].filter(dir => !cannotClose(dir, editsIn, platform))
+    .flatMap(dir => [`Edit(${ruleFolder(dir, platform)}/**)`, ...written(dir, platform).map(text => `Bash(cd *${text}*)`)]);
 }
 
 /** A Claude Code model alias (haiku, sonnet, opus) or model id for one task, or nothing when the text is not one. */
@@ -376,12 +438,20 @@ export interface WorkerFiles {
  * the system text is read from `files.system`, so neither is ever parsed by a shell. `--strict-mcp-config` always
  * applies, so the user's and the project's own MCP servers are not loaded; only the servers in `files.mcp` start,
  * and only their listed tools are allowed.
+ *
+ * Every role gets the deny rules: the .env files and the account folders it may not read, the folders of `readDirs`
+ * it may read and not change, and git's option to write to a file. Every folder of `readDirs` is passed on, as
+ * before these rules; one that no rule can close (`cannotClose`) has none, so a caller that must keep a folder
+ * unchanged does not list it then. `cwd` tells which folder a rule must not close for a role that edits files.
  */
 export function workerArguments(
-  request: Omit<WorkerRequest, 'executable' | 'profile' | 'cwd' | 'signal'> & { profile?: Pick<TerminalProfile, 'configDir'> }, files: WorkerFiles
+  request: Omit<WorkerRequest, 'executable' | 'profile' | 'cwd' | 'signal'> & { profile?: Pick<TerminalProfile, 'configDir'>; cwd?: string }, files: WorkerFiles
 ): string[] {
   const { role, mode, settings, resume, persist } = request;
-  const denied = [...envDenyRules(settings.denyRead ?? []), ...accountDenyRules(request.accounts ?? [], request.profile?.configDir)];
+  const denied = [
+    ...envDenyRules(settings.denyRead ?? []), ...accountDenyRules(request.accounts ?? [], request.profile?.configDir),
+    ...readOnlyRules(request.readDirs ?? [], editsFiles(role, mode) ? request.cwd : undefined), gitPrintsOnly
+  ];
   const { tools, allowed } = workerTools(role, mode, settings.allowedCommands.filter(validCommand), settings.codegraph);
   const mcp = files.mcp ? runMcp(mode, settings) : undefined;
   if (mcp) allowed.push(...mcp.allowed);
@@ -397,7 +467,7 @@ export function workerArguments(
   if (mcp) args.push('--mcp-config', files.mcp!);
   if (allowed.length) args.push('--allowedTools', allowed.join(','));
   for (const dir of request.readDirs ?? []) args.push('--add-dir', dir);
-  if (denied.length) args.push('--disallowedTools', denied.join(','));
+  args.push('--disallowedTools', denied.join(','));
   if (settings.budgetUsd > 0) args.push('--max-budget-usd', String(settings.budgetUsd));
   if (settings.model) args.push('--model', settings.model);
   if (workerEffort(settings.effort)) args.push('--effort', workerEffort(settings.effort)!);

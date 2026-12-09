@@ -3,7 +3,8 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { gitProgram } from './git-program';
 import {
-  canUpdateKnowledge, defaultKnowledgeInclude, knowledgeContext, knowledgeEntryFiles, knowledgeIndex, knowledgeRoot, knowledgeState, readKnowledgeSetting, updateKnowledge,
+  canUpdateKnowledge, defaultKnowledgeInclude, knowledgeContext, knowledgeEntryFiles, knowledgeFingerprint, knowledgeIndex, knowledgeRoot, knowledgeState, readKnowledgeSetting,
+  updateKnowledge,
   type KnowledgeGit, type KnowledgeIndex, type KnowledgeSetting, type KnowledgeState
 } from './knowledge';
 
@@ -103,6 +104,9 @@ export async function workspaceKnowledge(): Promise<WorkspaceKnowledge | undefin
   }
   return cached.value;
 }
+
+/** What git sees of a folder now, for Squad to compare before and after a worker ran; undefined when git cannot say. */
+export const folderFingerprint = (folder: string): Promise<string | undefined> => knowledgeFingerprint(folder, run);
 
 /** How the clone stood against its remote at the last check; undefined before the first one or without a repository. */
 export const knowledgeBehind = (): KnowledgeState | undefined => chosenRoot() ? behind : undefined;

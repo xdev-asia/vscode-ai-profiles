@@ -9,7 +9,7 @@ const { SquadArtifacts } = require('../dist/squad-artifacts.js');
 const { SquadChat } = require('../dist/squad-chat.js');
 const { SquadStore } = require('../dist/squad.js');
 const { envDenyRules, rulePath } = require('../dist/squad-env.js');
-const { accountDenyRules, workerArguments, workerTools } = require('../dist/squad-worker.js');
+const { accountDenyRules, cannotClose, editsFiles, readOnlyRules, sameFolder, workerArguments, workerTools } = require('../dist/squad-worker.js');
 const { pathKey } = require('../dist/squad-worktree.js');
 
 const settings = { budgetUsd: 1, allowedCommands: ['npm test'], timeoutMs: 60_000 };
@@ -65,7 +65,86 @@ test('a worker is denied every other account folder and the sign-in files of its
   assert.match(value(args, '--allowedTools'), /(^|,)Edit\(\.\/\*\*\)(,|$)/);
 
   const plain = workerArguments({ role: 'Lead', mode: 'plan', prompt: 'p', system: 's', settings }, files);
-  assert.ok(!plain.includes('--add-dir') && !plain.includes('--disallowedTools'), 'nothing to add, nothing to deny');
+  assert.ok(!plain.includes('--add-dir'), 'nothing to add');
+  assert.equal(value(plain, '--disallowedTools'), 'Bash(git *--output*)', 'no folder, file or account to deny');
+});
+
+const everyRole = [['Lead', 'plan'], ['Lead', 'ask'], ['Lead', 'gate'], ['Review', 'work'], ['Implement', 'work'], ['Tests', 'work']];
+
+test('every folder a worker reads besides its working directory is closed to its edits, for every role', () => {
+  assert.deepEqual(readOnlyRules(['/team/kb', '/repo/', '/team/kb'], '/trees/run1', 'linux'),
+    ['Edit(//team/kb/**)', 'Bash(cd */team/kb*)', 'Edit(//repo/**)', 'Bash(cd */repo*)'],
+    'an Edit rule covers every tool that changes a file, and no command starts in the folder; a folder is named once');
+
+  const windows = readOnlyRules(['c:\\Team\\kb'], 'C:\\trees\\run1', 'win32');
+  assert.equal(windows[0], 'Edit(//c/Team/kb/**)', 'the path as Claude Code matches it on Windows');
+  for (const written of ['c:/Team/kb', 'C:/Team/kb', '/c/Team/kb', 'c:\\Team\\kb', 'C:\\Team\\kb']) {
+    assert.ok(windows.includes(`Bash(cd *${written}*)`), `the folder written as ${written}`);
+  }
+
+  const dirs = ['/team/kb', '/shared/artifacts'];
+  const expected = readOnlyRules(dirs, '/trees/run1');
+  assert.ok(expected.includes('Edit(//team/kb/**)') && expected.includes('Edit(//shared/artifacts/**)'));
+  for (const [role, mode] of everyRole) {
+    for (const allowedCommands of [['npm test'], ['*']]) {
+      const args = workerArguments({ role, mode, prompt: 'p', system: 's', cwd: '/trees/run1', settings: { ...settings, allowedCommands }, readDirs: dirs }, files);
+      const denied = value(args, '--disallowedTools').split(',');
+      assert.deepEqual(valuesOf(args, '--add-dir'), dirs, `${role} ${mode}: it may read both folders`);
+      for (const rule of expected) assert.ok(denied.includes(rule), `${role} ${mode}: ${rule}`);
+    }
+    const none = workerArguments({ role, mode, prompt: 'p', system: 's', cwd: '/trees/run1', settings }, files);
+    assert.ok(!none.includes('--add-dir'));
+    assert.doesNotMatch(value(none, '--disallowedTools'), /Edit\(|Bash\(cd /, `${role} ${mode}: no folder, no rule for one`);
+  }
+});
+
+test('whether rules can close a folder to edits is known before the folder is given to a worker', () => {
+  assert.equal(cannotClose('/team/kb', '/trees/run1', 'linux'), undefined);
+  for (const odd of ['/odd (name)/kb', '/odd,name/kb', '/any*/kb', '/which?/kb', '/set[1]/kb', '/back\\slash/kb', '/']) {
+    assert.equal(cannotClose(odd, '/trees/run1', 'linux'), 'path', odd);
+    assert.deepEqual(readOnlyRules([odd, '/team/kb'], '/trees/run1', 'linux'), ['Edit(//team/kb/**)', 'Bash(cd */team/kb*)'], `${odd}: no rule that cannot be read`);
+  }
+  assert.equal(cannotClose('C:\\Users\\Dev (work)\\kb', undefined, 'win32'), 'path');
+  assert.equal(cannotClose('C:\\Users\\Dev\\kb', undefined, 'win32'), undefined, 'a backslash is how Windows writes a path');
+
+  // A rule over a folder that holds the working directory would stop the edits of a worker that changes files there.
+  for (const holder of ['/home/u', '/home/u/trees', '/home/u/trees/run1', '/home/u/trees/run1/']) {
+    assert.equal(cannotClose(holder, '/home/u/trees/run1', 'linux'), 'holds-work', holder);
+    assert.equal(cannotClose(holder, undefined, 'linux'), undefined, 'a worker that only reads loses nothing to the rule');
+  }
+  assert.equal(cannotClose('C:\\Users\\Dev', 'c:/users/dev/trees/run1', 'win32'), 'holds-work', 'Windows ignores case and takes either slash');
+  assert.equal(cannotClose('/home/u/trees/run10', '/home/u/trees/run1', 'linux'), undefined, 'a folder beside it does not hold it');
+  assert.equal(cannotClose('/home/u/trees/run1/docs', '/home/u/trees/run1', 'linux'), undefined, 'a folder inside it can be closed');
+  assert.deepEqual(readOnlyRules(['/home/u', '/team/kb'], '/home/u/trees/run1', 'linux'), ['Edit(//team/kb/**)', 'Bash(cd */team/kb*)']);
+
+  assert.ok(sameFolder('C:\\Team\\kb\\', 'c:/team/KB', 'win32') && !sameFolder('/team/kb', '/team/KB', 'linux') && sameFolder('/team/kb/', '/team/kb', 'linux'));
+});
+
+test('a folder that no rule can close is still passed on, as it was before; one that a rule can close always has its rule', () => {
+  // A project in a folder such as "C:\work (client)\app" keeps working: its worker still reads the main checkout.
+  const dirs = ['/work (client)/app', '/team/kb', '/trees'];
+  for (const [role, mode] of everyRole) {
+    const args = workerArguments({ role, mode, prompt: 'p', system: 's', cwd: '/trees/run1', settings, readDirs: dirs }, files);
+    const denied = value(args, '--disallowedTools').split(',');
+    assert.deepEqual(valuesOf(args, '--add-dir'), dirs, `${role} ${mode}`);
+    assert.ok(!denied.some(rule => rule.includes('client')), 'no rule that cannot be read');
+    assert.ok(denied.includes('Edit(//team/kb/**)'));
+    // The folder that holds the working directory: closed for a role that edits nothing, left open for one that edits there.
+    assert.equal(denied.includes('Edit(//trees/**)'), !editsFiles(role, mode), `${role} ${mode}`);
+    // What Squad relies on for the knowledge repository: when cannotClose finds nothing, the Edit rule is there.
+    const editsIn = editsFiles(role, mode) ? '/trees/run1' : undefined;
+    for (const dir of dirs) assert.equal(denied.includes(`Edit(/${dir}/**)`), !cannotClose(dir, editsIn), `${role} ${mode}: ${dir}`);
+  }
+  assert.deepEqual(everyRole.filter(([role, mode]) => editsFiles(role, mode)), [['Implement', 'work'], ['Tests', 'work']]);
+});
+
+test('no role may have git write what it prints to a file', () => {
+  for (const [role, mode] of everyRole) {
+    for (const allowedCommands of [[], ['npm test'], ['*']]) {
+      const args = workerArguments({ role, mode, prompt: 'p', system: 's', settings: { ...settings, allowedCommands } }, files);
+      assert.ok(value(args, '--disallowedTools').split(',').includes('Bash(git *--output*)'), `${role} ${mode}`);
+    }
+  }
 });
 
 test('every Squad worker gets the account folders to stay out of and only existing folders to read', { timeout: 20_000 }, async t => {
