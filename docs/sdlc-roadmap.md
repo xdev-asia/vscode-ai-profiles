@@ -24,6 +24,29 @@ Tests: `test/sdlc-workflow.test.cjs`, `e2e/suite-sdlc.cjs` (`node e2e/run.cjs sd
 - Code: `src/sdlc-issues.ts`. Tests: `test/sdlc-issues.test.cjs`, and the fake `gh` in `e2e/suite-sdlc.cjs`.
 - Next: Jira (REST with an API token in SecretStorage, with transitions instead of closing references).
 
+## Phase S: Stabilize (proposed 2026-12-09, waits for the reviewer)
+
+Before anything new. Spec: `docs/specs/2026-12-09-platform-gaps-design.md`.
+
+- S1: a run has a check state; an unchecked or failed run is merged or pushed only with an override.
+- S2: workers get the services their tests need (`xdevAi.squad.services`).
+- S3: the setup is checked before a plan is approved: dropped commands, a broken worker shell, no verify command, Review on Implement's account.
+- S4: verify and allowed commands per repository in a workspace with several folders.
+- S5: split `squad-chat.ts`, `squad-view.ts`, and `mcp.ts` with no behaviour change.
+- S6: find the broken worker shell on Windows and the `xdevAi.observe.url` error.
+
+Done on 2026-12-09, outside the roadmap: several folders in one workspace, and continuing a Remote SDLC Review after a restart (`docs/specs/2026-12-09-multi-root-design.md`).
+
+## Phase U: One place to look (proposed 2026-12-09)
+
+- U1: Overview is the home, ordered by attention, with a badge on the Squad view.
+- U2: comments on diff lines, sent to Implement as one batch.
+- U3: an OS notification when a step is blocked and VS Code is not focused.
+- U4: a first-run walkthrough and **xDev AI: Check Setup**.
+- U5: one language per surface.
+
+A request that is not on this page gets a line here, approved by the reviewer, before its spec.
+
 ## Phase 3: CI and merge gates
 
 - After Push & MR, follow the pipeline (`gh pr checks`, GitLab pipelines API). Show the status in Verify and Release.

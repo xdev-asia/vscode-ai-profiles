@@ -3,7 +3,8 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const {
-  allowsApproval, approvalTools, checkClaudeSettings, cliSupport, firstPrompt, launchArguments, mcpChanges, mcpChangeValue, reviewerPrompt, sessionName
+  allowsApproval, approvalTools, checkClaudeSettings, cliSupport, firstPrompt, launchArguments, mcpChanges, mcpChangeValue, readRemoteReviews,
+  resumeArguments, reviewerPrompt, sessionName
 } = require('../dist/remote-review.js');
 
 const help = (modes) => `Usage: claude [options] [command] [prompt]
@@ -107,6 +108,41 @@ test('the bypass lead skips prompts only for its own work and still asks the rev
   assert.deepEqual(args.slice(0, 4), ['--remote-control', 'SDLC · shop-api', '--permission-mode', 'bypassPermissions']);
   assert.equal(args[5], prompt);
   assert.ok(!args.includes('--dangerously-skip-permissions'));
+});
+
+test('a review starts under a session id and can read the other workspace folders', () => {
+  const id = '11111111-2222-4333-8444-555555555555';
+  const args = launchArguments('SDLC · shop-api', 'manual', 'shop-api', false, { sessionId: id, addDirs: ['/w/web', '/w/docs'] });
+  assert.deepEqual(args.slice(0, 10), ['--add-dir', '/w/web', '--add-dir', '/w/docs', '--session-id', id, '--remote-control', 'SDLC · shop-api', '--permission-mode', 'manual']);
+  assert.equal(args.at(-1), firstPrompt, 'the first prompt stays the only positional argument, after an option that takes one value');
+  assert.equal(args.at(-3), '--append-system-prompt');
+  assert.throws(() => launchArguments('n', 'manual', 'p', false, { sessionId: 'not-a-uuid' }), /session id/);
+});
+
+test('continuing a review resumes its conversation with Remote Control and sends no first prompt', () => {
+  const id = '11111111-2222-4333-8444-555555555555';
+  const args = resumeArguments('SDLC · shop-api', 'manual', 'shop-api', false, { sessionId: id, addDirs: ['/w/web'] });
+  assert.deepEqual(args.slice(0, 8), ['--add-dir', '/w/web', '--resume', id, '--remote-control', 'SDLC · shop-api', '--permission-mode', 'manual']);
+  assert.deepEqual(args.slice(8), ['--append-system-prompt', reviewerPrompt('shop-api')]);
+  assert.ok(!args.includes(firstPrompt));
+  assert.ok(!args.includes('--session-id'));
+  assert.equal(resumeArguments('n', 'bypassPermissions', 'p', true, { sessionId: id }).at(-1), reviewerPrompt('p', true));
+  assert.throws(() => resumeArguments('n', 'manual', 'p', false, { sessionId: '../x' }), /session id/);
+});
+
+test('remembered reviews are read strictly, newest last, and never more than five', () => {
+  const id = n => `11111111-2222-4333-8444-55555555555${n}`;
+  const cwd = process.platform === 'win32' ? 'C:\\w\\shop' : '/w/shop';
+  const good = { sessionId: id(1), profileId: 'claude:3092df73-81d7-4f75-a7d8-cdc3a68d2d04', cwd, bypass: true, name: 'SDLC · shop' };
+  assert.deepEqual(readRemoteReviews([good]), [good]);
+  assert.deepEqual(readRemoteReviews([{ ...good, bypass: 'yes' }])[0].bypass, false, 'only true is a bypass session');
+  assert.deepEqual(readRemoteReviews('x'), []);
+  assert.deepEqual(readRemoteReviews([
+    null, { ...good, sessionId: 'x' }, { ...good, profileId: 'codex:3092df73-81d7-4f75-a7d8-cdc3a68d2d04' }, { ...good, cwd: 'relative/path' },
+    { ...good, name: '' }, { ...good, name: 'a\nb' }, { ...good, name: 'x'.repeat(81) }, good, good
+  ]), [good], 'bad records and duplicates are dropped');
+  const many = Array.from({ length: 7 }, (_, n) => ({ ...good, sessionId: id(n) }));
+  assert.deepEqual(readRemoteReviews(many).map(record => record.sessionId), many.slice(-5).map(record => record.sessionId));
 });
 
 test('the bypass command is contributed next to the review command', () => {

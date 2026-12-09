@@ -1,15 +1,15 @@
 # Multi-root workspace design
 
-Status: parts 1 and 2 are built on `feat/spec-first-tasks` (not committed) after the reviewer said to go ahead on 2026-12-09. Parts 3 and 4 wait for the open questions.
+Status: built on `feat/spec-first-tasks` after the reviewer said to go ahead on 2026-12-09.
 
 | Part | State |
 | --- | --- |
-| 1. Repositories of every folder | Built. `npm test`: 333 pass, 1 skipped (as before). `node e2e/run.cjs commands`: pass. |
+| 1. Repositories of every folder | Built, with unit tests. |
 | 2. `.mcp.json` in the session's folder | Built for **Start Remote SDLC Review**. **Set up for this folder** still uses the first folder. |
-| 3. `--add-dir` for the remote session | Not built. Squad's own Lead already reads the other folders (`WorkerHost.otherFolders`). |
-| 4. Remember and continue a remote review | Not built. |
+| 3. `--add-dir` for the remote session | Built: always added, and the start dialog names the folders. |
+| 4. Remember and continue a remote review | Built: asks, never starts by itself. Checked by unit tests for the arguments and the stored records, and by the main e2e suite for the start under a session id. **Not checked: the restart itself, and what claude.ai shows for the continued session.** Both need a run by hand. |
 
-Known failure, not from this work: `node e2e/run.cjs` (main suite) fails two Remote SDLC Review steps (“The CLI starting did not happen in 20s”) with and without these changes, on VS Code 1.150.0.
+Found on the way and fixed: on Windows with a `claude.cmd` CLI the review did not start at all, because PowerShell reads the typographic apostrophe in the reviewer instructions as a quote (`src/powershell.ts`, `test/powershell.test.cjs`). This is what failed two steps of `node e2e/run.cjs` since fc66807.
 
 ## Goal
 
@@ -97,17 +97,17 @@ Stored in `workspaceState` under a new key `xdevAi.remoteReviews` (not in `xdevA
 
 ```ts
 interface RemoteReviewRecord {
-  id: string;         // terminal id, as XDEV_AI_TERMINAL_ID
+  sessionId: string;  // Claude Code session id, a UUID made at start
   profileId: string;  // terminalProfileId
-  cwd: string;        // folder URI
+  cwd: string;        // folder path on disk
   bypass: boolean;
   name: string;       // Remote Control session name
-  sessionId: string;  // Claude Code session id, a UUID made at start
 }
 ```
 
 - Start: `launchArguments()` adds `--session-id <sessionId>`. The record is saved when the terminal opens and removed when the user or the CLI ends it, with the same exit-reason rule as `src/ai-terminal.ts:643`.
-- Next start of VS Code: nothing opens by itself. A notification says “Remote SDLC review “<name>” was open. Continue it?” with **Continue** and **Forget**.
+- Next start of VS Code: nothing opens by itself. A notification says “Remote SDLC review “<name>” was open when VS Code closed. Continue it?” with **Continue** and **Forget**. **Start Remote SDLC Review** in the same folder also offers **Continue It** or **Start New**, for a person who dismissed the notification.
+- After an extension host restart the terminal is still open: it is found by its name and nothing is offered.
 - **Continue** runs the same checks as `start()`: workspace trust, sign-in state, `cliSupport`, `settingsProblems` (blocking allow rules stop it), and the MCP changes dialog. A bypass session shows the bypass warning dialog again. Then it launches with `--resume <sessionId> --remote-control <name> --permission-mode <mode> --append-system-prompt …` and **without** `firstPrompt`. When Claude Code saved no conversation for the id (`hasClaudeConversation`, `src/terminal-restore.ts:68`), it starts as a new session with `--session-id` and the first prompt.
 - `xdevAi.restoreTerminals` off: no record is kept.
 
@@ -122,9 +122,9 @@ Turned down: reopening automatically like ordinary terminals. A remote session c
 | `src/squad-env.ts` | `envFilesFor` takes the resolved path |
 | `src/squad-chat.ts` | callers of `host.folder()` that build a repository path |
 | `src/mcp.ts` | `folderFile`, `readFolderFile`, `configureFolder`, `setUpFolder`, `McpControl` |
-| `src/remote-review.ts` | `launchArguments` (`--add-dir`, `--session-id`), new `resumeArguments` |
+| `src/remote-review.ts` | `launchArguments` (`--add-dir`, `--session-id`), new `resumeArguments`, `RemoteReviewRecord`, `readRemoteReviews` |
 | `src/remote-review-command.ts` | `start`, new continue flow, record store |
-| `src/terminal-restore.ts` | new `RemoteReviewRecord`, `readRemoteReviews` |
+| `src/powershell.ts` | new `powershellQuote`, `powershellArguments`, used by `src/ai-terminal.ts` and `src/account-usage.ts` |
 | `README.md`, `CHANGELOG.md` | multi-root behaviour, under **Unreleased** |
 
 ## Acceptance checks
@@ -141,8 +141,7 @@ By hand, in a workspace with two folders: start a remote review in the second fo
 
 ## Open questions
 
-1. **Unverified:** does `claude --resume <id> --remote-control <name>` attach the resumed conversation to Remote Control, and does `--session-id` work together with `--remote-control`? This needs one manual run with the installed CLI before part 4 is planned. If not, part 4 can only start a new session in the same folder.
-2. `--add-dir` for the other folders: in a bypass session Lead could then edit files in every folder. Add them always, only without bypass, or ask in the start dialog?
-3. Continue after restart: ask with a notification (proposed), or open by itself for sessions that are not bypass?
-4. Order: parts 1 and 2 first as one pull request (they fix “another project in the workspace does not work”), then parts 3 and 4? Or part 4 first?
-5. Operations web: keep sending only the first folder as the project for now?
+1. **Unverified:** what claude.ai/code and the Claude app show after `claude --resume <id> --remote-control <name>`: the same session entry, or a second one with the same name. `claude --help` (2.1.340) lists `--resume`, `--session-id`, `--remote-control`, and `--add-dir`, and says nothing about their combination. One run by hand answers it.
+2. **Set up for this folder** on the MCP tab: ask for the folder in a workspace with several? Not built.
+3. Operations web: it still sends only the first folder as the project.
+4. A restart e2e for the continued review: the restart helper is a second extension and cannot answer xDev AI's dialogs, so this needs a test hook or stays a check by hand.

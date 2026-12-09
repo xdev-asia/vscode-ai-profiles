@@ -14,6 +14,7 @@ import {
 import { highestUse, planLabel, registerUsageStatus, type UsageStatus } from './usage-status';
 import type { AuditLog } from './audit';
 import { mcpControl } from './mcp-control';
+import { powershellArguments } from './powershell';
 import {
   claudeConversationFile, openTerminalsKey, readOpenTerminals, sessionArguments, terminalIdVariable, type OpenTerminal, type OpenTerminalInfo
 } from './terminal-restore';
@@ -379,8 +380,7 @@ ${record.cwd ?? ''}`;
     if (process.platform === 'win32' && extname(cli).toLowerCase() === '.cmd') {
       shellPath = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
       env.XDEV_AI_CLI_PATH = cli;
-      const argumentsLiteral = args.map(argument => `'${argument.replace(/'/g, "''")}'`).join(' ');
-      shellArgs = ['-NoLogo', '-NoProfile', '-Command', `& $env:XDEV_AI_CLI_PATH ${argumentsLiteral}; exit $LASTEXITCODE`];
+      shellArgs = ['-NoLogo', '-NoProfile', '-Command', `& $env:XDEV_AI_CLI_PATH ${powershellArguments(args)}; exit $LASTEXITCODE`];
     }
     if (provider === 'claude' && signIn && process.platform !== 'win32') {
       env.XDEV_AI_CLI_PATH = cli;

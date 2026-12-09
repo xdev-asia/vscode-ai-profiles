@@ -6,9 +6,13 @@
 
 - **Squad in a workspace with several folders.** A plan can name a repository of any workspace folder, not only of the first one. Repositories of the first folder keep their names; those of another folder are named after it (`tools`, `tools/api`), and Lead can read those folders to write its briefs. With several repositories in the workspace, a task that names none asks you to choose before the plan is approved.
 
+- **Continue a Remote SDLC Review after VS Code restarts.** A review that was open when VS Code closed is remembered. A notification offers **Continue** or **Forget**, and starting a review in the same folder offers **Continue It** or **Start New**. Continue runs every check again, shows the bypass warning again for a bypass session, and resumes the conversation with the lead. Nothing starts by itself.
+- **Remote SDLC Review across the workspace.** In a workspace with several folders, the session can work in the other folders too (`--add-dir`); the start dialog names them.
+
 ### Fixed
 
 - **Remote SDLC Review in another folder.** The review adds the xDev AI server to the `.mcp.json` of the folder you chose for the session. It was written to the first workspace folder.
+- **Remote SDLC Review on Windows with a `claude.cmd` CLI.** The session did not start: PowerShell reads the typographic apostrophe in the reviewer instructions as a quote, so the command line was cut. Every such character is now escaped, also for the quota check.
 
 ## 0.38.0 - 2026-12-09
 
