@@ -1,3 +1,4 @@
+import { hostname } from 'node:os';
 import { basename } from 'node:path';
 import * as vscode from 'vscode';
 import type { AuditLog } from './audit';
@@ -30,8 +31,12 @@ interface Consent {
   library: boolean;
 }
 const libraryKey = 'xdevAi.observe.library';
-/** How often the loop looks, which is also how often a working step's log is sent. */
-const loopMs = 5_000;
+/** How often the loop looks: a change in the runs or the workflow is sent on the next look. */
+const loopMs = 1_000;
+/** How often the log of a working step is sent. */
+const logMs = 2_000;
+/** How often a machine that waits to be allowed in the browser asks whether it was. */
+const allowMs = 1_500;
 const requestMs = 15_000;
 const libraryMs = 60_000;
 /** The most characters of artifact content in one request. */
@@ -72,6 +77,46 @@ async function request(link: Link, path: string, body?: unknown): Promise<{ stat
   return { status: response.status, data: data && typeof data === 'object' ? data : {} };
 }
 
+/** A request without a token, for a machine that is not let in yet. */
+async function ask(base: string, path: string, body: unknown): Promise<{ status: number; data: Record<string, unknown> }> {
+  const response = await fetch(`${base}${path}`, {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(requestMs), headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+  });
+  const data = await response.json().catch(() => ({})) as Record<string, unknown>;
+  return { status: response.status, data: data && typeof data === 'object' ? data : {} };
+}
+
+/**
+ * Signs this machine in through the browser: the operations web gives a code, the user signs in there and allows
+ * the machine that shows this code, and the web then hands the machine its token once. Returns nothing when the user cancels.
+ */
+async function browserToken(base: string): Promise<string | undefined> {
+  const started = await ask(base, '/api/connect', { label: hostname().slice(0, 40) });
+  const { code, secret } = started.data;
+  if (started.status !== 200 || started.data.service !== 'xdev-ops' || typeof code !== 'string' || !/^[A-Z0-9-]{4,20}$/.test(code) || typeof secret !== 'string') {
+    throw new Error(started.status === 429 ? 'The operations web has too many machines waiting to be let in. Try again in a few minutes.'
+      : `${base} did not answer as an xDev AI operations web that signs a machine in with the browser (status ${started.status}). Update that server, or paste a machine token.`);
+  }
+  const until = Date.now() + Math.min(600, Math.max(30, Number(started.data.expiresIn) || 600)) * 1000;
+  await vscode.env.openExternal(vscode.Uri.parse(`${base}/?connect=${encodeURIComponent(code)}`));
+  return vscode.window.withProgress({
+    location: vscode.ProgressLocation.Notification, cancellable: true,
+    title: `Operations web: sign in in the browser and allow the machine with code ${code}`
+  }, async (_progress, cancel) => {
+    while (Date.now() < until) {
+      await new Promise(done => setTimeout(done, allowMs));
+      if (cancel?.isCancellationRequested) return undefined;
+      // A request that fails on the way is asked again; an answer of the server ends the wait.
+      const answer = await ask(base, '/api/connect/poll', { secret }).catch(() => undefined);
+      if (!answer || answer.data.state === 'waiting') continue;
+      if (answer.data.state === 'refused') throw new Error('The request to connect this machine was refused on the operations web.');
+      if (answer.data.state === 'allowed' && typeof answer.data.token === 'string' && observeTokenPattern.test(answer.data.token)) return answer.data.token;
+      throw new Error('The request to connect ended before it was allowed. Run “xDev AI: Connect Operations Web” again.');
+    }
+    throw new Error('Nobody allowed this machine within ten minutes. Run “xDev AI: Connect Operations Web” again.');
+  });
+}
+
 const serverError = (answer: { status: number; data: Record<string, unknown> }) =>
   new Error(`The operations web answered ${answer.status}${typeof answer.data.error === 'string' ? `: ${answer.data.error.slice(0, 200)}` : ''}`);
 
@@ -107,6 +152,7 @@ export function registerObserve(context: vscode.ExtensionContext, squad: SquadCh
   let senderKey = '';
   let busy = false;
   let lastRound = 0;
+  let glanced = '';
   let lastResult: ObserveResult | undefined;
   let warned = false;
   let lastLibrary = 0;
@@ -323,11 +369,22 @@ export function registerObserve(context: vscode.ExtensionContext, squad: SquadCh
     return { result: lastResult, ...(synced ? { library: synced } : {}) };
   }
 
+  /** What a look compares, cheap to build: the state and use of every step, the workflow's stage, and a plan that waits. */
+  function glance(): string {
+    const { runs, busyRuns, workflow, plan } = squad.snapshot();
+    return JSON.stringify([
+      busyRuns, runs.map(run => [run.id, run.status, run.finished, run.steps.map(step => [step.status, step.attempts, step.costUsd, step.tokens, step.question])]),
+      workflow ? [workflow.id, workflow.approved.length, Boolean(workflow.draft), workflow.planId] : null, plan?.id
+    ]);
+  }
+
   async function loop(): Promise<void> {
     if (busy || !flag('enabled')) return;
-    // While a step works and its log is sent, every look sends; otherwise one round per interval.
+    // A change is sent at once. While a step works and its log is sent, a round every two seconds; otherwise one per interval.
+    const now = glance(), changed = now !== glanced, waited = Date.now() - lastRound;
     const watching = flag('activity') && squad.snapshot().busyRuns.length > 0;
-    if (!watching && Date.now() - lastRound < interval()) return;
+    if (!changed && !(watching && waited >= logMs) && waited < interval()) return;
+    glanced = now;
     busy = true;
     lastRound = Date.now();
     try {
@@ -351,6 +408,7 @@ export function registerObserve(context: vscode.ExtensionContext, squad: SquadCh
       sends: { liveLog: flag('activity'), stageDocuments: flag('documents'), library: flag('library') },
       ...(notAgreed().length ? { notAgreed: notAgreed(), note: 'These are turned on in the settings but were not agreed to on this computer, so they are not sent. The user runs “xDev AI: Connect Operations Web” to agree.' } : {}),
       intervalSeconds: interval() / 1000,
+      pace: `A change in a run or the workflow is sent within ${loopMs / 1000} second; the log of a working step every ${logMs / 1000} seconds; an unchanged picture every intervalSeconds.`,
       lastSentAt: sender?.lastSentAt ? new Date(sender.lastSentAt).toISOString() : undefined, lastResult, lastError: sender?.lastError,
       library: flag('library') ? { lastSyncAt: library ? new Date(library.time).toISOString() : undefined, summary: library?.summary || undefined, error: library?.error } : undefined
     };
@@ -375,7 +433,7 @@ export function registerObserve(context: vscode.ExtensionContext, squad: SquadCh
     if (!workspaceFolder()) throw new Error('Open a folder first: the operations web is sent a project.');
     const typed = await vscode.window.showInputBox({
       title: 'Connect Operations Web (1/2): address',
-      prompt: 'The address of your team’s operations web. An admin of that web issues a token for this machine.',
+      prompt: 'The address of your team’s operations web. You sign in there with your own account in the next step.',
       value: settings().get<string>('url', ''), placeHolder: 'https://ops.example.com', ignoreFocusOut: true,
       validateInput: value => {
         try {
@@ -390,14 +448,6 @@ export function registerObserve(context: vscode.ExtensionContext, squad: SquadCh
     const address = observeAddress(typed);
     const kept = savedLink(await context.secrets.get(secretKey));
     const reuse = kept?.base === address.base ? kept.token : undefined;
-    const token = await vscode.window.showInputBox({
-      title: 'Connect Operations Web (2/2): machine token',
-      prompt: reuse ? 'Paste a new token, or leave this empty to keep the token saved for this address.' : 'Paste the token the admin issued for this machine (it starts with xdo_). It stays in VS Code secret storage.',
-      password: true, ignoreFocusOut: true,
-      validateInput: value => (!value.trim() && reuse) || observeTokenPattern.test(value.trim()) ? undefined : 'Paste the machine token. It starts with xdo_.'
-    });
-    if (token === undefined) return;
-    const link: Link = { base: address.base, token: token.trim() || reuse! };
     if (address.insecure) {
       const anyway = 'Connect Without Encryption';
       const choice = await vscode.window.showWarningMessage(`${address.base} does not use HTTPS.`, {
@@ -405,6 +455,25 @@ export function registerObserve(context: vscode.ExtensionContext, squad: SquadCh
       }, anyway);
       if (choice !== anyway) return;
     }
+    const ways = [
+      { way: 'browser' as const, label: 'Sign in with the browser', detail: 'Opens the operations web. You sign in there and allow this machine; no token is typed.' },
+      ...(reuse ? [{ way: 'keep' as const, label: 'Keep the saved token', detail: 'This machine was let in at this address before.' }] : []),
+      { way: 'token' as const, label: 'Paste a machine token', detail: 'A token that an admin of the operations web issued for this machine.' }
+    ];
+    const how = await vscode.window.showQuickPick(ways, { title: 'Connect Operations Web (2/2): how this machine signs in', ignoreFocusOut: true });
+    if (!how) return;
+    let token = reuse;
+    if (how.way === 'browser') token = await browserToken(address.base);
+    else if (how.way === 'token') {
+      token = (await vscode.window.showInputBox({
+        title: 'Connect Operations Web: machine token',
+        prompt: 'Paste the token the admin issued for this machine (it starts with xdo_). It stays in VS Code secret storage.',
+        password: true, ignoreFocusOut: true,
+        validateInput: value => observeTokenPattern.test(value.trim()) ? undefined : 'Paste the machine token. It starts with xdo_.'
+      }))?.trim();
+    }
+    if (!token) return;
+    const link: Link = { base: address.base, token };
     const ping = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Checking the operations web…' }, () => request(link, '/api/ingest'));
     if (ping.status === 401) throw new Error('The operations web did not accept this token. Ask its admin for a new one.');
     if (ping.status !== 200 || ping.data.service !== 'xdev-ops') throw new Error(`${address.base} did not answer as an xDev AI operations web (status ${ping.status}).`);

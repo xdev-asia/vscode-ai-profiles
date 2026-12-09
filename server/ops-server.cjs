@@ -28,6 +28,10 @@ const minPassword = 10;
 const bodyLimit = { form: 64 * 1024, ingest: 2 * 1024 * 1024, library: 8 * 1024 * 1024 };
 /** Wrong passwords, setup codes and tokens allowed in a quarter of an hour, per user name and per address. */
 const throttle = { windowMs: 15 * 60_000, user: 5, address: 30 };
+/** A machine that asks to be let in waits this long for a person to allow it on the web. */
+const connect = { ms: 10 * 60_000, waiting: 200, perAddress: 20, perOwner: 30, alphabet: 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789' };
+/** Browsers that wait for changes: how many at once, and how often a silent line keeps a connection open. */
+const streaming = { all: 400, perUser: 8, beatMs: 20_000 };
 const files = {
   '/': ['index.html', 'text/html; charset=utf-8'], '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
   '/app.css': ['app.css', 'text/css; charset=utf-8'], '/icon.svg': ['icon.svg', 'image/svg+xml']
@@ -99,6 +103,10 @@ function createOps({
   /** Typed with the first admin account, so the first visitor of a new server cannot take it over. */
   let setupCode = users.size ? undefined : randomBytes(6).toString('hex').replace(/(.{4})(?=.)/g, '$1-');
   const dummySalt = randomBytes(16).toString('hex');
+  /** Machines that ask to be let in, by their code. In memory only: a restart ends the requests that wait. */
+  const requests = new Map();
+  /** Browsers that are told when something they may see changed. */
+  const streams = new Set();
 
   function saveUsers() {
     writeFileSync(`${usersFile}.tmp`, JSON.stringify({ users: [...users.values()], machines: [...machines.values()] }, null, 1), { mode: 0o600 });
@@ -230,12 +238,107 @@ function createOps({
     return { machine, owner };
   }
 
+  /** Gives a machine a token. The token is returned once: only its hash is kept. */
+  function issueMachine(label, owner) {
+    const token = `xdo_${randomBytes(32).toString('base64url')}`;
+    const machine = { id: randomBytes(6).toString('hex'), label, owner: owner.username, hash: sha256(token), created: now() };
+    machines.set(machine.id, machine);
+    byToken.set(machine.hash, machine);
+    saveUsers();
+    return { token, machine };
+  }
+
+  /** Tells the browsers that wait that a project changed. A browser hears only of projects its user may see. */
+  function announce(project, kind) {
+    for (const stream of streams) {
+      const user = users.get(stream.username);
+      if (!user || user.disabled || !sessions.has(stream.session)) {
+        streams.delete(stream);
+        stream.res.end();
+      } else if (store.scope(user).project(project)) stream.res.write(`data: ${JSON.stringify({ kind, project })}\n\n`);
+    }
+  }
+
+  /** Keeps a browser's request open and writes a line to it on every change (server-sent events). */
+  function events(req, res, user) {
+    if (streams.size >= streaming.all || [...streams].filter(stream => stream.username === user.username).length >= streaming.perUser) {
+      throw new HttpError(429, 'Quá nhiều trang đang mở. Trang này tự hỏi lại máy chủ theo chu kỳ.');
+    }
+    res.writeHead(200, { ...headers, 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
+    res.write('retry: 3000\n\n: connected\n\n');
+    const stream = { res, username: user.username, session: cookie(req) };
+    streams.add(stream);
+    req.on('close', () => streams.delete(stream));
+  }
+
+  function waitingRequest(code) {
+    for (const [key, request] of requests) if (now() - request.created > connect.ms) requests.delete(key);
+    return requests.get(plain(code, 20).toUpperCase());
+  }
+
+  /**
+   * A machine asks to be let in without a token typed by hand: it gets a code to show and a secret to ask with.
+   * A person who is signed in to the web allows the request by its code, and the machine then receives its token once.
+   */
+  async function connectMachine(req, res, path) {
+    if (req.method !== 'POST') throw new HttpError(405, 'Send the request with POST.');
+    const input = await readBody(req, bodyLimit.form);
+    if (path === '/api/connect') {
+      const from = `c:${address(req)}`;
+      waitingRequest('');
+      if (blocked(from) || requests.size >= connect.waiting) throw new HttpError(429, 'Too many machines are waiting to be let in. Try again in a few minutes.');
+      failed(from, connect.perAddress);
+      let code;
+      do {
+        code = [...randomBytes(8)].map(byte => connect.alphabet[byte & 31]).join('').replace(/^(.{4})/, '$1-');
+      } while (requests.has(code));
+      const secret = randomBytes(32).toString('base64url');
+      requests.set(code, { code, hash: sha256(secret), label: plain(input.label, 40) || 'VS Code', created: now(), state: 'waiting' });
+      return send(res, 200, { ok: true, service: 'xdev-ops', code, secret, expiresIn: connect.ms / 1000 });
+    }
+    waitingRequest('');
+    const hash = sha256(typeof input.secret === 'string' ? input.secret.slice(0, 100) : '');
+    const request = [...requests.values()].find(item => item.hash === hash);
+    if (!request) throw new HttpError(404, 'This request to connect ended. Start again in VS Code.');
+    if (request.state === 'waiting') return send(res, 200, { state: 'waiting' });
+    // The answer is given once: the token is not kept after the machine has it.
+    requests.delete(request.code);
+    return send(res, 200, request.state === 'allowed' ? { state: 'allowed', token: request.token, user: request.user, machine: request.label } : { state: 'refused' });
+  }
+
+  /** The signed-in person looks at a machine's request by the code VS Code shows, and allows or refuses it. */
+  async function answerMachine(req, res, url, user) {
+    if (user.role === 'Viewer') throw new HttpError(403, 'Vai trò Viewer chỉ xem, không kết nối máy. Nhờ Admin đổi vai trò.');
+    const byUser = `k:${user.username}`;
+    if (blocked(byUser)) throw new HttpError(429, 'Nhập sai mã quá nhiều lần. Thử lại sau ít phút.');
+    const input = req.method === 'POST' ? await readBody(req, bodyLimit.form) : { code: url.searchParams.get('code') };
+    const request = waitingRequest(input.code);
+    if (!request || request.state !== 'waiting') {
+      failed(byUser, throttle.address);
+      throw new HttpError(404, 'Không có yêu cầu kết nối nào với mã này, hoặc mã đã hết hạn. Chạy lại “Connect Operations Web” trong VS Code.');
+    }
+    if (req.method === 'GET') return send(res, 200, { code: request.code, label: request.label, created: request.created });
+    if (input.allow !== true) {
+      request.state = 'refused';
+      return send(res, 200, { ok: true });
+    }
+    if ([...machines.values()].filter(machine => machine.owner === user.username).length >= connect.perOwner) {
+      throw new HttpError(400, `Bạn đã có ${connect.perOwner} máy. Nhờ Admin thu hồi máy không còn dùng.`);
+    }
+    const { token, machine } = issueMachine(request.label, user);
+    Object.assign(request, { state: 'allowed', token, user: user.name });
+    log(`machine ${machine.label} (${machine.id}) connected by ${user.username}`);
+    return send(res, 200, { ok: true, machine: { id: machine.id, label: machine.label } });
+  }
+
   async function ingest(req, res) {
     const { machine, owner } = machineOf(req);
     if (req.method === 'GET') return send(res, 200, { ok: true, service: 'xdev-ops', user: owner.name, machine: machine.label });
     if (req.method !== 'POST') throw new HttpError(405, 'Send the data with POST.');
     const payload = readPayload(await readBody(req, bodyLimit.ingest), now());
-    return send(res, 200, { ok: true, ...store.ingest({ id: machine.id, owner: machine.owner }, payload) });
+    const kept = store.ingest({ id: machine.id, owner: machine.owner }, payload);
+    announce(payload.project.id, 'state');
+    return send(res, 200, { ok: true, ...kept });
   }
 
   /** The library as machines use it: read a project's shelf, read one document, or send changes. */
@@ -246,7 +349,9 @@ function createOps({
       if (input.v !== 1) throw new HttpError(400, 'This server reads library changes of version 1. Update xDev AI or the server.');
       if (!project || typeof project !== 'object' || !projectPattern.test(project.id)) throw new HttpError(400, 'The request names no project.');
       store.touchProject(project.id, plain(project.name, 80) || project.id, owner.username);
-      return send(res, 200, { ok: true, ...library.apply(project.id, owner.name, input) });
+      const applied = library.apply(project.id, owner.name, input);
+      announce(project.id, 'library');
+      return send(res, 200, { ok: true, ...applied });
     }
     const project = url.searchParams.get('project') ?? '';
     if (req.method !== 'GET' || !projectPattern.test(project)) throw new HttpError(400, 'Name the project.');
@@ -301,12 +406,7 @@ function createOps({
       const input = await readBody(req, bodyLimit.form), label = plain(input.label, 40), owner = users.get(plain(input.owner, 40));
       if (!label) throw new HttpError(400, 'Đặt tên cho máy.');
       if (!owner) throw new HttpError(400, 'Chọn chủ máy.');
-      const token = `xdo_${randomBytes(32).toString('base64url')}`;
-      const machine = { id: randomBytes(6).toString('hex'), label, owner: owner.username, hash: sha256(token), created: now() };
-      machines.set(machine.id, machine);
-      byToken.set(machine.hash, machine);
-      saveUsers();
-      // The token is shown once: only its hash is kept.
+      const { token, machine } = issueMachine(label, owner);
       return send(res, 200, { token, machine: { id: machine.id, label, owner: owner.username } });
     }
     if (kind === 'machines' && id && req.method === 'DELETE') {
@@ -325,6 +425,7 @@ function createOps({
     const path = url.pathname, route = `${req.method} ${path}`;
     if (path === '/api/ingest') return ingest(req, res);
     if (path === '/api/machine/library' || path === '/api/machine/artifact') return machineLibrary(req, res, url);
+    if (path === '/api/connect' || path === '/api/connect/poll') return connectMachine(req, res, path);
     if (req.method !== 'GET') ownPage(req);
     if (route === 'GET /api/session') {
       const user = sessionOf(req);
@@ -374,6 +475,8 @@ function createOps({
     }
     const user = sessionOf(req);
     if (!user) throw new HttpError(401, 'Hãy đăng nhập.');
+    if (route === 'GET /api/events') return events(req, res, user);
+    if (route === 'GET /api/connect/request' || route === 'POST /api/connect/answer') return answerMachine(req, res, url, user);
     if (route === 'GET /api/state') {
       const state = store.state(user, directory());
       state.storage.library = library.totals();
@@ -451,11 +554,26 @@ function createOps({
 
   const pruning = setInterval(() => store.prune(), 6 * 3_600_000);
   pruning.unref?.();
+  // A line that says nothing, so a proxy does not close a quiet connection; a browser whose session ended is let go.
+  const beating = setInterval(() => {
+    for (const stream of streams) {
+      const user = users.get(stream.username);
+      if (user && !user.disabled && sessions.has(stream.session)) stream.res.write(': beat\n\n');
+      else {
+        streams.delete(stream);
+        stream.res.end();
+      }
+    }
+  }, streaming.beatMs);
+  beating.unref?.();
   return {
     handle, store, library, createUser, resetPassword,
     setupCode: () => setupCode,
     close() {
       clearInterval(pruning);
+      clearInterval(beating);
+      for (const stream of streams) stream.res.end();
+      streams.clear();
       store.close();
     }
   };

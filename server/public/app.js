@@ -56,7 +56,7 @@ function adopt(state) {
   PROJECT = new Map(S.projects.map(project => [project.id, project.name]));
   const today = utcDay(S.today);
   for (const row of S.daily) {
-    row.d = Math.round((today - utcDay(row.day)) / 86400000);
+    row.d = Math.round((today - utcDay(row.day)) / 86400000); row.a ??= [];
     row.cost = { Implement: 0, Review: 0, Tests: 0 }; row.tokens = 0; row.steps = 0;
     for (const [role, , , cost, tokens, steps] of row.g) { row.cost[role] = (row.cost[role] ?? 0) + cost; row.tokens += tokens; row.steps += steps; }
   }
@@ -89,6 +89,18 @@ function total(from, to) {
     }
   }
   return sum;
+}
+/* What each AI account was used for in the period: one row per person and account, the most tokens first. */
+function byAccount(from, to) {
+  const map = new Map();
+  for (const row of S.daily) {
+    if (row.d < from || row.d >= to || !pass(row.p, row.m)) continue;
+    for (const [name, cost, tokens, steps] of row.a) {
+      const key = `${row.m}\n${name}`, sum = map.get(key) ?? { name, m: row.m, cost: 0, tokens: 0, steps: 0 };
+      sum.cost += cost; sum.tokens += tokens; sum.steps += steps; map.set(key, sum);
+    }
+  }
+  return [...map.values()].sort((a, b) => b.tokens - a.tokens || b.cost - a.cost);
 }
 const STATE = {
   working: ['Đang chạy', 'info', '▸'], running: ['Đang chạy', 'info', '▸'], blocked: ['Chờ trả lời', 'warn', '?'], failed: ['Lỗi', 'crit', '✕'], waiting: ['Chờ lượt', 'idle', '·'],
@@ -271,14 +283,14 @@ const VIEWS = {
     const members = S.members.filter(member => (F.member === 'all' || F.member === member.id) && (F.project === 'all' || member.projects.includes(F.project)));
     const hstat = (count, kind, glyph, label) => el('div', { class: 'hstat' }, el('b', { text: String(count) }), el('span', { class: 'st' }, icon(kind, glyph), label));
     const tally = (kind, glyph, count, label) => el('span', { title: label, 'aria-label': `${count} ${label}` }, icon(kind, glyph), String(count));
-    const waiting = flows.filter(flow => flow.draft || flow.planWaiting).length;
+    const waiting = flows.filter(flow => flow.draft || flow.planWaiting).length, spent = byAccount(0, F.range);
     return [
       el('section', { class: 'hero night', 'aria-label': 'Tình hình hiện tại' },
         el('div', { class: 'hero-top' },
           el('div', {},
             el('p', { class: 'eyebrow' }, el('span', { class: 'pulse' }), `Trực tiếp · ${F.project !== 'all' ? projectOf(F.project) : 'mọi dự án được xem'} · ${F.member === 'all' ? 'cả nhóm' : nameOf(F.member)}`),
             el('h2', {}, el('span', { class: 'grad', text: String(active.length) }), ' run đang mở, ', el('span', { class: 'grad', text: String(todo.length) }), ' việc chờ người.'),
-            el('p', { class: 'sub', text: `${flows.length} workflow đang đi qua sáu giai đoạn SDLC. Chi phí ${F.range} ngày: ${usd(now.cost)}.` })),
+            el('p', { class: 'sub', text: `${flows.length} workflow đang đi qua sáu giai đoạn SDLC. ${F.range} ngày: ${usd(now.cost)} · ${compact(now.tokens)} token.` })),
           el('div', { class: 'hero-stats' }, hstat(active.filter(run => run.state === 'working').length, 'info', '▸', 'Đang chạy'), hstat(active.filter(run => run.state === 'blocked').length, 'warn', '?', 'Chờ trả lời'),
             hstat(active.filter(run => run.state === 'failed').length, 'crit', '✕', 'Lỗi'), hstat(waiting, 'info', '!', 'Nháp chờ duyệt'))),
         el('div', { class: 'flow-wrap' }, el('div', { class: 'flow' }, STAGES.map((name, index) => {
@@ -289,8 +301,9 @@ const VIEWS = {
               el('span', { class: 'sub', text: `${flow.issue ? flow.issue + ' · ' : ''}${where(flow)}` }), (flow.draft || flow.planWaiting) && el('span', { class: 'st' }, icon('info', '!'), 'Chờ duyệt')))));
         })))),
       !S.machines.some(machine => machine.last) && card('', 'Chưa có máy nào gửi dữ liệu', null, el('p', { class: 'sub', text: user.role === 'Admin'
-        ? 'Vào Quản trị, cấp token cho một máy. Trên máy đó, trong VS Code chạy lệnh “xDev AI: Connect Operations Web” rồi dán địa chỉ trang này và token.'
-        : 'Nhờ Admin cấp token cho máy của bạn. Trong VS Code chạy lệnh “xDev AI: Connect Operations Web” rồi dán địa chỉ trang này và token.' })),
+        ? 'Trong VS Code chạy lệnh “xDev AI: Connect Operations Web”, nhập địa chỉ trang này rồi chọn đăng nhập bằng trình duyệt. Hoặc vào Quản trị, cấp token cho một máy và dán token đó.'
+        : user.role === 'Viewer' ? 'Vai trò Viewer chỉ xem. Thành viên khác kết nối máy của họ bằng lệnh “xDev AI: Connect Operations Web” trong VS Code.'
+          : 'Trong VS Code chạy lệnh “xDev AI: Connect Operations Web”, nhập địa chỉ trang này rồi chọn đăng nhập bằng trình duyệt.' })),
       el('div', { class: 'tiles' },
         tile('Run hoàn tất', String(now.runs), now.runs, before.runs, true, series('runs')),
         tile('Chi phí', usd(now.cost), now.cost, before.cost, false, series('cost')),
@@ -314,8 +327,8 @@ const VIEWS = {
           el('span', {}, el('span', { class: 'tally' }, tally('info', '▸', working, 'đang chạy'), tally('warn', '?', asks, 'chờ người'), tally('good', '✓', mine.filter(run => run.state === 'done').length, 'xong')),
             el('span', { class: 's num', text: last > 1440 ? `Im lặng ${ago(last)}` : ago(last) })));
       })) : nothing('Chưa có thành viên nào gửi dữ liệu.')),
-      card('c4', 'Quota tài khoản AI', null, (list => list.length ? el('div', { class: 'meters' }, list.map(account => el('div', { class: 'mrow' },
-        el('div', { class: 'head' }, el('span', {}, el('b', { text: account.name }), el('span', { class: 'sub', text: ` · ${[account.plan, nameOf(account.m)].filter(Boolean).join(' · ')}` })),
+      card('c4', 'Quota tài khoản AI', el('span', { class: 'sub', text: `Token trong ${F.range} ngày` }), (list => list.length ? el('div', { class: 'meters' }, list.map(account => el('div', { class: 'mrow' },
+        el('div', { class: 'head' }, el('span', {}, el('b', { text: account.name }), el('span', { class: 'sub', text: ` · ${[account.plan, nameOf(account.m), (used => used ? `${compact(used.tokens)} token` : '')(spent.find(item => item.m === account.m && item.name === account.name))].filter(Boolean).join(' · ')}` })),
           account.state === 'signIn' ? el('span', { class: 'st' }, icon('serious', '!'), 'Cần đăng nhập') : account.state === 'nearLimit' ? el('span', { class: 'st' }, icon('warn', '!'), 'Gần giới hạn') : account.state === 'disabled' ? el('span', { class: 'st' }, icon('idle', '·'), 'Đang tắt') : null),
         account.windows.length ? account.windows.map(window => el('div', { class: 'mpair' }, window.label, meter(window.used, `${account.name}, cửa sổ ${window.label}`), el('span', { class: 'num', text: window.used + '%' })))
           : el('span', { class: 's', text: account.state === 'signIn' ? 'Chưa đọc được quota.' : 'Chưa có số liệu quota.' })))) : nothing('Chưa có tài khoản nào.'))(S.accounts.filter(account => F.member === 'all' || F.member === account.m))),
@@ -326,7 +339,7 @@ const VIEWS = {
     const active = S.runs.filter(run => open(run) && pass(run.p, run.m)), working = active.filter(run => run.state === 'working'), rest = active.filter(run => run.state !== 'working');
     const count = state => active.filter(run => run.state === state).length;
     return [
-      el('div', { class: 'tiles' }, stat('Đang chạy', String(working.length), 'Cập nhật vài giây một lần'), stat('Chờ trả lời', String(count('blocked')), 'Worker đang hỏi'), stat('Lỗi', String(count('failed')), 'Bước dừng vì lỗi'),
+      el('div', { class: 'tiles' }, stat('Đang chạy', String(working.length), linked() ? 'Hiện ngay khi máy gửi' : 'Cập nhật vài giây một lần'), stat('Chờ trả lời', String(count('blocked')), 'Worker đang hỏi'), stat('Lỗi', String(count('failed')), 'Bước dừng vì lỗi'),
         stat('Chờ lượt', String(count('waiting') + count('terminal')), 'Chưa ai bấm chạy bước kế')),
       working.length ? working.map(watchCard) : card('', 'Đang chạy', null, nothing('Không có task nào đang chạy lúc này.')),
       card('', `Đang chờ · ${rest.length}`, el('span', { class: 'sub', text: 'Bấm vào một run để xem log đã lưu' }), runCards(rest, 'Không có run nào đang chờ.'))
@@ -342,11 +355,18 @@ const VIEWS = {
     const now = total(0, F.range), before = total(F.range, F.range * 2), per = (key, label) => { const map = new Map();
       for (const row of S.daily) if (row.d < F.range && pass(row.p, row.m)) map.set(row[key], (map.get(row[key]) || 0) + ROLES.reduce((sum, role) => sum + row.cost[role], 0));
       return [...map].map(([id, value]) => ({ label: label(id), value })).filter(row => row.value > 0).sort((a, b) => b.value - a.value); };
-    const top = groups(now);
+    const top = groups(now), accounts = byAccount(0, F.range), counted = accounts.reduce((sum, row) => ({ cost: sum.cost + row.cost, tokens: sum.tokens + row.tokens, steps: sum.steps + row.steps }), { cost: 0, tokens: 0, steps: 0 });
+    const share = row => now.tokens > 0 ? Math.round(row.tokens / now.tokens * 100) + '%' : '–';
     return [
-      el('div', { class: 'tiles' }, tile('Chi phí', usd(now.cost), now.cost, before.cost, false), tile('Token', compact(now.tokens), now.tokens, before.tokens, false),
+      el('div', { class: 'tiles' }, tile('Chi phí', usd(now.cost), now.cost, before.cost, false), tile('Tổng token', compact(now.tokens), now.tokens, before.tokens, false),
         tile('Chi phí mỗi run', now.runs ? usd(now.cost / now.runs) : 'Chưa có', now.runs ? now.cost / now.runs : 0, before.runs ? before.cost / before.runs : 0, false), tile('Bước đã chạy', String(now.steps), now.steps, before.steps, true)),
       costCard(''),
+      card('', `Token theo tài khoản AI · ${F.range} ngày`, el('span', { class: 'sub', text: `Tổng ${compact(now.tokens)} token · ${Math.round(now.tokens).toLocaleString('en-US')}` }),
+        table([['Tài khoản'], ['Thành viên'], ['Bước', true], ['Token', true], ['Tỉ lệ', true], ['Chi phí', true]], [
+          ...accounts.map(row => ({ cells: [el('b', { text: row.name }), nameOf(row.m), String(row.steps), el('span', { title: Math.round(row.tokens).toLocaleString('en-US'), text: compact(row.tokens) }), share(row), usd(row.cost)] })),
+          ...(accounts.length > 1 ? [{ cells: [el('b', { text: 'Tổng các tài khoản' }), '', String(counted.steps), compact(counted.tokens), share(counted), usd(counted.cost)] }] : [])
+        ], 'Chưa có số liệu theo tài khoản. Máy gửi tên tài khoản của từng bước từ bản xDev AI có tính năng này; bạn thấy tài khoản của những người bạn được xem.'),
+        accounts.length > 0 && now.tokens - counted.tokens > 0.5 && el('p', { class: 'sub', style: 'font-size:12px', text: `${compact(now.tokens - counted.tokens)} token còn lại thuộc các bước không ghi tài khoản, hoặc tài khoản của người bạn không được xem.` })),
       card('c6', 'Theo thành viên', null, rank(per('m', nameOf))), card('c6', 'Theo dự án', null, rank(per('p', projectOf))),
       card('', 'Theo role, model và effort', null, table([['Role · model · effort'], [top.unit === usd ? 'Chi phí' : 'Token', true], ['Tỉ lệ', true]], top.rows.map(row => ({ cells: [row.label, top.unit(row.value), Math.round(row.value / top.whole * 100) + '%'] }))))
     ];
@@ -449,9 +469,11 @@ function openRun(run) {
     el('p', { class: 'note', text: 'Web chỉ hiển thị. Trả lời câu hỏi, duyệt, merge và deploy làm trên máy của chủ run, trong VS Code hoặc qua MCP.' }));
   shown = { key: run.key, facts };
   if (!hasLog) return;
-  let next = 0, busy = false;
+  let next = 0, busy = false, again = false;
   const load = async () => {
-    if (busy || shown?.key !== run.key) return;
+    if (shown?.key !== run.key) return;
+    // Asked again while a request is out: one more request follows it, so no line waits for the next round.
+    if (busy) return void (again = true);
     busy = true;
     try {
       const { data } = await api(`/api/log?run=${encodeURIComponent(run.key)}&after=${next}`), bottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
@@ -464,10 +486,41 @@ function openRun(run) {
       state.textContent = error.message;
     } finally {
       busy = false;
+      if (again) { again = false; void load(); }
     }
   };
+  shown.load = load;
   void load();
   logTimer = setInterval(load, 3000);
+}
+/* VS Code mở trang này với ?connect=MÃ: người đã đăng nhập cho phép máy đó gửi dữ liệu dưới tên mình. */
+async function connectRequest() {
+  const code = new URLSearchParams(location.search).get('connect');
+  if (!code) return;
+  history.replaceState(null, '', location.pathname);
+  const message = el('p', { class: 'msg', role: 'alert' });
+  let request;
+  try {
+    request = (await api(`/api/connect/request?code=${encodeURIComponent(code)}`)).data;
+  } catch (error) {
+    return showDrawer(false, drawerHead('Kết nối máy', 'Yêu cầu từ VS Code'), el('p', { class: 'note bad', text: error.message }));
+  }
+  const answer = allow => async () => {
+    message.textContent = '';
+    try {
+      await api('/api/connect/answer', { code: request.code, allow });
+      showDrawer(false, drawerHead(allow ? 'Đã cho phép máy này' : 'Đã từ chối', request.label), el('p', { class: 'note', text: allow
+        ? 'Quay lại VS Code để chọn dữ liệu sẽ gửi. Máy này gửi dưới tên bạn; Admin thu hồi được trong Quản trị.' : 'Máy này không nhận được token.' }));
+      if (allow && user.role === 'Admin') void reloadAdmin().catch(() => undefined);
+    } catch (error) {
+      message.textContent = error.message;
+    }
+  };
+  showDrawer(false, drawerHead('Cho phép máy này kết nối?', `Yêu cầu từ VS Code · ${ago(mins(request.created))}`),
+    el('dl', { class: 'kv' }, el('dt', { text: 'Máy' }), el('dd', {}, el('code', { text: request.label })), el('dt', { text: 'Mã' }), el('dd', {}, el('b', { id: 'connect-code', text: request.code })),
+      el('dt', { text: 'Gửi dưới tên' }), el('dd', { text: `${user.name} (${user.username})` })),
+    el('p', { class: 'note ask', text: 'Chỉ cho phép khi chính bạn vừa chạy “Connect Operations Web” trong VS Code và mã ở đây trùng với mã VS Code đang hiện. Máy được cho phép sẽ gửi dữ liệu dưới tên bạn và đọc được thư viện của nhóm.' }),
+    el('div', { style: 'display:flex;gap:8px' }, el('button', { class: 'btn primary', type: 'button', id: 'connect-allow', text: 'Cho phép', onclick: answer(true) }), el('button', { class: 'btn', type: 'button', text: 'Từ chối', onclick: answer(false) })), message);
 }
 function openText(title, sub, text) {
   showDrawer(true, drawerHead(title, sub), el('pre', { class: 'doc', tabindex: 0, text }));
@@ -608,7 +661,32 @@ async function loadLibrary(force) {
     if (view === 'library') render();
   } catch { /* Shown as still loading; the next round tries again. */ }
 }
+/* Máy chủ báo ngay khi có thay đổi (server-sent events). Không có đường báo này thì trang tự hỏi lại theo chu kỳ như trước. */
+let stream = null, streamTried = 0, wake = 0;
+const linked = () => stream?.readyState === 1;
+function soon() {
+  if (wake) return;
+  // Nhiều thay đổi dồn dập chỉ thành một lần hỏi lại.
+  wake = setTimeout(() => {
+    wake = 0;
+    if (!user) return;
+    refresh().catch(() => undefined);
+    void shown?.load?.();
+    if (view === 'library') void loadLibrary(true);
+  }, Math.max(0, 400 - (Date.now() - lastPoll)));
+}
+function listen() {
+  if (stream || typeof EventSource !== 'function') return;
+  streamTried = Date.now();
+  stream = new EventSource('/api/events');
+  stream.onopen = () => { if (view === 'monitor') render(); };
+  stream.onmessage = soon;
+  // Trình duyệt tự nối lại khi rớt mạng; máy chủ từ chối hẳn thì đường này đóng và trang quay về hỏi theo chu kỳ.
+  stream.onerror = () => { if (stream?.readyState === 2) stream = null; };
+}
+function unlisten() { stream?.close(); stream = null; clearTimeout(wake); wake = 0; }
 function signedOut() {
+  unlisten();
   user = undefined; S = EMPTY; stateText = ''; LIB = ADMIN = null;
   closeDrawer();
   $('#app').hidden = true;
@@ -628,6 +706,8 @@ async function enter(account) {
   $('#login').hidden = true; $('#app').hidden = false;
   const wanted = new URLSearchParams(location.search).get('view');
   if (wanted && VIEWS[wanted] && (wanted !== 'admin' || user.role === 'Admin')) go(wanted); else go('overview');
+  listen();
+  void connectRequest();
 }
 function signIn(formId, messageId, path, read) {
   $(formId).addEventListener('submit', async event => {
@@ -662,8 +742,11 @@ setInterval(() => {
   const now = new Date(), stale = Date.now() - lastOk > 30000;
   $('#clock').textContent = stale ? 'Mất kết nối với máy chủ' : `Trực tiếp · ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
   $('#live').classList.toggle('offline', stale);
+  $('#live').title = linked() ? 'Máy chủ báo ngay khi có thay đổi' : 'Trang tự hỏi lại máy chủ theo chu kỳ';
+  if (!stream && Date.now() - streamTried > 30000) listen();
   if (document.hidden) return;
-  if (Date.now() - lastPoll >= (view === 'monitor' || shown ? 3000 : 10000)) refresh().catch(() => undefined);
+  // Khi máy chủ đang báo thay đổi, hỏi theo chu kỳ chỉ còn để phòng một tin bị lỡ.
+  if (Date.now() - lastPoll >= (linked() ? 30000 : view === 'monitor' || shown ? 3000 : 10000)) refresh().catch(() => undefined);
   if (view === 'library') void loadLibrary();
 }, 1000);
 const query = new URLSearchParams(location.search);

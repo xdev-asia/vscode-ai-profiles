@@ -65,7 +65,9 @@ function readPayload(body, now = Date.now()) {
         // Lead plans and does not run steps; a role this server does not know is counted with Implement.
         role: oneOf(step.role, ROLES, 'Implement'), model: line(step.model, 40) || 'default', effort: line(step.effort, 20) || 'default',
         status: oneOf(step.status, STEP_STATES, 'pending'), tries: count(step.attempts, 999),
-        cost: amount(step.costUsd, 1e6), tokens: amount(step.tokens), ms: amount(step.ms, 1e10)
+        cost: amount(step.costUsd, 1e6), tokens: amount(step.tokens), ms: amount(step.ms, 1e10),
+        // The AI account the step ran on, as the machine names it; older versions of xDev AI send none.
+        account: line(step.account, 80) || undefined
       }));
       const status = oneOf(run.status, RUN_STATUS, 'active');
       const verify = run.verify && typeof run.verify === 'object' && moment(run.verify.at)
@@ -115,6 +117,18 @@ function groupTotals(steps) {
   return groups;
 }
 
+/** What the steps of a run used on each AI account. A step that names no account is left out. */
+function accountTotals(steps) {
+  const accounts = new Map();
+  for (const step of steps) {
+    if (!step.account || (!step.tries && !step.cost && !step.tokens && !step.ms)) continue;
+    const sum = accounts.get(step.account) ?? { cost: 0, tokens: 0, steps: 0 };
+    sum.cost += step.cost; sum.tokens += step.tokens; sum.steps += 1;
+    accounts.set(step.account, sum);
+  }
+  return accounts;
+}
+
 class Store {
   constructor(dir, { now = Date.now, keepEventsDays = 730, keepAuditDays = 1095, keepLogDays = 90 } = {}) {
     this.dir = dir;
@@ -151,7 +165,7 @@ class Store {
     for (const workflow of saved.workflows ?? []) this.workflows.set(`${workflow.p}/${workflow.m}/${workflow.id}`, workflow);
     for (const [id, value] of saved.accounts ?? []) this.accounts.set(id, value);
     for (const [id, value] of saved.machines ?? []) this.machines.set(id, value);
-    for (const row of saved.daily ?? []) this.daily.set(`${row.day}|${row.p}|${row.m}`, { ...row, groups: new Map(row.groups) });
+    for (const row of saved.daily ?? []) this.daily.set(`${row.day}|${row.p}|${row.m}`, { ...row, groups: new Map(row.groups), acct: new Map(row.acct ?? []) });
     this.audit = saved.audit ?? [];
     for (const entry of this.audit) this.auditKeys.add(`${entry.machine}|${entry.t}|${entry.source}|${entry.action}`);
   }
@@ -172,7 +186,7 @@ class Store {
     const data = JSON.stringify({
       v: 1, projects: [...this.projects.values()], runs: [...this.runs.values()], workflows: [...this.workflows.values()],
       accounts: [...this.accounts], machines: [...this.machines],
-      daily: [...this.daily.values()].map(row => ({ ...row, groups: [...row.groups] })), audit: this.audit
+      daily: [...this.daily.values()].map(row => ({ ...row, groups: [...row.groups], acct: [...row.acct] })), audit: this.audit
     });
     writeFileSync(`${this.file}.tmp`, data, { mode: 0o600 });
     renameSync(`${this.file}.tmp`, this.file);
@@ -181,7 +195,7 @@ class Store {
   day(day, p, m) {
     const key = `${day}|${p}|${m}`;
     let row = this.daily.get(key);
-    if (!row) this.daily.set(key, row = { day, p, m, runs: 0, leadMs: 0, done: 0, first: 0, groups: new Map() });
+    if (!row) this.daily.set(key, row = { day, p, m, runs: 0, leadMs: 0, done: 0, first: 0, groups: new Map(), acct: new Map() });
     return row;
   }
 
@@ -258,8 +272,15 @@ class Store {
         for (const field of ['cost', 'tokens', 'steps', 'ms']) sum[field] += Math.max(0, total[field] - prev[field]);
         row.groups.set(group, sum);
       }
+      // The same per AI account. A run kept before accounts were counted starts from what it has now, so its past is not counted as today's.
+      const used = accountTotals(run.steps), usedBefore = new Map(old ? old.acct ?? [...used] : []);
+      for (const [account, total] of used) {
+        const prev = usedBefore.get(account) ?? { cost: 0, tokens: 0, steps: 0 }, sum = row.acct.get(account) ?? { cost: 0, tokens: 0, steps: 0 };
+        for (const field of ['cost', 'tokens', 'steps']) sum[field] += Math.max(0, total[field] - prev[field]);
+        row.acct.set(account, sum);
+      }
       const record = {
-        ...run, p, m, machine: machine.id, groups: [...totals], counted: old?.counted === true, updated: now, finished: run.finished ?? old?.finished,
+        ...run, p, m, machine: machine.id, groups: [...totals], acct: [...used], counted: old?.counted === true, updated: now, finished: run.finished ?? old?.finished,
         log: old?.log, live: old?.live,
         // When the run came to the state it is in, so the page can say how long something has waited.
         changed: old && old.state === run.state && old.at === run.at ? old.changed : now,
@@ -398,10 +419,12 @@ class Store {
         id: owner, name: names.get(owner) ?? owner, projects: projects.filter(project => project.members.includes(owner)).map(project => project.id), last: lastOf(owner)
       })).sort((a, b) => a.name.localeCompare(b.name)),
       runs: [...this.runs.values()].filter(run => scope.project(run.p)).sort((a, b) => b.time - a.time).slice(0, limits.served.runs)
-        .map(({ groups, counted, machine, gone, log, live, ...run }) => {
+        .map(({ groups, acct, counted, machine, gone, log, live, ...run }) => {
           const key = `${run.p}/${run.m}/${run.id}`, working = run.state === 'working' && live && details;
           return {
             ...run, key, machine: label(machine), stale: run.status === 'active' && now - seen(machine) > staleMs, lines: details ? log?.seq ?? 0 : 0,
+            // Which account a step ran on is shown to those who may see that person's accounts.
+            steps: scope.machineOf(run.m) ? run.steps : run.steps.map(({ account, ...step }) => step),
             // The wall shows the end of a working step's log; the whole log is asked for by itself.
             live: working ? { ...live, tail: this.logLines(key).slice(-limits.logTail) } : undefined
           };
@@ -410,8 +433,11 @@ class Store {
         .map(({ machine, docs, ...workflow }) => ({ ...workflow, key: `${workflow.p}/${workflow.m}/${workflow.id}`, docs: docs.map(({ name, size, time }) => ({ name, size, time })) })),
       accounts: [...this.accounts].filter(([, value]) => scope.machineOf(value.m)).flatMap(([id, value]) => value.list.map(account => ({ ...account, m: value.m, machine: label(id), at: value.at }))),
       audit: this.audit.filter(entry => scope.machineOf(entry.m)).slice(-limits.served.audit).reverse().map(({ machine, ...entry }) => ({ ...entry, machine: label(machine) })),
-      daily: [...this.daily.values()].filter(row => row.day >= firstDay && scope.project(row.p)).map(({ groups, ...row }) => ({
-        ...row, g: [...groups].map(([key, total]) => [...key.split('\n'), Number(total.cost.toFixed(4)), Math.round(total.tokens), total.steps])
+      daily: [...this.daily.values()].filter(row => row.day >= firstDay && scope.project(row.p)).map(({ groups, acct, ...row }) => ({
+        ...row, g: [...groups].map(([key, total]) => [...key.split('\n'), Number(total.cost.toFixed(4)), Math.round(total.tokens), total.steps]),
+        // What each AI account was used for that day: account, cost, tokens, steps.
+        a: scope.machineOf(row.m) ? [...acct].filter(([, total]) => total.cost || total.tokens || total.steps)
+          .map(([account, total]) => [account, Number(total.cost.toFixed(4)), Math.round(total.tokens), total.steps]) : []
       })),
       machines: directory.machines.filter(machine => scope.machineOf(machine.owner)).map(machine => ({
         label: machine.label, m: machine.owner, version: this.machines.get(machine.id)?.version, last: seen(machine.id), project: this.machines.get(machine.id)?.project

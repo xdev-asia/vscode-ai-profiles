@@ -40,7 +40,8 @@ export interface ObservePayload {
   runs: {
     id: string; title: string; status: RunRecord['status']; state: string; step: number; startedAt: string; finishedAt?: string;
     branch?: string; note?: string; mergeRequest?: string; verify?: { at: string; passed: number; failed: number };
-    steps: { role: string; model: string; effort: string; status: string; attempts: number; costUsd: number; tokens: number; ms: number }[];
+    /** `account` is the AI account the step ran on, with an email address in its name shortened. */
+    steps: { role: string; model: string; effort: string; status: string; attempts: number; costUsd: number; tokens: number; ms: number; account?: string }[];
   }[];
   workflow: {
     id: string; title: string; stages: string[]; stage: number; draft: boolean; planWaiting: boolean; startedAt?: string; issue?: string; runs: string[];
@@ -171,7 +172,8 @@ export function observePayload(source: ObserveSource): ObservePayload {
         const ran = Boolean(item.attempts || item.costUsd || item.tokens || item.ms);
         return {
           role: item.role, model: item.model ?? source.roleModels?.[item.role] ?? 'default', effort: item.effort ?? source.roleEfforts?.[item.role] ?? 'default',
-          status: item.status, attempts: item.attempts ?? (ran ? 1 : 0), costUsd: Number((item.costUsd ?? 0).toFixed(4)), tokens: item.tokens ?? 0, ms: item.ms ?? 0
+          status: item.status, attempts: item.attempts ?? (ran ? 1 : 0), costUsd: Number((item.costUsd ?? 0).toFixed(4)), tokens: item.tokens ?? 0, ms: item.ms ?? 0,
+          ...(item.profile ? { account: clip(accountName(item.profile), 80) } : {})
         };
       })
     };
@@ -277,7 +279,7 @@ export class ObserveSender {
 /** What the user is told before the first send, and what the setting descriptions repeat. */
 export function observeConsent(options: { activity: boolean; documents: boolean; library: boolean }): string {
   return [
-    'Sent for this project: run titles; each step’s role, model, effort, state, tokens, cost and time; the question of a blocked step and the summary of a failed one; '
+    'Sent for this project: run titles; each step’s role, model, effort, state, tokens, cost, time and the name of the account it ran on; the question of a blocked step and the summary of a failed one; '
       + 'branch names and merge request links; the workflow’s title and stage; account names with their quota percentages; and the audit log’s actions without their details.',
     options.activity ? 'Also the live log of working steps: the files a worker reads and edits, its searches, and the commands it runs, with common secret shapes hidden.' : '',
     options.documents ? 'Also the approved result of each workflow stage and the SDLC report.' : '',

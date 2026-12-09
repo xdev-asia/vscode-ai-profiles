@@ -151,7 +151,7 @@ export interface RunStep extends Job {
   ms?: number;
   attempts?: number;
   costUsd?: number;
-  /** Tokens used, for a CLI that reports them and no cost. */
+  /** Tokens used: input, with prompt-cache reads and writes, and output. */
   tokens?: number;
   /** Accounts that reached their usage limit on this step, before the step's account took it over. */
   tookOver?: string[];
@@ -219,7 +219,7 @@ export interface RunRecord {
   /** When the run was committed. */
   finished?: number;
   costUsd: number;
-  /** Tokens used by the steps whose CLI reports them and no cost. */
+  /** Tokens used by the steps and the checks of the run. */
   tokens?: number;
   sessions: RunSession[];
   /** The last time xdev_squad_verify ran the quality-gate commands in the run's worktrees. */
@@ -1010,7 +1010,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
             sessionId: report.sessionId, profileId: agent.id, revision: agent.revision, turns: (resumed?.turns ?? 0) + 1, context: contextKey,
             ...(report.tokens ? { tokens: report.tokens } : {})
           } : undefined;
-          const leadTokens = tokensUsed(report.tokens, resumed && resumed.sessionId === report.sessionId ? resumed.tokens : 0);
+          const leadTokens = report.usedTokens ?? tokensUsed(report.tokens, resumed && resumed.sessionId === report.sessionId ? resumed.tokens : 0);
           const assigned = plan?.jobs.length && pool.length ? await this.assignPool(plan.jobs, pool, options) : undefined;
           if (plan && assigned) plan.jobs = assigned.jobs;
           await this.recordPlan(role, agent, prompt, plan, report.reply, run, report.costUsd,
@@ -1018,7 +1018,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         } else {
           const result = parseWorkerOutput(stdout);
           await this.memory.add(result.memory, role);
-          await this.write(state => state.entries.push(this.reply(role, agent, workerText(result), result.costUsd, result.tokens)), run);
+          await this.write(state => state.entries.push(this.reply(role, agent, workerText(result), result.costUsd, result.usedTokens ?? result.tokens)), run);
         }
         return;
       }
@@ -2017,7 +2017,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
           saved.costUsd += result.costUsd;
           // A resumed session reports its total again; only what this run added counts.
           const before = result.sessionId ? Math.max(0, ...saved.sessions.filter(session => session.sessionId === result.sessionId).map(session => session.tokens ?? 0)) : 0;
-          const tokens = tokensUsed(result.tokens, before);
+          const tokens = result.usedTokens ?? tokensUsed(result.tokens, before);
           if (tokens) saved.tokens = (saved.tokens ?? 0) + tokens;
           if (result.sessionId) {
             saved.sessions.push({
@@ -2114,7 +2114,8 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         gate = { verdict: verdict.verdict, reason: verdict.reason, by: reviewer.name };
         await this.updateRun(id, saved => {
           saved.costUsd += verdict.costUsd;
-          if (verdict.tokens) saved.tokens = (saved.tokens ?? 0) + verdict.tokens;
+          const used = verdict.usedTokens ?? verdict.tokens;
+          if (used) saved.tokens = (saved.tokens ?? 0) + used;
         }, run);
       } else if (changes?.truncated) {
         // A text reviewer sees only what it is sent, so it cannot answer for the part that was cut.

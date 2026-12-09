@@ -4,6 +4,7 @@ const http = require('node:http');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { test } = require('node:test');
+const { setTimeout: wait } = require('node:timers/promises');
 const { createOps } = require('../server/ops-server.cjs');
 const { readPayload, PayloadError } = require('../server/store.cjs');
 
@@ -349,6 +350,147 @@ test('the library keeps skills, notes, and artifacts per project and says what i
   assert.equal((await pc.send(`/api/machine/artifact?project=${projectA}&name=Design`)).status, 404);
   assert.ok(removed.data.rev > same.data.rev);
 });
+
+test('a machine signs in through the web: a person allows it by its code, and it gets its token once', async t => {
+  const site = await withAdmin(t), linh = await site.addUser('linh', 'Member'), guest = await site.addUser('guest', 'Viewer');
+  const ask = async (path, body) => {
+    const response = await fetch(site.base + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    return { status: response.status, data: await response.json() };
+  };
+  const asked = (await ask('/api/connect', { label: 'LINH-LAPTOP' })).data;
+  assert.match(asked.code, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
+  assert.equal(asked.service, 'xdev-ops');
+  assert.deepEqual((await ask('/api/connect/poll', { secret: asked.secret })).data, { state: 'waiting' });
+  assert.equal((await ask('/api/connect/poll', { secret: 'not-the-secret' })).status, 404);
+
+  // Only a signed-in person who may send data sees the request, and only by its code.
+  assert.equal((await site.browser()(`/api/connect/request?code=${asked.code}`)).status, 401);
+  assert.equal((await guest(`/api/connect/request?code=${asked.code}`)).status, 403);
+  assert.equal((await guest('/api/connect/answer', { code: asked.code, allow: true })).status, 403);
+  assert.equal((await linh('/api/connect/request?code=AAAA-AAAA')).status, 404);
+  const shown = await linh(`/api/connect/request?code=${asked.code.toLowerCase()}`);
+  assert.deepEqual([shown.status, shown.data.label, shown.data.code], [200, 'LINH-LAPTOP', asked.code]);
+  assert.ok(!JSON.stringify(shown.data).includes(asked.secret));
+  // A page of another site cannot answer for the person: the answer needs the page's own header.
+  const forged = await fetch(`${site.base}/api/connect/answer`, { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: linh.jar.cookie }, body: JSON.stringify({ code: asked.code, allow: true }) });
+  assert.equal(forged.status, 403);
+
+  assert.equal((await linh('/api/connect/answer', { code: asked.code, allow: true })).status, 200);
+  assert.equal((await linh('/api/connect/answer', { code: asked.code, allow: true })).status, 404, 'a request is answered once');
+  const allowed = (await ask('/api/connect/poll', { secret: asked.secret })).data;
+  assert.deepEqual([allowed.state, allowed.user, allowed.machine], ['allowed', 'LINH', 'LINH-LAPTOP']);
+  assert.match(allowed.token, /^xdo_[A-Za-z0-9_-]{43}$/);
+  assert.equal((await ask('/api/connect/poll', { secret: asked.secret })).status, 404, 'the token is handed over once');
+  const ping = await site.machine(allowed.token)('/api/ingest');
+  assert.deepEqual([ping.status, ping.data.user, ping.data.machine], [200, 'LINH', 'LINH-LAPTOP']);
+  const listed = (await site.admin('/api/admin')).data.machines.find(machine => machine.label === 'LINH-LAPTOP');
+  assert.equal(listed.owner, 'linh', 'the machine belongs to the person who allowed it, and the admin can revoke it');
+  assert.ok(!readFileSync(join(site.dataDir, 'users.json'), 'utf8').includes(allowed.token), 'only the hash of the token is kept');
+
+  // A refusal reaches the machine; a request nobody answers ends after ten minutes.
+  const refused = (await ask('/api/connect', { label: 'OTHER' })).data;
+  assert.equal((await linh('/api/connect/answer', { code: refused.code, allow: false })).status, 200);
+  assert.deepEqual((await ask('/api/connect/poll', { secret: refused.secret })).data, { state: 'refused' });
+  const late = (await ask('/api/connect', { label: 'LATE' })).data;
+  site.clock.now += 10 * 60_000 + 1;
+  assert.equal((await linh(`/api/connect/request?code=${late.code}`)).status, 404);
+  assert.equal((await ask('/api/connect/poll', { secret: late.secret })).status, 404);
+
+  // One address cannot fill the server with requests.
+  let last;
+  for (let count = 0; count < 25; count++) last = await ask('/api/connect', { label: `PC-${count}` });
+  assert.equal(last.status, 429);
+});
+
+test('a browser that listens is told at once when a project it may see changes', async t => {
+  const site = await withAdmin(t), linh = await site.addUser('linh', 'Member'), khoa = await site.addUser('khoa', 'Member');
+  const pc = await site.addMachine('linh');
+  assert.equal((await fetch(`${site.base}/api/events`)).status, 401);
+
+  /** Opens the stream of changes as one browser and collects what it is told. */
+  const listen = async page => {
+    const stop = new AbortController(), response = await fetch(`${site.base}/api/events`, { headers: { Cookie: page.jar.cookie }, signal: stop.signal });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type'), /^text\/event-stream/);
+    const told = [], reader = response.body.getReader(), decoder = new TextDecoder();
+    void (async () => {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        for (const line of decoder.decode(value).split('\n')) if (line.startsWith('data: ')) told.push(JSON.parse(line.slice(6)));
+      }
+    })().catch(() => undefined);
+    t.after(() => stop.abort());
+    return { told, stop: () => stop.abort() };
+  };
+  const forAdmin = await listen(site.admin), forLinh = await listen(linh), forKhoa = await listen(khoa);
+  const until = async (check, what) => {
+    for (let attempt = 0; attempt < 200 && !check(); attempt++) await wait(10);
+    assert.ok(check(), what);
+  };
+
+  assert.equal((await pc.send('/api/ingest', picture(site.clock.now, projectA))).status, 200);
+  await until(() => forAdmin.told.length === 1 && forLinh.told.length === 1, 'the admin and the owner are told');
+  assert.deepEqual(forLinh.told, [{ kind: 'state', project: projectA }]);
+  assert.equal((await pc.send('/api/machine/library', { v: 1, project: { id: projectA, name: 'shop-api' }, memory: { upsert: [{ id: 'n-1', text: 'Use pnpm.', source: 'You' }] } })).status, 200);
+  await until(() => forLinh.told.length === 2, 'a change of the library is told too');
+  assert.equal(forLinh.told[1].kind, 'library');
+  assert.deepEqual(forKhoa.told, [], 'a member who does not work on the project hears nothing of it');
+
+  // A browser that signs out is let go with the next line.
+  assert.equal((await linh('/api/logout', {})).status, 200);
+  await pc.send('/api/ingest', picture(site.clock.now, projectA, { planTasks: 2 }));
+  await until(() => forAdmin.told.length === 3, 'the admin still listens');
+  assert.equal(forLinh.told.length, 2);
+});
+
+test('tokens are counted per AI account, and a member sees only the accounts of their own machines', async t => {
+  const site = await withAdmin(t), linh = await site.addUser('linh', 'Member'), khoa = await site.addUser('khoa', 'Member');
+  const pcLinh = await site.addMachine('linh'), pcKhoa = await site.addMachine('khoa'), max = 'Claude Max (l…@example.com)';
+  const steps = (first, second) => [
+    { role: 'Implement', model: 'opus', effort: 'high', status: 'done', attempts: 1, costUsd: 1, tokens: first, ms: 1000, account: max },
+    { role: 'Review', model: 'gpt-5.2-codex', effort: 'default', status: 'running', attempts: 1, costUsd: 0, tokens: second, ms: 1000, account: 'Codex Team' },
+    { role: 'Tests', model: 'haiku', effort: 'low', status: 'pending', attempts: 0, costUsd: 0, tokens: 0, ms: 0, account: 'Never ran' }
+  ];
+  const send = (pc, first, second) => pc.send('/api/ingest', picture(site.clock.now, projectA, { runs: [{ ...picture(site.clock.now, projectA).runs[0], steps: steps(first, second) }] }));
+  assert.equal((await send(pcLinh, 1000, 200)).status, 200);
+  // The same run again with more use: only the difference is added.
+  assert.equal((await send(pcLinh, 1500, 200)).status, 200);
+  assert.equal((await send(pcKhoa, 50, 7)).status, 200);
+  const rows = state => state.daily.flatMap(row => row.a.map(([name, cost, tokens, count]) => [row.m, name, cost, tokens, count])).sort();
+  const all = (await site.admin('/api/state')).data;
+  assert.deepEqual(rows(all), [['khoa', max, 1, 50, 1], ['khoa', 'Codex Team', 0, 7, 1], ['linh', max, 1, 1500, 1], ['linh', 'Codex Team', 0, 200, 1]]);
+  assert.equal(all.daily.reduce((sum, row) => sum + row.g.reduce((part, group) => part + group[4], 0), 0), 1757, 'the total of the tokens');
+  assert.equal(all.runs.find(run => run.m === 'khoa').steps[0].account, max);
+
+  // Teammates in one project see each other's runs and totals, not which account each step ran on.
+  const mine = (await linh('/api/state')).data;
+  assert.deepEqual(rows(mine), [['linh', max, 1, 1500, 1], ['linh', 'Codex Team', 0, 200, 1]]);
+  assert.equal(mine.runs.find(run => run.m === 'khoa').steps[0].account, undefined);
+  assert.equal(mine.runs.find(run => run.m === 'linh').steps[0].account, max);
+  assert.ok(!JSON.stringify((await khoa('/api/state')).data.runs.filter(run => run.m === 'linh')).includes('Codex Team'));
+
+  // A run kept by a server that did not count accounts yet starts from what it has: its past is not counted as today's.
+  const kept = site.ops.store.runs.get(`${projectA}/linh/run-1`);
+  kept.acct = undefined;
+  for (const row of site.ops.store.daily.values()) if (row.m === 'linh') row.acct.clear();
+  assert.equal((await send(pcLinh, 1600, 200)).status, 200);
+  assert.deepEqual(rows((await linh('/api/state')).data), []);
+  assert.equal((await send(pcLinh, 1700, 200)).status, 200);
+  assert.deepEqual(rows((await linh('/api/state')).data), [['linh', max, 0, 100, 0]]);
+
+  // The counts survive a restart.
+  await site.stop();
+  const again = await withAdmin2(t, site.dataDir);
+  assert.deepEqual(rows((await again('/api/state')).data).filter(row => row[0] === 'khoa'), [['khoa', max, 1, 50, 1], ['khoa', 'Codex Team', 0, 7, 1]]);
+});
+
+/** Signs in as the admin of a server started again on a data folder that already has one. */
+async function withAdmin2(t, dataDir) {
+  const site = await serve(t, dataDir), admin = site.browser();
+  assert.equal((await admin('/api/login', { username: 'admin', password })).status, 200);
+  return admin;
+}
 
 test('a payload is read field by field: unknown and oversized values never reach the store', () => {
   const now = Date.parse('2026-12-09T08:00:00Z');

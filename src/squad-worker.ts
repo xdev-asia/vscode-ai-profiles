@@ -33,6 +33,8 @@ export interface WorkerResult extends WorkerReport {
    * session reports its total again, so one run used the difference to the total before it.
    */
   tokens: number;
+  /** Tokens this run alone used, when the CLI reports that (Claude Code). It then counts in place of `tokens`. */
+  usedTokens?: number;
   turns: number;
   denied: string[];
 }
@@ -465,9 +467,22 @@ interface ResultMessage {
   permission_denials?: unknown;
   /** Written for a Codex run, which reports the tokens of its session so far and no cost. */
   tokens?: unknown;
+  /** Written by Claude Code: the tokens of this run alone, by kind. */
+  usage?: unknown;
 }
 
 const tokenCount = (message: ResultMessage) => typeof message.tokens === 'number' && message.tokens > 0 ? Math.round(message.tokens) : 0;
+
+/**
+ * The tokens of one Claude Code run: what the model read, with what it read from and wrote to the prompt cache,
+ * and what it wrote. Unlike `tokens`, this is not a session's total, so nothing is taken off for a resumed session.
+ */
+function usedTokens(message: ResultMessage): { usedTokens?: number } {
+  const usage = message.usage && typeof message.usage === 'object' ? message.usage as Record<string, unknown> : {};
+  const sum = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens']
+    .reduce((total, key) => total + (typeof usage[key] === 'number' && Number.isFinite(usage[key]) && (usage[key] as number) > 0 ? usage[key] as number : 0), 0);
+  return sum > 0 ? { usedTokens: Math.round(sum) } : {};
+}
 
 const activityText = 160;
 
@@ -615,12 +630,13 @@ export function parseWorkerOutput(stdout: string): WorkerResult {
     sessionId: typeof message.session_id === 'string' ? message.session_id : undefined,
     costUsd: typeof message.total_cost_usd === 'number' ? message.total_cost_usd : 0,
     tokens: tokenCount(message),
+    ...usedTokens(message),
     turns: typeof message.num_turns === 'number' ? message.num_turns : 0,
     denied: deniedTools(message.permission_denials)
   };
 }
 
-export function parsePlanOutput(stdout: string): PlanReport & { costUsd: number; tokens: number } {
+export function parsePlanOutput(stdout: string): PlanReport & { costUsd: number; tokens: number; usedTokens?: number } {
   const message = readResult(stdout);
   const error = failure(message);
   if (error) throw new Error(error);
@@ -638,11 +654,12 @@ export function parsePlanOutput(stdout: string): PlanReport & { costUsd: number;
     })),
     costUsd: typeof message.total_cost_usd === 'number' ? message.total_cost_usd : 0,
     tokens: tokenCount(message),
+    ...usedTokens(message),
     ...(typeof message.session_id === 'string' ? { sessionId: message.session_id } : {})
   };
 }
 
-export function parseGateOutput(stdout: string): { verdict: 'pass' | 'changes'; reason: string; costUsd: number; tokens: number } {
+export function parseGateOutput(stdout: string): { verdict: 'pass' | 'changes'; reason: string; costUsd: number; tokens: number; usedTokens?: number } {
   const message = readResult(stdout);
   const error = failure(message);
   if (error) throw new Error(error);
@@ -652,7 +669,7 @@ export function parseGateOutput(stdout: string): { verdict: 'pass' | 'changes'; 
   }
   return {
     verdict: gate.verdict, reason: gate.reason.trim().slice(0, 1_000),
-    costUsd: typeof message.total_cost_usd === 'number' ? message.total_cost_usd : 0, tokens: tokenCount(message)
+    costUsd: typeof message.total_cost_usd === 'number' ? message.total_cost_usd : 0, tokens: tokenCount(message), ...usedTokens(message)
   };
 }
 

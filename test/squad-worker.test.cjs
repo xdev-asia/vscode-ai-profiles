@@ -4,7 +4,7 @@ const { existsSync, readFileSync } = require('node:fs');
 const { PassThrough } = require('node:stream');
 const { test } = require('node:test');
 const {
-  describeTool, launch, parsePlanOutput, parseWorkerOutput, runClaude, streamActivities, terminalArguments, workerArguments, workerEnvironment,
+  describeTool, launch, parseGateOutput, parsePlanOutput, parseWorkerOutput, runClaude, streamActivities, terminalArguments, workerArguments, workerEnvironment,
   workerSummary, workerTools
 } = require('../dist/squad-worker.js');
 
@@ -99,6 +99,15 @@ test('worker output is parsed from the structured result', () => {
   assert.throws(() => parseWorkerOutput('not json'), /JSON result/);
   assert.deepEqual(parsePlanOutput(result({ structured_output: { reply: 'Plan', tasks: [{ role: 'Implement', brief: 'Build' }] } })),
     { reply: 'Plan', tasks: [{ role: 'Implement', brief: 'Build' }], costUsd: 0.25, tokens: 0, sessionId: 'session-1' });
+
+  // Claude Code reports the tokens of the run by kind: what was read, with the prompt cache, and what was written.
+  const usage = { input_tokens: 12, cache_creation_input_tokens: 3_000, cache_read_input_tokens: 40_000, output_tokens: 900, server_tool_use: { web_search_requests: 2 }, service_tier: 'standard' };
+  const done = { status: 'done', summary: 'Done' };
+  assert.equal(parseWorkerOutput(result({ structured_output: done, usage })).usedTokens, 43_912);
+  assert.equal(parsePlanOutput(result({ structured_output: { reply: 'Plan', tasks: [] }, usage })).usedTokens, 43_912);
+  assert.equal(parseGateOutput(result({ structured_output: { verdict: 'pass', reason: 'Fine' }, usage })).usedTokens, 43_912);
+  assert.equal(parseWorkerOutput(result({ structured_output: done, usage: { input_tokens: -5, output_tokens: 'many' } })).usedTokens, undefined, 'counts that are not counts are left out');
+  assert.equal(parseWorkerOutput(result({ structured_output: done, usage: 'none' })).usedTokens, undefined);
 });
 
 function fakeSpawn(behave) {
