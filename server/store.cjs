@@ -24,6 +24,10 @@ const isId = value => typeof value === 'string' && idPattern.test(value);
 const dayMs = 86_400_000;
 /** A machine that sent nothing for this long is not known to be working. */
 const CHECK_STATES = ['unchecked', 'passed', 'failed', 'overridden'];
+const CHECK_ACTIONS = ['merge', 'push'];
+/** What an overridden run went ahead with: a list of merge, push, or both, each once, merge first. Anything else is no list. */
+const checkActions = raw => Array.isArray(raw) && raw.length >= 1 && raw.length <= CHECK_ACTIONS.length && raw.every(item => CHECK_ACTIONS.includes(item)) && new Set(raw).size === raw.length
+  ? CHECK_ACTIONS.filter(action => raw.includes(action)) : undefined;
 const staleMs = 15 * 60_000;
 const limits = {
   runs: 50, steps: 40, accounts: 40, audit: 300, documents: 12, documentChars: 200_000, live: 8, liveItems: 300,
@@ -79,8 +83,8 @@ function readPayload(body, now = Date.now()) {
       const raw = run.check, check = raw && typeof raw === 'object' && !Array.isArray(raw) && CHECK_STATES.includes(raw.state) && Array.isArray(raw.reasons)
         ? {
           state: raw.state, reasons: raw.reasons.filter(item => typeof item === 'string').map(item => line(item, 200)).filter(Boolean).slice(0, 5),
-          // What an overridden run went ahead with; any other value is dropped, and the check is kept.
-          ...(raw.state === 'overridden' && (raw.action === 'merge' || raw.action === 'push') ? { action: raw.action } : {})
+          // What an overridden run went ahead with; anything that is not such a list is dropped, and the check is kept.
+          ...(raw.state === 'overridden' && checkActions(raw.actions) ? { actions: checkActions(raw.actions) } : {})
         } : undefined;
       return {
         id: run.id, title: line(run.title, 160) || 'Run', status,

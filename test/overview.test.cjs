@@ -258,12 +258,14 @@ test('a finished run whose checks failed and is not merged needs attention, and 
 });
 
 test('a run that went ahead unchecked says in the Overview whether it was merged or pushed', () => {
-  const override = action => ({ time: now, action, state: 'unchecked', reasons: ['No verify command ran on this run.'] });
-  const runs = ['merge', 'push'].map(action => run(action, 'done', [step('Implement', 'done')], { trees: [{ branch: 'b' }], override: override(action) }));
+  const override = (action, actions) => ({ time: now, action, ...(actions ? { actions } : {}), state: 'unchecked', reasons: ['No verify command ran on this run.'] });
+  const row = (id, saved) => run(id, 'done', [step('Implement', 'done')], { trees: [{ branch: 'b' }], override: saved });
+  // The first two as an override was saved before it kept a list; the third after both were confirmed.
+  const runs = [row('merge', override('merge')), row('push', override('push')), row('both', override('push', ['merge', 'push']))];
   const overview = overviewData(source({ runs, accounts: [], terminals: [], audit: [], plan: undefined, workflow: undefined, mcp: undefined }));
-  assert.deepEqual(overview.runs.map(item => item.check.action), ['merge', 'push']);
+  assert.deepEqual(overview.runs.map(item => item.check.actions), [['merge'], ['push'], ['merge', 'push']]);
   const { post, $$ } = mount();
   post({ type: 'overview', overview });
-  const words = $$('#runs tbody tr').map(row => row.querySelector('.state .check').textContent);
-  assert.deepEqual(words, [' · merged unchecked', ' · pushed unchecked']);
+  const words = $$('#runs tbody tr').map(item => item.querySelector('.state .check').textContent);
+  assert.deepEqual(words, [' · merged unchecked', ' · pushed unchecked', ' · merged and pushed unchecked']);
 });

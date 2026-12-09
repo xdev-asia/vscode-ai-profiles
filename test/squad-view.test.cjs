@@ -158,6 +158,8 @@ test('a merge or push asked through MCP goes through the guard: it warns, and th
   await later.apply();
   assert.equal(chat.run('r1').trees[0].pushed.remote, 'origin');
   assert.equal(chat.run('r1').override.action, 'push');
+  assert.deepEqual(chat.run('r1').override.actions, ['merge', 'push'], 'both were confirmed for this work');
+  assert.deepEqual(chat.snapshot().runs[0].check.actions, ['merge', 'push']);
   assert.deepEqual(audit.slice(3).map(entry => [entry.source, entry.action, entry.ok]), [['mcp', 'squad_push_warned', true], ['mcp', 'squad_push_unchecked', true]]);
 });
 
@@ -224,4 +226,22 @@ test('Run Checks says why the checks cannot run', { timeout: 60_000 }, async t =
   await waitFor(() => errors.length, 'the error message');
   assert.match(errors[0], /Set the checks to run in xdevAi\.sdlc\.verifyCommands/);
   assert.equal(chat.run('r1').verify, undefined);
+});
+
+test('Stop of the Squad view ends the checks of a run with their command, and reports no error', { timeout: 60_000 }, async t => {
+  // A command that would take a minute.
+  const command = process.platform === 'win32' ? 'ping -n 60 127.0.0.1' : 'sleep 60';
+  const { chat, errors, press } = squadWithRun(t, undefined, { verifyCommands: [command] });
+  await press({ type: 'squadChat', action: 'runVerify', id: 'r1' });
+  await waitFor(() => errors.length || chat.snapshot().checkingRuns.includes('r1'), 'the checks starting');
+  assert.deepEqual(errors, []);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  const began = Date.now();
+  await press({ type: 'squadChat', action: 'stop', id: 'r1' });
+  await waitFor(() => !chat.snapshot().checkingRuns.length, 'the checks ending');
+  assert.ok(Date.now() - began < 4_000, `the checks ended ${Date.now() - began} ms after Stop`);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.deepEqual(errors, [], 'the person stopped them: that is not an error');
+  assert.equal(chat.run('r1').verify, undefined);
+  assert.equal(chat.snapshot().runs[0].check.state, 'unchecked');
 });

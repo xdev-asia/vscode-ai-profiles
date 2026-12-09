@@ -8,31 +8,34 @@ export interface RunCheck {
   state: RunCheckState;
   /** One line each: what was not checked, what failed, or what the person confirmed past. */
   reasons: string[];
-  /** For an overridden run: what the person went ahead with, so that a view can say "merged unchecked" or "pushed unchecked". */
-  action?: 'merge' | 'push';
+  /** For an overridden run: what the person went ahead with, merge first, so that a view can say "merged unchecked", "pushed unchecked", or both. */
+  actions?: ('merge' | 'push')[];
 }
 
 const reasonLimit = 200;
-/** A count of tests that passed says that tests ran, whatever else the report says. */
-const testsPassed = /\b[1-9]\d*\s+(?:\w+\s+)?pass(?:ed|ing|es)?\b/i;
+// What a worker writes about its tests is read after its white space is made single spaces, so that each pattern
+// below is a plain sequence with no repetition inside a repetition.
+/** A count of tests that passed, above zero: "12 passed", "30 tests passed", "Passed: 12". Tests ran, whatever else the report says. */
+const passedCount = [/\b[1-9]\d* (?:\w+ )?pass(?:ed|ing|es)?\b/i, /\bpass(?:ed|ing|es)?[:=]? ?[1-9]/i];
 /**
- * A report that opens by saying that no tests ran: "not run", "could not run the tests", "N/A", "none", "skipped".
- * Only the opening is read, so that "12 passed (no tests failing)" and "nothing was skipped" stay reports of tests
- * that ran; a report this cannot tell is taken as one of tests that ran.
+ * What says that no tests ran:
+ * - a status where a report gives one, at its opening or after a colon: "N/A", "Tests: none", "npm test: skipped";
+ *   not "No tests failed", and not "1 skipped" among tests that ran;
+ * - that a command did not run, anywhere: "npm test was not run", "could not be run", "weren't run", "unable to run";
+ * - a count of zero: "0 passed", "0 tests".
  */
-const opensWithNoTests = new RegExp('^(?:(?:i|we)\\s+)?(?:the\\s+)?(?:tests?\\s+)?(?:(?:were|was|are)\\s+)?(?:' + [
-  'n/a\\b',
-  '(?:none|no\\s+tests?)\\b(?!\\s+(?:\\w+\\s+)?fail)',
-  'not\\s+(?:run|ran|executed)\\b',
-  '(?:did\\s+not|didn[\'’]t|could\\s+not|couldn[\'’]t|cannot|can\\s?not|can[\'’]t|unable\\s+to)\\s+(?:run|execute)\\b',
-  'skipped\\b',
-  '(?:chưa|không)\\s+chạy'
-].join('|') + ')', 'iu');
+const noneRan = [
+  /(?:^|: ?)(?:the )?(?:tests? )?(?:were |was |are )?(?:n\/a|not applicable|none|no tests?|skipped)\b(?! (?:\w+ )?fail)/i,
+  /(?:\bnot|n['’]t|\bcannot|\bunable to) (?:be |been )?(?:run|ran|executed?)\b(?! into)/i,
+  /\b0 (?:tests?\b|pass)/i,
+  /(?:chưa|không) chạy/iu
+];
 
 /** Whether what a worker wrote about its tests says that none ran. Nothing written counts as none. */
 function reportsNoTests(tests: string | undefined): boolean {
-  const text = (tests ?? '').normalize('NFC').trim().replace(/^[^\p{L}\p{N}]+/u, '');
-  return !text || (!testsPassed.test(text) && opensWithNoTests.test(text));
+  const text = (tests ?? '').normalize('NFC').replace(/\s+/g, ' ').trim().replace(/^[^\p{L}\p{N}]+/u, '');
+  if (!text) return true;
+  return !passedCount.some(pattern => pattern.test(text)) && noneRan.some(pattern => pattern.test(text));
 }
 
 const line = (text: string): string => {
@@ -72,14 +75,16 @@ export function runCheckState(run: RunRecord): RunCheck {
     const override = run.override && lastChanged <= run.override.time ? run.override : undefined;
     if (override) {
       const later = verify && verify.time > override.time ? decided() : undefined;
-      return later ?? { state: 'overridden', reasons: override.reasons.map(line), action: override.action };
+      return later ?? { state: 'overridden', reasons: override.reasons.map(line), actions: overrideActions(override) };
     }
     const now = decided();
     if (now) return now;
   }
 
   const reasons: string[] = [...working];
-  if (!verify?.checks?.length) reasons.push('No verify command ran on this run.');
+  // Checks that run now have decided nothing yet; that is not the same as no command having run.
+  if (run.verify?.running) reasons.push('The checks are running.');
+  else if (!verify?.checks?.length) reasons.push('No verify command ran on this run.');
   else {
     if (!fresh) reasons.push((run.touched ?? 0) > lastStep ? 'The verify commands ran before the files last changed.' : 'The verify commands ran before the last step.');
     reasons.push(...leftOut);
@@ -112,13 +117,27 @@ export interface DeliveryGuard {
   override(action: 'merge' | 'push'): Promise<unknown>;
 }
 
+const deliveries = ['merge', 'push'] as const;
+type Delivery = typeof deliveries[number];
+
 /**
- * The check a merge or a push of the run answers to. A yes covers one action: a merge that was confirmed does not
- * cover a push, nor the other way round, so the other action is asked about with the state the run has without it.
+ * The actions the person said yes to in an override, each once, merge first. An override saved before the list was
+ * kept has one action. Anything else that was saved is not read as an action.
  */
-export function deliveryCheck(run: RunRecord, action: 'merge' | 'push'): RunCheck {
+export function overrideActions(override: RunRecord['override']): Delivery[] {
+  if (!override) return [];
+  const saved: unknown[] = Array.isArray(override.actions) ? override.actions : override.actions === undefined ? [override.action] : [];
+  return deliveries.filter(action => saved.includes(action));
+}
+
+/**
+ * The check a merge or a push of the run answers to. A yes covers the action it was said to: a merge that was
+ * confirmed does not cover a push, nor the other way round, so an action that was not confirmed is asked about with
+ * the state the run has without the override.
+ */
+export function deliveryCheck(run: RunRecord, action: Delivery): RunCheck {
   const check = runCheckState(run);
-  return check.state === 'overridden' && run.override?.action !== action ? runCheckState({ ...run, override: undefined }) : check;
+  return check.state === 'overridden' && !overrideActions(run.override).includes(action) ? runCheckState({ ...run, override: undefined }) : check;
 }
 
 const changedText = 'The run changed while this waited. Ask again.';
@@ -127,12 +146,18 @@ const howToCheck = 'Run the checks first with Run Checks on the run, or xdev_squ
 const sameCheck = (one: RunCheck, other: RunCheck): boolean =>
   one.state === other.state && one.reasons.length === other.reasons.length && one.reasons.every((reason, index) => reason === other.reasons[index]);
 
+/** Whether a repository of the run was merged, or pushed, between two readings of the run. */
+function madeSince(before: RunRecord | undefined, now: RunRecord | undefined, action: Delivery): boolean {
+  const made = (tree: NonNullable<RunRecord['trees']>[number] | undefined) => action === 'merge' ? tree?.merged : tree?.pushed?.time;
+  return (now?.trees ?? []).some(tree => made(tree) !== undefined && made(tree) !== made(before?.trees?.find(earlier => earlier.target === tree.target)));
+}
+
 /**
  * Guards a merge or push of a run. The plan of a run that is not checked, or failed its checks, says so in its title
  * and detail. The person may answer much later, so the change first reads the run again with `current` and is not
  * made when the check is no longer the one that was shown; this holds for a passed run too, whose text stays as it was.
  */
-export function guardDelivery(plan: DeliveryPlan, current: () => RunRecord | undefined, action: 'merge' | 'push', guard: DeliveryGuard): DeliveryPlan {
+export function guardDelivery(plan: DeliveryPlan, current: () => RunRecord | undefined, action: Delivery, guard: DeliveryGuard): DeliveryPlan {
   const asked = current();
   if (!asked) throw new Error('This run is no longer available.');
   const shown = deliveryCheck(asked, action);
@@ -160,12 +185,17 @@ export function guardDelivery(plan: DeliveryPlan, current: () => RunRecord | und
     label: action === 'merge' ? 'Merge Anyway' : 'Push Anyway',
     apply: async () => {
       if (!isShown()) throw new Error(changedText);
+      const before = current();
       // The yes is recorded once the change is made: a merge that fails must not leave the run "merged unchecked".
       let result: Awaited<ReturnType<DeliveryPlan['apply']>>;
       try {
         result = await plan.apply();
       } catch (error) {
-        guard.record(guard.source, `${name}_unchecked`, false, details, error);
+        // A run with several repositories can fail in one after the change was made in another. What was made went
+        // ahead unchecked, so the run says so and the audit entry says that only a part was made.
+        const partial = madeSince(before, current(), action);
+        const saved = !partial || await guard.override(action).then(() => true, () => false);
+        guard.record(guard.source, `${name}_unchecked`, false, { ...details, ...(partial ? { partial: true } : {}), ...(saved ? {} : { overrideSaved: false }) }, error);
         throw error;
       }
       // The change is made; a failure to save the override must not report it as failed.

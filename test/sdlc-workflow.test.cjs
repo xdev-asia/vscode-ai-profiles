@@ -7,7 +7,7 @@ const { test } = require('node:test');
 const { Accounts } = require('../dist/accounts.js');
 const { SquadChat } = require('../dist/squad-chat.js');
 const { SquadStore } = require('../dist/squad.js');
-const { runCheck, writeChangelog } = require('../dist/sdlc-check.js');
+const { runCheck, stopGraceMs, writeChangelog } = require('../dist/sdlc-check.js');
 const { runCheckState } = require('../dist/run-check.js');
 const { insertChangelog, parseRequirements, mentionedRequirements, verifyReport } = require('../dist/workflow.js');
 
@@ -83,6 +83,8 @@ test('an SDLC workflow plans with Lead, builds on a worktree, verifies with real
     }
     return report({ status: 'done', summary: `${request.role} done`, files_changed: ['src/health.ts'], tests: 'npm test passed', memory: [] });
   });
+  // The Verify stage runs its commands only in a worktree whose folder is there.
+  worktrees.create = async (folder, runId) => ({ repo: folder, path: tmpdir(), branch: `xdev/squad/${runId.slice(0, 8)}`, base: 'base0' });
   const chat = open();
   await chat.startWorkflow('Add a health endpoint');
   const { id } = chat.snapshot().workflow;
@@ -176,6 +178,112 @@ test('a plan discarded in Chat is unlinked, and Verify needs commands to run', a
   await assert.rejects(chat.verifyStage(id, 4), /xdevAi\.sdlc\.verifyCommands/);
 });
 
+const waitFor = async (found, what) => {
+  const end = Date.now() + 5_000;
+  while (!found()) {
+    assert.ok(Date.now() < end, `${what} did not happen`);
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+};
+
+/** A workflow whose Build stage is done by one run, in a worktree whose folder exists: Verify is the current stage. */
+async function atVerify(t) {
+  const made = await setup(request => request.mode === 'plan'
+    ? report({ reply: 'One step', tasks: [{ role: 'Implement', brief: 'REQ-1: add GET /health' }] })
+    : report({ status: 'done', summary: `${request.role} done`, files_changed: ['src/health.ts'], tests: 'npm test passed', memory: [] }));
+  const folder = await mkdtemp(join(tmpdir(), 'xdev-verify-'));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  made.worktrees.create = async (repo, runId) => ({ repo, path: folder, branch: `xdev/squad/${runId.slice(0, 8)}`, base: 'base0' });
+  const chat = made.open();
+  await chat.startWorkflow('Add a health endpoint');
+  const { id } = chat.snapshot().workflow;
+  await chat.approveStage(id, 0, '- REQ-1: GET /health returns 200');
+  await chat.approveStage(id, 1, 'Use src/health.ts');
+  await (await chat.draftStage(id, 2)).finished;
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  const runId = chat.snapshot().runs[0].id;
+  await (await chat.runStep(runId)).finished;
+  await settle(chat);
+  assert.equal(chat.snapshot().workflow.approved.length, 4, 'Verify is the current stage');
+  /** Holds each command of the checks until `release`, or until it is stopped. */
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const hold = () => {
+    made.host.check = (cwd, command, signal) => new Promise(resolve => {
+      made.checks.push({ cwd, command });
+      signal.addEventListener('abort', () => resolve({ code: null, output: '[xDev] Stopped.', ms: 1 }), { once: true });
+      void held.then(() => resolve({ code: 0, output: 'ok', ms: 5 }));
+    });
+  };
+  return { ...made, chat, id, runId, folder, hold, release: () => release() };
+}
+
+test('the Verify stage holds its runs while its commands run there: no step starts, and Run Checks waits for it', { timeout: 20_000 }, async t => {
+  const { chat, id, runId, checks, hold, release } = await atVerify(t);
+  hold();
+  const stage = await chat.draftStage(id, 4);
+  await waitFor(() => checks.length === 1, 'the first command starting');
+  assert.deepEqual(chat.snapshot().checkingRuns, [runId]);
+  await assert.rejects(chat.verifyRun(runId), { message: 'The Verify stage of the workflow is running the checks of this run. Wait for it to end.' });
+  // Feedback makes the finished run active again; its step would change the files the commands read.
+  await chat.requestChanges(runId, 'Rename the route');
+  await assert.rejects(chat.runStep(runId), { message: 'The checks of this run are running. Start the step when they end.' });
+  assert.equal(chat.run(runId).steps.at(-1).status, 'pending');
+  release();
+  await stage.finished;
+  assert.deepEqual(chat.snapshot().checkingRuns, [], 'the hold ends with the stage');
+  assert.equal(chat.run(runId).verify.checks.length, 2);
+  await (await chat.runStep(runId)).finished;
+  assert.equal(chat.run(runId).steps.at(-1).status, 'done');
+});
+
+test('a Verify stage that is stopped lets go of its runs, and Stop of a run it holds stops it', { timeout: 20_000 }, async t => {
+  const { chat, id, runId, checks, hold } = await atVerify(t);
+  hold();
+  for (const stop of [() => chat.cancel(), () => chat.cancel(runId)]) {
+    checks.length = 0;
+    const stage = await chat.draftStage(id, 4);
+    await waitFor(() => checks.length === 1, 'the first command starting');
+    assert.deepEqual(chat.snapshot().checkingRuns, [runId]);
+    stop();
+    await stage.finished;
+    assert.deepEqual(chat.snapshot().checkingRuns, []);
+    assert.equal(checks.length, 1, 'the next command did not start');
+    assert.equal(chat.run(runId).verify, undefined, 'a stage that was stopped decided nothing');
+    assert.equal(chat.snapshot().workflow.checks, undefined);
+  }
+});
+
+test('the Verify stage keeps the checks of a run that started after it did', { timeout: 20_000 }, async t => {
+  const { chat, id, runId, checks, open, host, hold, release } = await atVerify(t);
+  // Another window on the same workspace: it does not know what this window holds.
+  const other = open();
+  hold();
+  const stage = await chat.draftStage(id, 4);
+  await waitFor(() => checks.length === 1, 'the first command starting');
+  await new Promise(resolve => setTimeout(resolve, 3));
+  host.check = async () => ({ code: 1, output: 'newer files, and they fail', ms: 5 });
+  const newer = await other.verifyRun(runId);
+  assert.equal(newer.length, 2);
+  const kept = other.run(runId).verify;
+  host.check = async () => ({ code: 0, output: 'ok', ms: 5 });
+  release();
+  await stage.finished;
+  // The stage read older files than the checks of the other window, so those stay the checks of the run.
+  assert.deepEqual(chat.run(runId).verify, kept);
+  assert.deepEqual(chat.run(runId).verify.checks.map(check => check.ok), [false, false]);
+  assert.equal(chat.snapshot().workflow.checks.length, 2, 'the stage keeps its own result');
+});
+
+test('the Verify stage leaves out a worktree whose folder is gone, and records no failed check for it', { timeout: 20_000 }, async t => {
+  const { chat, id, runId, checks, folder } = await atVerify(t);
+  await rm(folder, { recursive: true, force: true });
+  await (await chat.draftStage(id, 4)).finished;
+  assert.deepEqual(checks, [{ cwd: '/repo', command: 'npm test' }, { cwd: '/repo', command: 'npm run lint' }], 'with no worktree left, the commands run in the workspace folder');
+  assert.equal(chat.run(runId).verify, undefined, 'nothing ran in the worktree of the run');
+  assert.deepEqual(chat.snapshot().workflow.checks.map(check => [check.repo, check.ok]), [['.', true], ['.', true]]);
+});
+
 test('requirements, changelog, and check report helpers', async () => {
   assert.deepEqual(parseRequirements('# Req\n1. **REQ-1** — Sign in\n- REQ-2: Sign out\nREQ-1: duplicate'), [
     { id: 'REQ-1', text: 'Sign in' }, { id: 'REQ-2', text: 'Sign out' }
@@ -210,4 +318,61 @@ test('runCheck reports exit codes, output, timeouts, and stops; writeChangelog c
   await writeFile(join(folder, 'CHANGELOG.md'), '# Changelog\n\n## 1.0.0\n- First\n');
   await writeChangelog(folder, '## 1.1.0\n- Second');
   assert.equal(await readFile(join(folder, 'CHANGELOG.md'), 'utf8'), '# Changelog\n\n## 1.1.0\n- Second\n\n## 1.0.0\n- First\n');
+});
+
+test('a check that is stopped and never closes resolves after a short wait, with no exit code and the output so far', { timeout: 15_000 }, async () => {
+  const { EventEmitter } = require('node:events');
+  const childProcess = require('node:child_process');
+  const { spawn } = childProcess;
+  const started = [];
+  // A child whose pipes never close: a process under the shell lives on and holds them, such as a dev server.
+  const fake = (command, args) => {
+    const child = Object.assign(new EventEmitter(), {
+      stdout: new EventEmitter(), stderr: new EventEmitter(), exitCode: null, killed: false, kills: 0,
+      // A process id is given only where the tree is ended by taskkill, which is the fake too; elsewhere it would name a real process group.
+      pid: process.platform === 'win32' ? 4242 : undefined,
+      kill() { this.kills++; this.killed = true; return true; }
+    });
+    started.push({ command, args: Array.isArray(args) ? args : undefined, child });
+    return child;
+  };
+  childProcess.spawn = fake;
+  try {
+    for (const how of ['timeout', 'abort']) {
+      started.length = 0;
+      const controller = new AbortController();
+      const began = Date.now();
+      const running = runCheck(process.cwd(), 'npm run dev', controller.signal, how === 'timeout' ? 50 : 60_000);
+      started[0].child.stdout.emit('data', Buffer.from('listening on 3000'));
+      if (how === 'abort') setTimeout(() => controller.abort(), 50);
+      const result = await running;
+      const took = Date.now() - began;
+      assert.equal(result.code, null, how);
+      assert.match(result.output, /listening on 3000/);
+      assert.match(result.output, how === 'timeout' ? /\[xDev\] Stopped after/ : /\[xDev\] Stopped\./);
+      assert.ok(took >= stopGraceMs && took < stopGraceMs + 2_000, `${how}: resolved after ${took} ms`);
+      if (process.platform === 'win32') {
+        // The whole tree under the shell is ended, not the shell alone.
+        assert.deepEqual(started.slice(1).map(item => [item.command, item.args]), [['taskkill', ['/pid', '4242', '/t', '/f']]]);
+      } else assert.equal(started[0].child.kills, 1);
+    }
+  } finally {
+    childProcess.spawn = spawn;
+  }
+});
+
+test('a check that outlives its timeout is ended with every process under it', { timeout: 15_000 }, async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'xdev-sdlc-'));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const began = Date.now();
+  const result = await runCheck(folder, `${JSON.stringify(process.execPath)} -e "console.log('pid ' + process.pid); setTimeout(() => {}, 60000)"`, new AbortController().signal, 500);
+  const took = Date.now() - began;
+  assert.equal(result.code, null);
+  assert.match(result.output, /Stopped after/);
+  assert.ok(took < 3_500, `resolved after ${took} ms`);
+  const pid = Number(/pid (\d+)/.exec(result.output)?.[1]);
+  assert.ok(pid > 0, result.output);
+  for (let waited = 0; alive(pid) && waited < 2_000; waited += 50) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(alive(pid), false, 'the command still runs');
 });

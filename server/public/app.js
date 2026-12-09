@@ -513,7 +513,11 @@ function closeDrawer() { clearInterval(logTimer); shown = null; drawer.hidden = 
 const drawerHead = (title, sub) => el('header', { style: 'display:flex;gap:10px;align-items:start' }, el('div', { style: 'margin-right:auto' }, el('h2', { text: title }), el('p', { class: 'sub', text: sub })), el('button', { class: 'btn', type: 'button', text: 'Đóng', onclick: closeDrawer }));
 const CHECK_WORDS = { unchecked: 'Chưa kiểm', passed: 'Đạt', failed: 'Hỏng', overridden: 'Đã merge khi chưa kiểm' };
 // An overridden run says what went ahead; an older extension does not send it.
-const checkWords = check => check.state === 'overridden' && check.action === 'push' ? 'Đã push khi chưa kiểm' : CHECK_WORDS[check.state] ?? check.state;
+const checkWords = check => {
+  const done = check.state === 'overridden' ? check.actions ?? [] : [];
+  if (done.includes('push')) return done.includes('merge') ? 'Đã merge và push khi chưa kiểm' : 'Đã push khi chưa kiểm';
+  return CHECK_WORDS[check.state] ?? check.state;
+};
 function runFacts(run) {
   const flow = S.workflows.find(item => item.p === run.p && item.m === run.m && item.runs?.includes(run.id)), link = run.mr && /^https?:\/\//.test(run.mr);
   return [

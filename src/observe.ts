@@ -46,7 +46,7 @@ export interface ObservePayload {
      * confirmed. Failed checks are one reason that counts them: the text of a command never leaves the machine. Not
      * sent for an active run or a run without a worktree.
      */
-    check?: { state: string; reasons: string[]; action?: 'merge' | 'push' };
+    check?: { state: string; reasons: string[]; actions?: ('merge' | 'push')[] };
     /** `account` is the AI account the step ran on, with an email address in its name shortened. */
     steps: { role: string; model: string; effort: string; status: string; attempts: number; costUsd: number; tokens: number; ms: number; account?: string }[];
   }[];
@@ -177,7 +177,7 @@ export function observePayload(source: ObserveSource): ObservePayload {
       state: found.state,
       reasons: commandsFailed ? [`${found.reasons.length} verify command${found.reasons.length === 1 ? '' : 's'} failed.`]
         : found.reasons.slice(0, 5).map(reason => clip(redactSecrets(reason), 200)),
-      ...(found.state === 'overridden' && found.action ? { action: found.action } : {})
+      ...(found.state === 'overridden' && found.actions?.length ? { actions: found.actions } : {})
     } : undefined;
     return {
       id: run.id, title: redactSecrets(view?.title ?? clip(run.title ?? run.prompt, 120)), status: run.status, state, step: Math.max(0, current),

@@ -10,7 +10,7 @@ import {
 import { chat, providers } from './core';
 import { isRole, noteLimit, readTask, roles, SquadStore, type Role } from './squad';
 import { guardDelivery, type DeliveryGuard } from './run-check';
-import { approvalSettings, disposableRun, limitActions, poolModes, runName, settledAt, SquadChat, type DeliveryPlan, type RunRecord, type RunTree, type SquadDelivery, type SquadOptions, type SquadStorage, type WorkerHost, type SkillSyncResult, type SquadMcpServers } from './squad-chat';
+import { approvalSettings, checksStopped, disposableRun, limitActions, poolModes, runName, settledAt, SquadChat, type DeliveryPlan, type RunRecord, type RunTree, type SquadDelivery, type SquadOptions, type SquadStorage, type WorkerHost, type SkillSyncResult, type SquadMcpServers } from './squad-chat';
 import { readClaudeQuota } from './account-usage';
 import { highestUse, type UsageStatus } from './usage-status';
 import { allEnvFiles, envFilesFor, loadEnv } from './squad-env';
@@ -1712,6 +1712,8 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
         case 'runVerify':
           // The verify commands can take minutes, so the view is not held until they end; the run shows that they run.
           void this.teamChat.verifyRun(message.id).then(() => undefined, error => {
+            // The person stopped them; the run shows that it is not checked.
+            if (error instanceof Error && error.message === checksStopped) return;
             void vscode.window.showErrorMessage(error instanceof Error ? error.message : 'The checks could not run.');
           }).then(() => this.refresh());
           return;

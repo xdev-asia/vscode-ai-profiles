@@ -230,7 +230,7 @@ exports.run = async () => {
       const merged = await within(call('xdev_confirm', { confirmId: asked.confirmId, approve: true }), 30_000, 'xdev_confirm');
       if (merged.done === false || !merged.summary) throw new Error(`the merge did not happen: ${JSON.stringify(merged)}`);
       const after = (await call('xdev_squad_run', { runId: run.id })).check;
-      if (after?.state !== 'overridden' || after.action !== 'merge') throw new Error(`the check is ${JSON.stringify(after)}`);
+      if (after?.state !== 'overridden' || after.actions?.join() !== 'merge') throw new Error(`the check is ${JSON.stringify(after)}`);
       // The audit log holds the warning and the yes of this run, and says that an MCP client asked.
       const entries = (await call('xdev_audit_log', { last: 100 })).entries.filter(entry => entry.details?.runId === run.id);
       for (const action of ['squad_merge_warned', 'squad_merge_unchecked']) {

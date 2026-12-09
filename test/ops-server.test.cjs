@@ -703,13 +703,18 @@ test('the check state of a run is read strictly: a good one is kept, a wrong one
   assert.deepEqual(checkOf({ state: 'failed', reasons: ['a', 7, null, {}, '  ', ' b\r\n c '] }).reasons, ['a', 'b c'], 'what is not a string or is empty is dropped, and line breaks become a space');
   assert.deepEqual(checkOf({ state: 'unchecked', reasons: ['1', '2', '3', '4', '5', '6', '7'] }).reasons, ['1', '2', '3', '4', '5'], 'a sixth reason is cut');
   assert.equal(checkOf({ state: 'failed', reasons: ['x'.repeat(300)] }).reasons[0].length, 200);
-  // What an overridden run went ahead with: merge or push, and only those, and only for an overridden run.
-  for (const action of ['merge', 'push']) assert.deepEqual(checkOf({ state: 'overridden', reasons: ['r'], action }), { state: 'overridden', reasons: ['r'], action });
-  for (const action of ['deploy', 'Merge', 'PUSH', ' push', '', 7, null, ['push'], { push: true }]) {
-    assert.deepEqual(checkOf({ state: 'overridden', reasons: ['r'], action }), { state: 'overridden', reasons: ['r'] }, `${JSON.stringify(action)} is dropped and the check is kept`);
-  }
-  for (const state of ['unchecked', 'passed', 'failed']) assert.deepEqual(checkOf({ state, reasons: [], action: 'push' }), { state, reasons: [] }, `${state} has no action`);
-  assert.deepEqual(checkOf({ state: 'overridden', reasons: [] }), { state: 'overridden', reasons: [] }, 'an older extension sends no action');
+  // What an overridden run went ahead with: a list of merge, push, or both, and only that, and only for an overridden run.
+  const overridden = actions => checkOf({ state: 'overridden', reasons: ['r'], actions });
+  for (const actions of [['merge'], ['push'], ['merge', 'push']]) assert.deepEqual(overridden(actions), { state: 'overridden', reasons: ['r'], actions });
+  assert.deepEqual(overridden(['push', 'merge']).actions, ['merge', 'push'], 'merge is named first');
+  const wrong = [
+    'push', 'merge', 7, null, true, { 0: 'push', length: 1 }, [], ['deploy'], ['push', 'deploy'], ['Merge'], ['PUSH'], [' push'], [''], [7], [null], [['push']],
+    ['push', 'push'], ['merge', 'push', 'merge'], ['merge', 'push', 'deploy']
+  ];
+  for (const actions of wrong) assert.deepEqual(overridden(actions), { state: 'overridden', reasons: ['r'] }, `${JSON.stringify(actions)} is dropped and the check is kept`);
+  for (const state of ['unchecked', 'passed', 'failed']) assert.deepEqual(checkOf({ state, reasons: [], actions: ['push'] }), { state, reasons: [] }, `${state} has no actions`);
+  assert.deepEqual(checkOf({ state: 'overridden', reasons: [] }), { state: 'overridden', reasons: [] }, 'an older extension sends no actions');
+  assert.deepEqual(checkOf({ state: 'overridden', reasons: [], action: 'push' }), { state: 'overridden', reasons: [] }, 'one action as a word was never released, and is not read');
   assert.ok(!('check' in readPayload(picture(now, projectA), now).runs[0]) || readPayload(picture(now, projectA), now).runs[0].check === undefined, 'an older extension sends none');
 
   const { clock, admin, addMachine } = await withAdmin(t);

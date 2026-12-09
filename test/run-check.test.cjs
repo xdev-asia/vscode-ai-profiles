@@ -26,6 +26,7 @@ test('a failed check fails the run and names its command', () => {
 
 test('a verify that is still running decides nothing', () => {
   const result = runCheckState(run({ verify: { time: 200, running: true, checks: [check('npm test', false)] } }));
+  assert.deepEqual(result.reasons, ['The checks are running.'], 'and the run says so, not that no command ran');
   assert.equal(result.state, 'unchecked');
 });
 
@@ -69,7 +70,7 @@ test("a worker's own report never passes a run", () => {
 
 test('an override gives overridden with its reasons, until a verify finishes after it', () => {
   const override = { time: 300, action: 'merge', state: 'unchecked', reasons: ['No verify command ran on this run.'] };
-  assert.deepEqual(runCheckState(run({ override })), { state: 'overridden', reasons: override.reasons, action: 'merge' });
+  assert.deepEqual(runCheckState(run({ override })), { state: 'overridden', reasons: override.reasons, actions: ['merge'] });
   assert.equal(runCheckState(run({ override, verify: { time: 250, checks: [check('npm test', false)] } })).state, 'overridden');
   assert.equal(runCheckState(run({ override, verify: { time: 400, checks: [check('npm test')] } })).state, 'passed');
   assert.equal(runCheckState(run({ override, verify: { time: 400, checks: [check('npm test', false)] } })).state, 'failed');
@@ -298,6 +299,94 @@ test('a yes covers one action: a confirmed merge does not silence the push, and 
   assert.equal(deliveryCheck(run({ verify: passing }), 'push').state, 'passed');
 });
 
+test('the yes is kept for each action it was said to: after a merge and a push were confirmed, neither is asked about again', () => {
+  const confirmed = (extra = {}) => ({ time: 300, action: 'push', actions: ['merge', 'push'], state: 'unchecked', reasons: ['What was confirmed.'], ...extra });
+  const both = run({ override: confirmed() });
+  assert.deepEqual(runCheckState(both), { state: 'overridden', reasons: ['What was confirmed.'], actions: ['merge', 'push'] });
+  for (const action of ['merge', 'push']) {
+    const guard = callbacks();
+    assert.equal(guardDelivery(plan(), () => both, action, guard).title, 'Merge into main', action);
+    assert.deepEqual(guard.calls, []);
+    assert.equal(deliveryCheck(both, action).state, 'overridden');
+  }
+  // The check names the actions in one order, whatever the order they were confirmed in, and each once.
+  assert.deepEqual(runCheckState(run({ override: confirmed({ action: 'merge', actions: ['push', 'merge', 'push'] }) })).actions, ['merge', 'push']);
+  // An override saved with one action, before the list was kept, is read as a list of one.
+  const one = run({ override: { time: 300, action: 'push', state: 'unchecked', reasons: [] } });
+  assert.deepEqual(runCheckState(one).actions, ['push']);
+  assert.equal(deliveryCheck(one, 'push').state, 'overridden');
+  assert.equal(deliveryCheck(one, 'merge').state, 'unchecked');
+  // What is not an action is not read as one, and an override that names none covers none.
+  assert.deepEqual(runCheckState(run({ override: confirmed({ action: 'deploy', actions: ['deploy', 7, null, 'push'] }) })).actions, ['push']);
+  assert.deepEqual(runCheckState(run({ override: confirmed({ action: undefined, actions: 'push' }) })).actions, []);
+  const none = run({ override: { time: 300, state: 'unchecked', reasons: [] } });
+  assert.deepEqual(runCheckState(none).actions, []);
+  for (const action of ['merge', 'push']) assert.equal(deliveryCheck(none, action).state, 'unchecked');
+  // Work after the yes is not covered by it, for either action.
+  const later = run({ override: confirmed(), steps: [step('Implement'), step('Tests', { ended: 301 })] });
+  for (const action of ['merge', 'push']) assert.equal(guardDelivery(plan(), () => later, action, callbacks()).title, 'This run is not checked. Merge into main');
+});
+
+test('a change to several repositories that fails after the first leaves a trace: the override, and an audit entry that says it was partial', async () => {
+  const tree = (target, extra = {}) => ({ target, repo: `/w/${target}`, path: `/t/${target}`, branch: 'xdev/squad/1', base: 'b', commit: 'c1', ...extra });
+  const conflict = new Error('CONFLICT in web/a.ts');
+  const details = { runId: 'r1', state: 'unchecked', reasons: ['No verify command ran on this run.'] };
+  const cases = [
+    ['merge', { merged: 50 }],
+    ['push', { pushed: { remote: 'origin', branch: 'xdev/squad/1', time: 50 } }]
+  ];
+  for (const [action, made] of cases) {
+    // The first repository is changed, then the second fails.
+    const { state, current } = changing(run({ trees: [tree('api'), tree('web')] }));
+    const guard = callbacks();
+    const guarded = guardDelivery(plan({ apply: async () => { state.now = run({ trees: [tree('api', made), tree('web')] }); throw conflict; } }), current, action, guard);
+    guard.calls.length = 0;
+    await assert.rejects(guarded.apply(), error => error === conflict);
+    assert.deepEqual(guard.calls, [
+      ['override', action],
+      ['audit', 'user', `squad_${action}_unchecked`, false, { ...details, partial: true }, conflict]
+    ], action);
+
+    // Nothing was changed before it failed: no override, and the entry does not say partial.
+    const nothing = callbacks();
+    const untouched = run({ trees: [tree('api', made), tree('web')] });
+    const failing = guardDelivery(plan({ apply: async () => { throw conflict; } }), () => untouched, action, nothing);
+    nothing.calls.length = 0;
+    await assert.rejects(failing.apply(), error => error === conflict);
+    assert.deepEqual(nothing.calls, [['audit', 'user', `squad_${action}_unchecked`, false, details, conflict]], `${action}: what was made before does not count`);
+
+    // A repository that was pushed or merged again counts as changed.
+    const again = changing(run({ trees: [tree('api', made), tree('web')] }));
+    const repeated = callbacks();
+    const newer = action === 'merge' ? { merged: 60 } : { pushed: { ...made.pushed, time: 60 } };
+    const second = guardDelivery(plan({ apply: async () => { again.state.now = run({ trees: [tree('api', newer), tree('web')] }); throw conflict; } }), again.current, action, repeated);
+    repeated.calls.length = 0;
+    await assert.rejects(second.apply(), error => error === conflict);
+    assert.deepEqual(repeated.calls.map(call => call[0]), ['override', 'audit']);
+  }
+  // The other action of the run does not make this one partial: a push that landed while a merge failed.
+  const other = changing(run({ trees: [tree('api'), tree('web')] }));
+  const guard = callbacks();
+  const merging = guardDelivery(plan({ apply: async () => { other.state.now = run({ trees: [tree('api', cases[1][1]), tree('web')] }); throw conflict; } }), other.current, 'merge', guard);
+  guard.calls.length = 0;
+  await assert.rejects(merging.apply(), error => error === conflict);
+  assert.deepEqual(guard.calls, [['audit', 'user', 'squad_merge_unchecked', false, details, conflict]]);
+
+  // The run is gone, or the override cannot be saved: the error still goes on, and the entry says what is known.
+  const gone = changing(run({ trees: [tree('api'), tree('web')] }));
+  const lost = callbacks({ override: async () => { throw new Error('disk full'); } });
+  const unsaved = guardDelivery(plan({ apply: async () => { gone.state.now = run({ trees: [tree('api', { merged: 50 }), tree('web')] }); throw conflict; } }), gone.current, 'merge', lost);
+  lost.calls.length = 0;
+  await assert.rejects(unsaved.apply(), error => error === conflict);
+  assert.deepEqual(lost.calls, [['audit', 'user', 'squad_merge_unchecked', false, { ...details, partial: true, overrideSaved: false }, conflict]]);
+  const removed = changing(run({ trees: [tree('api'), tree('web')] }));
+  const after = callbacks();
+  const vanished = guardDelivery(plan({ apply: async () => { removed.state.now = undefined; throw conflict; } }), removed.current, 'merge', after);
+  after.calls.length = 0;
+  await assert.rejects(vanished.apply(), error => error === conflict);
+  assert.deepEqual(after.calls, [['audit', 'user', 'squad_merge_unchecked', false, details, conflict]]);
+});
+
 test('the guard does not change the plan it is given, and a run that is gone cannot be asked about', () => {
   const input = plan();
   const apply = input.apply;
@@ -315,7 +404,7 @@ test('a verify that is still running never gives passed or failed, whatever its 
     for (const time of [50, 100, 500]) {
       const result = runCheckState(run({ verify: { time, running: true, checks } }));
       assert.equal(result.state, 'unchecked', JSON.stringify({ time, checks: checks.length }));
-      assert.ok(result.reasons.includes('No verify command ran on this run.'));
+      assert.deepEqual(result.reasons, ['The checks are running.']);
     }
   }
   // A running verify does not undo an override: only a finished verify replaces it.
@@ -373,7 +462,7 @@ test('odd shapes of a run give a state and never throw', () => {
   assert.equal(runCheckState(shapes.blocked).state, 'unchecked');
   assert.deepEqual(runCheckState(shapes.missingSteps).reasons, ['No verify command ran on this run.']);
   assert.deepEqual(runCheckState(shapes.olderState).state, 'unchecked');
-  assert.deepEqual(runCheckState(shapes.emptyOverride), { state: 'overridden', reasons: [], action: 'push' });
+  assert.deepEqual(runCheckState(shapes.emptyOverride), { state: 'overridden', reasons: [], actions: ['push'] });
   assert.equal(runCheckState(shapes.missingChecks).state, 'unchecked');
 });
 
@@ -405,14 +494,33 @@ const noTestReports = [
   'tests were not executed', 'not executed', 'N/A', 'n/a', 'none', 'None.', 'no tests', 'No tests were run', 'skipped', 'Skipped: no database',
   'Chưa chạy được test', 'không chạy test',
   // As the earlier pattern read them.
-  'Tests were not run', 'did not run anything', 'could not run npm', 'could not run the suite', 'no tests exist', 'NO TESTS here', 'Skipped: no browser'
+  'Tests were not run', 'did not run anything', 'could not run npm', 'could not run the suite', 'no tests exist', 'NO TESTS here', 'Skipped: no browser',
+  // The shape the worker's schema asks for: the commands that ran and their outcome.
+  'Tests: not run', 'npm test: not run (command not allowed)', 'The tests could not be run', 'Tests have not been run', 'Tests weren\'t run', 'Tests weren’t run',
+  'npm test was not run', 'The suite was not run', 'npm test could not run: no database', 'Wrote the tests but could not run them', 'npm test: skipped',
+  'Not applicable', '0 passed', '0 tests', 'npm test: 0 passing', 'Tests: none', 'npm test:\n  not run'
 ];
 /** Reports of tests that ran, with words in them that an earlier pattern took for "no tests". */
 const testReports = [
   'npm test: 412 passed', '412 passed, 1 skipped', '40 passed, 0 skipped', 'All 30 tests passed; nothing was skipped', 'No tests failed: 40 passed',
   'Added 3 tests; no tests failed', 'Added a skipped-state badge; 5 passed', 'Ran it: 12 passed (no tests failing)', 'ran node --test, all green', '2 tests added and run',
-  'None failed; 12 passed', 'No test failures in 40 tests', 'Skipped 1, 40 passed'
+  'None failed; 12 passed', 'No test failures in 40 tests', 'Skipped 1, 40 passed',
+  // A count of passed tests above zero says that tests ran, whatever else the report says.
+  'Skipped: 0, Passed: 12', 'npm test: 12 passed, 0 failed', 'node --test: 40 passed; lint: not run', 'not run on Windows; 3 passed on Linux', '10 passed', '100 tests passed',
+  'passed=7', 'The run did not run into a failure: all green'
 ];
+
+test('reading what a worker says about its tests stays quick on long texts made to make a pattern try again and again', () => {
+  const flagged = tests => runCheckState(run({ steps: [step('Implement', { tests })] })).reasons.includes('Implement step 1 reported that no tests ran.');
+  // Texts made to make a pattern try again and again: long runs of what each part of it starts with.
+  const hard = [
+    '1 '.repeat(50_000), '12 a '.repeat(30_000), 'not '.repeat(50_000), 'not be '.repeat(30_000), 'pass '.repeat(40_000), 'no test '.repeat(30_000),
+    ': '.repeat(60_000), 'the tests were '.repeat(10_000), `${' '.repeat(100_000)}x`, `${'0 '.repeat(50_000)}`, 'n\'t '.repeat(40_000), 'tests '.repeat(40_000)
+  ];
+  const began = Date.now();
+  for (const text of hard) assert.equal(typeof flagged(text), 'boolean');
+  assert.ok(Date.now() - began < 2_000, `took ${Date.now() - began} ms`);
+});
 
 test('a report that says no tests ran is told from a report of tests that ran', () => {
   const line = 'Implement step 1 reported that no tests ran.';

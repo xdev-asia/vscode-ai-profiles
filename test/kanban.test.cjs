@@ -248,12 +248,16 @@ test('the cards of a finished run carry its check state, those of an active run 
 
 test('the card of a run that went ahead unchecked says whether it was merged or pushed', () => {
   const tree = { target: '.', repo: '/w', path: '/t', branch: 'xdev/squad/1', base: 'b', commit: 'c' };
-  const override = action => ({ time: 9, action, state: 'unchecked', reasons: ['No verify command ran on this run.'] });
-  const runs = ['merge', 'push'].map(action => run(action, [step('Implement', 'done')], { status: 'done', trees: [tree], override: override(action) }));
+  const override = (action, actions) => ({ time: 9, action, ...(actions ? { actions } : {}), state: 'unchecked', reasons: ['No verify command ran on this run.'] });
+  const card = (id, saved) => run(id, [step('Implement', 'done')], { status: 'done', trees: [tree], override: saved });
+  // The first two as an override was saved before it kept a list; the third after both were confirmed.
+  const runs = [card('merge', override('merge')), card('push', override('push')), card('both', override('merge', ['push', 'merge']))];
   const board = kanbanBoard({ busyRuns: [], runs });
-  assert.deepEqual(findCard(board, 'step:push:0').check, { state: 'overridden', reasons: ['No verify command ran on this run.'], action: 'push' });
+  assert.deepEqual(findCard(board, 'step:push:0').check, { state: 'overridden', reasons: ['No verify command ran on this run.'], actions: ['push'] });
+  assert.deepEqual(findCard(board, 'step:both:0').check.actions, ['merge', 'push']);
   const { post, $$ } = mount();
   post({ type: 'board', board });
   assert.equal($$('[data-id="step:merge:0"] .badge')[1].textContent, 'merged unchecked');
   assert.equal($$('[data-id="step:push:0"] .badge')[1].textContent, 'pushed unchecked');
+  assert.equal($$('[data-id="step:both:0"] .badge')[1].textContent, 'merged and pushed unchecked');
 });

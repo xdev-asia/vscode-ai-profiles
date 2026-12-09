@@ -92,7 +92,7 @@ test('a finished run carries its check state with at most five reasons of 200 ch
   assert.deepEqual(payload.runs[2].check, { state: 'failed', reasons: ['1 verify command failed.'] }, 'only the state and the reasons, and no command');
 });
 
-test('failed checks leave the machine as a count, never as the text of a command, and an overridden run says which action', () => {
+test('failed checks leave the machine as a count, never as the text of a command, and an overridden run says which actions', () => {
   const trees = [{ target: '.', branch: 'b', commit: 'c' }];
   const base = { prompt: 'P', time: now - 9_000, finished: now - 1000, status: 'done', steps: [{ role: 'Implement', status: 'done', tests: 'ok' }], trees };
   // A shape of secret that the redaction does not know: only leaving the command out keeps it on the machine.
@@ -104,13 +104,15 @@ test('failed checks leave the machine as a count, never as the text of a command
     { ...base, id: 'f2', verify: { time: now, checks: [failed(commands[0]), { repo: '.', ok: true, command: 'npm run build', code: 0 }, failed(commands[1])] } },
     { ...base, id: 'o1', override: { time: now, action: 'merge', state: 'failed', reasons: lines } },
     { ...base, id: 'o2', override: { time: now, action: 'push', state: 'unchecked', reasons: ['No verify command ran on this run.'] } },
+    { ...base, id: 'o3', override: { time: now, action: 'merge', actions: ['push', 'merge'], state: 'unchecked', reasons: ['No verify command ran on this run.'] } },
     { ...base, id: 'u1' }
   ] }));
   assert.deepEqual(payload.runs.map(run => run.check), [
     { state: 'failed', reasons: ['1 verify command failed.'] },
     { state: 'failed', reasons: ['2 verify commands failed.'] },
-    { state: 'overridden', reasons: ['2 verify commands failed.'], action: 'merge' },
-    { state: 'overridden', reasons: ['No verify command ran on this run.'], action: 'push' },
+    { state: 'overridden', reasons: ['2 verify commands failed.'], actions: ['merge'] },
+    { state: 'overridden', reasons: ['No verify command ran on this run.'], actions: ['push'] },
+    { state: 'overridden', reasons: ['No verify command ran on this run.'], actions: ['merge', 'push'] },
     { state: 'unchecked', reasons: ['No verify command ran on this run.'] }
   ]);
   assert.ok(!JSON.stringify(payload).includes('hunter2'));

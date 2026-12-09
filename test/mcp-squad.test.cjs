@@ -1215,13 +1215,13 @@ const waitFor = async (found, what) => {
   }
 };
 /** A Squad whose worktrees are in a folder that exists, so that the checks of a run can run; `check` answers each command. */
-async function squadWithChecks(tasks, check = async () => ({ code: 0, output: 'ok', ms: 1 }), respond) {
+async function squadWithChecks(tasks, check = async () => ({ code: 0, output: 'ok', ms: 1 }), respond, approver = 'human') {
   const squad = await squadWith(roleNames, respond);
   squad.worktrees.create = async (folder, id) => ({ repo: folder, path: tmpdir(), branch: `xdev/squad/${id.slice(0, 8)}`, base: 'base0' });
   squad.chat.host.verifyCommands = () => ['npm test'];
   squad.chat.host.check = check;
   await squad.chat.submitPlan({ request: 'Build', summary: 'Steps', tasks });
-  await (await squad.chat.approve(squad.chat.snapshot().plan.id)).finished;
+  await (await squad.chat.approve(squad.chat.snapshot().plan.id, undefined, approver)).finished;
   return { ...squad, id: squad.chat.snapshot().runs[0].id };
 }
 
@@ -1302,4 +1302,140 @@ test('discarding a file makes the checks of a run old until they run again', { t
   await new Promise(resolve => setTimeout(resolve, 2));
   await chat.verifyRun(id);
   assert.equal(runCheckState(chat.run(id)).state, 'passed');
+});
+
+test('the checks of a run do not start while Lead reviews a step of it, when no step is marked as working', { timeout: 20_000 }, async () => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const tasks = [{ role: 'Implement', brief: 'a' }, { role: 'Tests', brief: 'b' }];
+  const { chat, id, runs } = await squadWithChecks(tasks, undefined, request => request.mode === 'gate' ? held : undefined, 'ai+human');
+  const step = await chat.runStep(id);
+  await waitFor(() => runs.some(request => request.mode === 'gate'), 'the review starting');
+  // The step is done and its reviewer reads the worktree: the run is busy, and no step says so.
+  assert.deepEqual(chat.run(id).steps.map(item => item.status), ['done', 'pending']);
+  assert.equal(chat.busyRun(id), true);
+  await assert.rejects(chat.verifyRun(id), { message: 'A step of this run is working. Run the checks when it ends.' });
+  assert.deepEqual(chat.snapshot().checkingRuns, []);
+  release();
+  await step.finished;
+  assert.equal((await chat.verifyRun(id)).length, 1);
+});
+
+/** Saves on a run what a window leaves when it is closed while the checks run: a verify that is still running, with what it had. */
+const leaveChecks = async (chat, id) => {
+  const state = structuredClone(chat.storage.get('squadChat.v1'));
+  state.runs.find(run => run.id === id).verify = { started: 5, time: 6, running: true, checks: [{ repo: '.', command: 'npm test', ok: true, code: 0, ms: 1, output: 'ok' }] };
+  await chat.storage.update('squadChat.v1', state);
+};
+
+test('checks that a closed window left running decide nothing: the run is not checked, and Run Checks works again', { timeout: 20_000 }, async () => {
+  const { runCheckState } = require('../dist/run-check.js');
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const { chat, id } = await squadWithChecks([{ role: 'Implement', brief: 'a' }, { role: 'Tests', brief: 'b' }], async () => { await held; return { code: 0, output: 'ok', ms: 1 }; });
+  await (await chat.runStep(id)).finished;
+  await (await chat.runStep(id)).finished;
+  assert.equal(chat.run(id).status, 'done');
+  await leaveChecks(chat, id);
+
+  // Nothing runs in this window, so the flag is from a window that is gone; its partial checks are not kept either.
+  assert.equal(chat.run(id).verify, undefined);
+  const shown = chat.snapshot();
+  assert.deepEqual(shown.checkingRuns, []);
+  const run = shown.runs.find(item => item.id === id);
+  assert.equal(run.verify, undefined);
+  assert.equal(run.check.state, 'unchecked');
+  assert.equal(run.check.reasons[0], 'No verify command ran on this run.');
+
+  const checks = chat.verifyRun(id);
+  await waitFor(() => chat.run(id).verify?.running, 'the checks starting');
+  assert.deepEqual(chat.snapshot().checkingRuns, [id], 'the view is told which runs are checked now, in this window');
+  assert.equal(chat.run(id).verify.checks.length, 0, 'nothing of the left verify came back');
+  release();
+  assert.equal((await checks).length, 1);
+  assert.deepEqual(chat.snapshot().checkingRuns, []);
+  assert.equal(runCheckState(chat.run(id)).state, 'passed');
+  assert.equal(chat.storage.get('squadChat.v1').runs.find(item => item.id === id).verify.running, undefined);
+});
+
+test('a window that is reloaded while the checks of a run are running shows the run as not checked, and its Run Checks works', { timeout: 20_000 }, async () => {
+  const { runCheckState } = require('../dist/run-check.js');
+  // The checks of the window that is closed never end; those of the window that opens after it do.
+  let closed = true;
+  const check = () => closed ? new Promise(() => {}) : Promise.resolve({ code: 0, output: 'ok', ms: 1 });
+  const { chat, id } = await squadWithChecks([{ role: 'Implement', brief: 'a' }], check);
+  await (await chat.runStep(id)).finished;
+  void chat.verifyRun(id);
+  await waitFor(() => chat.run(id).verify?.running, 'the checks starting');
+  assert.deepEqual(chat.snapshot().checkingRuns, [id]);
+  assert.equal(chat.storage.get('squadChat.v1').runs[0].verify.running, true, 'the flag is saved, and the window closes with it');
+
+  // The same saved state in a new window, as after Reload Window.
+  const reloaded = new SquadChat(chat.storage, chat.accounts, chat.squad, () => {}, chat.host);
+  const shown = reloaded.snapshot();
+  assert.deepEqual(shown.checkingRuns, []);
+  assert.equal(shown.runs[0].verify, undefined);
+  assert.deepEqual(shown.runs[0].check, { state: 'unchecked', reasons: ['No verify command ran on this run.', 'Implement step 1 reported that no tests ran.'] });
+  closed = false;
+  assert.equal((await reloaded.verifyRun(id)).length, 1);
+  assert.deepEqual(reloaded.snapshot().checkingRuns, []);
+  assert.equal(runCheckState(reloaded.run(id)).state, 'passed');
+});
+
+test('a flag left on the checks of a run does not keep a step from starting', { timeout: 20_000 }, async () => {
+  const { chat, id } = await squadWithChecks([{ role: 'Implement', brief: 'a' }, { role: 'Tests', brief: 'b' }]);
+  await (await chat.runStep(id)).finished;
+  await leaveChecks(chat, id);
+  await (await chat.runStep(id)).finished;
+  assert.equal(chat.run(id).steps[1].status, 'done');
+  // The write of the step saved the run without what the closed window left.
+  assert.equal(chat.storage.get('squadChat.v1').runs.find(item => item.id === id).verify, undefined);
+});
+
+test('Stop of a run stops its checks: no later command starts, and nothing of them is kept', { timeout: 20_000 }, async () => {
+  const calls = [];
+  const check = (_cwd, command, signal) => new Promise(resolve => {
+    calls.push(command);
+    signal.addEventListener('abort', () => resolve({ code: null, output: '[xDev] Stopped.', ms: 1 }), { once: true });
+  });
+  const { chat, id } = await squadWithChecks([{ role: 'Implement', brief: 'a' }], check);
+  chat.host.verifyCommands = () => ['npm test', 'npm run lint'];
+  await (await chat.runStep(id)).finished;
+  // Stop of this run, and Stop of everything.
+  for (const stop of [() => chat.cancel(id), () => chat.cancel()]) {
+    calls.length = 0;
+    const stopped = assert.rejects(chat.verifyRun(id), { message: 'The checks were stopped.' });
+    await waitFor(() => calls.length === 1 && chat.run(id).verify?.running, 'the checks starting');
+    chat.cancel('another-run');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.deepEqual(chat.snapshot().checkingRuns, [id], 'Stop of another run leaves these checks running');
+    stop();
+    await stopped;
+    assert.deepEqual(calls, ['npm test']);
+    assert.equal(chat.run(id).verify, undefined, 'checks that were stopped decided nothing');
+    assert.deepEqual(chat.snapshot().checkingRuns, []);
+  }
+  // The checks can run again, to their end.
+  chat.host.check = async () => ({ code: 0, output: 'ok', ms: 1 });
+  assert.equal((await chat.verifyRun(id)).length, 2);
+});
+
+test('checks whose result cannot be saved do not hold the run: a step starts, and the checks can run again', { timeout: 20_000 }, async () => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const { chat, id } = await squadWithChecks([{ role: 'Implement', brief: 'a' }, { role: 'Tests', brief: 'b' }], async () => { await held; return { code: 0, output: 'ok', ms: 1 }; });
+  await (await chat.runStep(id)).finished;
+  const { update } = chat.storage;
+  const checks = chat.verifyRun(id);
+  const failed = assert.rejects(checks, { message: 'The disk is full.' });
+  await waitFor(() => chat.run(id).verify?.running, 'the checks starting');
+  chat.storage.update = async () => { throw new Error('The disk is full.'); };
+  release();
+  await failed;
+  chat.storage.update = update;
+  assert.deepEqual(chat.snapshot().checkingRuns, [], 'the run is not held by checks that ended');
+  assert.equal(chat.run(id).verify, undefined, 'the flag that could not be cleared is read as nothing');
+  assert.equal((await chat.verifyRun(id)).length, 1, 'a second call starts the checks again and does not return the failed ones');
+  await (await chat.runStep(id)).finished;
+  assert.equal(chat.run(id).steps[1].status, 'done');
 });

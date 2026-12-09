@@ -568,10 +568,14 @@ test('a finished run shows its check state with the reasons in a tooltip, an old
     { ...base, id: 'o', status: 'done' },
     { ...base, id: 'a', status: 'active', check },
     { ...base, id: 'f', status: 'stopped', check: { state: 'failed', reasons: ['npm test failed with exit code 1.'] } },
-    { ...base, id: 'p', status: 'done', check: { state: 'overridden', reasons: [], action: 'push' } },
-    { ...base, id: 'm', status: 'done', check: { state: 'overridden', reasons: [], action: 'merge' } }
+    { ...base, id: 'p', status: 'done', check: { state: 'overridden', reasons: [], actions: ['push'] } },
+    { ...base, id: 'm', status: 'done', check: { state: 'overridden', reasons: [], actions: ['merge'] } },
+    { ...base, id: 'b', status: 'done', check: { state: 'overridden', reasons: [], actions: ['merge', 'push'] } },
+    { ...base, id: 'n', status: 'done', check: { state: 'overridden', reasons: [], actions: [] } }
   ] }));
-  const [checked, older, active, failed, pushed, merged] = ui.$$('#run-list li.run');
+  const [checked, older, active, failed, pushed, merged, both, unnamed] = ui.$$('#run-list li.run');
+  assert.match(both.querySelector('small').textContent, /· merged and pushed unchecked$/);
+  assert.match(unnamed.querySelector('small').textContent, /· merged unchecked$/, 'an override that names no action keeps the older word');
   assert.match(checked.querySelector('small').textContent, /· not checked$/);
   assert.equal(checked.querySelector('small .check').title, 'No verify command ran on this run.\nTests step 2 reported that no tests ran.');
   assert.doesNotMatch(older.querySelector('small').textContent, /checked|checks/);
@@ -588,16 +592,19 @@ test('Run Checks is offered on a run with worktrees while no step works, and the
   const base = { prompt: 'Work', request: 'Work', time: 0, finished: 60_000, approver: 'human', costUsd: 0, sessions: [], status: 'done', trees: [tree] };
   const step = status => ({ ...job('Implement'), status });
   const unchecked = { state: 'unchecked', reasons: ['No verify command ran on this run.'] };
-  ui.post(state({ busyRuns: ['w'], runs: [
+  // The checks that run in this window are named in checkingRuns. A flag saved on the run is from a window that may be gone.
+  const runs = [
     { ...base, id: 'd', steps: [step('done')], check: unchecked },
-    { ...base, id: 'v', steps: [step('done')], check: unchecked, verify: { started: 1, time: 2, running: true, checks: [] } },
+    { ...base, id: 'v', steps: [step('done')], check: unchecked },
     { ...base, id: 'p', status: 'active', finished: undefined, steps: [step('done'), step('pending')] },
     { ...base, id: 't', status: 'active', finished: undefined, steps: [step('terminal')] },
     { ...base, id: 'r', status: 'active', finished: undefined, steps: [step('running')] },
     { ...base, id: 'w', status: 'active', finished: undefined, steps: [step('pending')] },
-    { ...base, id: 'n', steps: [step('done')], trees: [] }
-  ] }));
-  const [done, checking, waiting, terminal, running, working, text] = ui.$$('#run-list li.run');
+    { ...base, id: 'n', steps: [step('done')], trees: [] },
+    { ...base, id: 's', steps: [step('done')], check: unchecked, verify: { started: 1, time: 2, running: true, checks: [] } }
+  ];
+  ui.post(state({ busyRuns: ['w'], checkingRuns: ['v'], runs }));
+  const [done, checking, waiting, terminal, running, working, text, left] = ui.$$('#run-list li.run');
   const button = (item, label) => [...item.querySelectorAll(':scope > .actions button')].find(control => control.textContent === label);
   const labels = item => [...item.querySelectorAll(':scope > .actions button')].map(control => control.textContent);
 
@@ -608,10 +615,27 @@ test('Run Checks is offered on a run with worktrees while no step works, and the
   assert.equal(button(checking, 'Run Checks').disabled, true, 'not twice at once');
   assert.match(checking.querySelector('small').textContent, /· checking…$/);
   assert.doesNotMatch(checking.querySelector('small').textContent, /not checked/);
+  assert.equal(button(checking, 'Stop Checks').disabled, false, 'a command that does not end can be stopped');
+  for (const item of [done, waiting, left]) assert.equal(button(item, 'Stop Checks'), undefined);
+
+  assert.equal(button(left, 'Run Checks').disabled, false, 'a flag left on the run by a closed window does not hold the button');
+  assert.match(left.querySelector('small').textContent, /· not checked$/);
 
   assert.equal(button(waiting, 'Run Checks').disabled, false, 'a run with a step still to run can be checked');
   for (const [name, item] of Object.entries({ terminal, running, working, text })) assert.equal(button(item, 'Run Checks'), undefined, name);
 
-  ui.click(button(done, 'Run Checks'));
+  // The checks ended: the same runs without the id show the button again.
+  ui.post(state({ busyRuns: ['w'], checkingRuns: [], runs }));
+  const after = ui.$$('#run-list li.run')[1];
+  assert.equal(button(after, 'Run Checks').disabled, false);
+  assert.match(after.querySelector('small').textContent, /· not checked$/);
+
+  ui.click(button(ui.$$('#run-list li.run')[0], 'Run Checks'));
   assert.deepEqual(ui.last('runVerify'), { type: 'squadChat', action: 'runVerify', id: 'd' });
+
+  // Stop Checks is the Stop of that run.
+  const other = mount();
+  other.post(state({ busyRuns: ['w'], checkingRuns: ['v'], runs }));
+  other.click(button(other.$$('#run-list li.run')[1], 'Stop Checks'));
+  assert.deepEqual(other.last('stop'), { type: 'squadChat', action: 'stop', id: 'v' });
 });

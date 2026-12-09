@@ -4,6 +4,8 @@
   const vscode = acquireVsCodeApi();
   const titles = { backlog: 'Backlog', running: 'Running', blocked: 'Blocked', review: 'Review', done: 'Done' };
   const checkText = { unchecked: 'not checked', passed: 'checked', failed: 'checks failed', overridden: 'merged unchecked' };
+  // An overridden run says what the person went ahead with: a merge, a push, or both.
+  const overriddenText = actions => (pushed => pushed && (actions ?? []).includes('merge') ? 'merged and pushed unchecked' : pushed ? 'pushed unchecked' : checkText.overridden)((actions ?? []).includes('push'));
   const statusText = { planned: 'planned', pending: 'to do', running: 'working', terminal: 'in a terminal', done: 'done', blocked: 'needs an answer', failed: 'failed', skipped: 'skipped' };
   const $ = selector => document.querySelector(selector);
   let cards = new Map();
@@ -45,8 +47,7 @@
     const badges = element('span', 'badges');
     badges.append(element('span', 'badge', statusText[card.status] || card.status));
     if (card.check) {
-      // An overridden run says what the person went ahead with.
-      const words = card.check.state === 'overridden' && card.check.action === 'push' ? 'pushed unchecked' : checkText[card.check.state] || card.check.state;
+      const words = card.check.state === 'overridden' ? overriddenText(card.check.actions) : checkText[card.check.state] || card.check.state;
       const check = element('span', 'badge check', words);
       check.title = card.check.reasons.join('\n');
       badges.append(check);

@@ -444,10 +444,12 @@ function mountSquadChat(vscode, roles) {
     // A run is locked only while its own step works; the other runs stay usable.
     const blocked = Boolean(pending) || Boolean(snapshot.remote);
     const busyRuns = new Set(snapshot.busyRuns ?? (snapshot.busy ? runs.map(run => run.id) : []));
+    // The checks that run now, in this window. A flag saved on a run may be from a window that was closed.
+    const checkingRuns = new Set(snapshot.checkingRuns ?? []);
     for (const id of diffs.keys()) if (!runs.some(run => run.id === id)) diffs.delete(id);
     const deployTargets = lastState?.sync?.deploy ?? {};
     const deployFor = target => deployTargets[target] ?? deployTargets[target.split('/').at(-1)];
-    const key = JSON.stringify(runs) + String(blocked) + JSON.stringify([...busyRuns]) + String((snapshot.working ?? []).length) + JSON.stringify([...diffs]) + JSON.stringify(deployTargets);
+    const key = JSON.stringify(runs) + String(blocked) + JSON.stringify([...busyRuns]) + JSON.stringify([...checkingRuns]) + String((snapshot.working ?? []).length) + JSON.stringify([...diffs]) + JSON.stringify(deployTargets);
     if (key === runsKey) return;
     runsKey = key;
     const ready = run => run.batch && run.status !== 'active' && !run.combined && !run.combinedInto && (run.trees ?? []).some(tree => tree.commit && !tree.merged);
@@ -467,9 +469,11 @@ function mountSquadChat(vscode, roles) {
       const where = trees.filter(tree => tree.target !== '.').map(tree => tree.target).join(' + ');
       const line = element('small', `${where ? `${where} · ` : ''}${branch ?? 'text only'} · ${run.status} · ${approvedBy}${files}${took}${cost}`);
       // While the verify commands run there is no state yet. Only a finished run has one; a run saved before it existed has none.
-      if (run.verify?.running) line.append(element('span', ' · checking…', 'check'));
+      if (checkingRuns.has(run.id)) line.append(element('span', ' · checking…', 'check'));
       else if (run.status !== 'active' && run.check) {
-        const words = run.check.state === 'overridden' && run.check.action === 'push' ? 'pushed unchecked'
+        // An overridden run says what the person went ahead with: a merge, a push, or both.
+        const done = run.check.state === 'overridden' ? run.check.actions ?? [] : [];
+        const words = done.includes('push') ? (done.includes('merge') ? 'merged and pushed unchecked' : 'pushed unchecked')
           : { unchecked: 'not checked', passed: 'checked', failed: 'checks failed', overridden: 'merged unchecked' }[run.check.state] ?? run.check.state;
         const check = element('span', ` · ${words}`, 'check');
         check.title = (run.check.reasons ?? []).join('\n');
@@ -594,7 +598,9 @@ function mountSquadChat(vscode, roles) {
         button('Full diff', 'runDiff', {}, active || !committed);
         // The verify commands are what makes a run checked. A step that works changes the files they would read.
         if (!working && !run.steps.some(step => step.status === 'running' || step.status === 'terminal')) {
-          button('Run Checks', 'runVerify', {}, busy || Boolean(run.verify?.running)).title = 'Runs the verify commands (xdevAi.sdlc.verifyCommands) in the worktrees of this run. A run is checked when they pass after its last step.';
+          button('Run Checks', 'runVerify', {}, busy || checkingRuns.has(run.id)).title = 'Runs the verify commands (xdevAi.sdlc.verifyCommands) in the worktrees of this run. A run is checked when they pass after its last step.';
+          // A command that does not end is stopped here; checks that were stopped decide nothing.
+          if (checkingRuns.has(run.id)) button('Stop Checks', 'stop', {}, Boolean(pending));
         }
         button(trees.every(tree => !tree.commit || tree.merged) && trees.some(tree => tree.merged) ? 'Merged' : 'Merge', 'runMerge', {},
           active || busy || !trees.some(tree => tree.commit && !tree.merged));
