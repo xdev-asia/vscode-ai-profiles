@@ -466,9 +466,10 @@ function mountSquadChat(vscode, roles) {
       const approvedBy = { human: 'you approve', 'ai+human': 'AI reviews, you approve', ai: 'AI approves' }[run.approver ?? 'human'];
       const where = trees.filter(tree => tree.target !== '.').map(tree => tree.target).join(' + ');
       const line = element('small', `${where ? `${where} · ` : ''}${branch ?? 'text only'} · ${run.status} · ${approvedBy}${files}${took}${cost}`);
-      // Only a finished run has a check state; a run saved before it existed has none.
-      if (run.status !== 'active' && run.check) {
-        const words = run.check.state === 'overridden' && run.override?.action === 'push' ? 'pushed unchecked'
+      // While the verify commands run there is no state yet. Only a finished run has one; a run saved before it existed has none.
+      if (run.verify?.running) line.append(element('span', ' · checking…', 'check'));
+      else if (run.status !== 'active' && run.check) {
+        const words = run.check.state === 'overridden' && run.check.action === 'push' ? 'pushed unchecked'
           : { unchecked: 'not checked', passed: 'checked', failed: 'checks failed', overridden: 'merged unchecked' }[run.check.state] ?? run.check.state;
         const check = element('span', ` · ${words}`, 'check');
         check.title = (run.check.reasons ?? []).join('\n');
@@ -591,6 +592,10 @@ function mountSquadChat(vscode, roles) {
         });
         actions.append(changes);
         button('Full diff', 'runDiff', {}, active || !committed);
+        // The verify commands are what makes a run checked. A step that works changes the files they would read.
+        if (!working && !run.steps.some(step => step.status === 'running' || step.status === 'terminal')) {
+          button('Run Checks', 'runVerify', {}, busy || Boolean(run.verify?.running)).title = 'Runs the verify commands (xdevAi.sdlc.verifyCommands) in the worktrees of this run. A run is checked when they pass after its last step.';
+        }
         button(trees.every(tree => !tree.commit || tree.merged) && trees.some(tree => tree.merged) ? 'Merged' : 'Merge', 'runMerge', {},
           active || busy || !trees.some(tree => tree.commit && !tree.merged));
         button(trees.some(tree => tree.pushed) ? 'Push again' : 'Push & MR', 'runPush', {}, active || busy || !committed, committed && !active && !pushed.length ? 'accent' : undefined);

@@ -10,7 +10,9 @@
   // The words for a finished run's check state, the reasons as a tooltip; nothing for a run that has none.
   const checkWords = check => {
     if (!check) return [];
-    const words = element('span', 'check', ` · ${checkStates[check.state] ?? check.state}`);
+    // An overridden run says what the person went ahead with.
+    const state = check.state === 'overridden' && check.action === 'push' ? 'pushed unchecked' : checkStates[check.state] ?? check.state;
+    const words = element('span', 'check', ` · ${state}`);
     words.title = (check.reasons ?? []).join('\n');
     return [words];
   };
@@ -108,7 +110,7 @@
       ? `Plan waiting for approval: ${overview.plan.tasks.map(task => `${task.role}: ${task.brief}`).join(' · ')}` : '';
 
     rows('runs', overview.runs, run => [
-      cell(run.title), cell([runStates[run.state] ?? run.state, ...checkWords(run.check)], `state state-${run.state}`), cell(run.question ? `${run.step} — ${run.question}` : run.step ?? ''),
+      cell(run.title), cell([runStates[run.state] ?? run.state, ...checkWords(run.check)], `state state-${run.check?.state === 'failed' ? 'failed' : run.state}`), cell(run.question ? `${run.step} — ${run.question}` : run.step ?? ''),
       cell(run.branch ?? '', 'mono'), cell(run.costUsd ? `$${run.costUsd.toFixed(2)}` : '', 'number')
     ], 'No Squad runs yet. Ask Lead for a plan in Squad Chat, then approve it.');
 

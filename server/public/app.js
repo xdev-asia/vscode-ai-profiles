@@ -512,6 +512,8 @@ function showDrawer(wide, ...kids) {
 function closeDrawer() { clearInterval(logTimer); shown = null; drawer.hidden = true; }
 const drawerHead = (title, sub) => el('header', { style: 'display:flex;gap:10px;align-items:start' }, el('div', { style: 'margin-right:auto' }, el('h2', { text: title }), el('p', { class: 'sub', text: sub })), el('button', { class: 'btn', type: 'button', text: 'Đóng', onclick: closeDrawer }));
 const CHECK_WORDS = { unchecked: 'Chưa kiểm', passed: 'Đạt', failed: 'Hỏng', overridden: 'Đã merge khi chưa kiểm' };
+// An overridden run says what went ahead; an older extension does not send it.
+const checkWords = check => check.state === 'overridden' && check.action === 'push' ? 'Đã push khi chưa kiểm' : CHECK_WORDS[check.state] ?? check.state;
 function runFacts(run) {
   const flow = S.workflows.find(item => item.p === run.p && item.m === run.m && item.runs?.includes(run.id)), link = run.mr && /^https?:\/\//.test(run.mr);
   return [
@@ -521,7 +523,7 @@ function runFacts(run) {
       run.branch && [el('dt', { text: 'Nhánh' }), el('dd', {}, el('code', { text: run.branch }))],
       el('dt', { text: 'Merge request' }), el('dd', {}, link ? el('a', { href: run.mr, target: '_blank', rel: 'noopener noreferrer', text: run.mr }) : 'Chưa có'),
       run.verify && [el('dt', { text: 'Verify' }), el('dd', { text: `${run.verify.passed} đạt · ${run.verify.failed} hỏng · ${ago(mins(run.verify.time))}` })],
-      run.check && [el('dt', { text: 'Kiểm tra' }), el('dd', {}, el('span', { text: CHECK_WORDS[run.check.state] ?? run.check.state }), (run.check.reasons ?? []).map(reason => el('div', { class: 'sub', text: reason })))],
+      run.check && [el('dt', { text: 'Kiểm tra' }), el('dd', {}, el('span', { text: checkWords(run.check) }), (run.check.reasons ?? []).map(reason => el('div', { class: 'sub', text: reason })))],
       el('dt', { text: 'Tổng' }), el('dd', { text: `${usd(run.cost)} · ${compact(run.tokens)} token` })),
     run.note && open(run) && el('p', { class: `note ${run.state === 'failed' ? 'bad' : 'ask'}` }, el('b', { text: run.state === 'failed' ? 'Lỗi: ' : 'Đang hỏi: ' }), run.note),
     table([['Bước'], ['Trạng thái'], ['Lần', true], ['Token', true], ['Chi phí', true], ['Phút', true]], run.steps.map((step, index) => ({ cells: [two(`${index + 1}. ${step.role}`, `${step.model} · ${step.effort}`), status(step.status),

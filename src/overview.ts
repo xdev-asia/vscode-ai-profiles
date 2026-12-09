@@ -1,7 +1,7 @@
 import type { AccountUsage } from './account-usage';
 import type { AuditEntry } from './audit';
 import type { McpPanelState } from './mcp-control';
-import { runCheck, type RunCheck } from './run-check';
+import { shownCheck, type RunCheck } from './run-check';
 import type { RunRecord } from './squad-chat';
 import { terminalProfileId, terminalProviders, type TerminalProfile } from './terminal-profiles';
 import type { OpenTerminalInfo } from './terminal-restore';
@@ -63,7 +63,7 @@ export interface Overview {
   runs: {
     id: string; title: string; status: RunRecord['status']; state: RunState; step?: string; question?: string;
     costUsd: number; branch?: string; startedAt: string;
-    /** The check state of a run that is not active. */
+    /** The check state of a run that is not active and has a worktree. */
     check?: RunCheck;
   }[];
   /**
@@ -132,7 +132,7 @@ export function overviewData(source: OverviewSource): Overview {
       step: step ? `${step.role} (${index + 1}/${run.steps.length})` : undefined,
       question: state === 'blocked' && step?.question ? clip(step.question, 200) : undefined,
       costUsd: Number(run.costUsd.toFixed(4)), branch: run.trees?.[0]?.branch, startedAt: new Date(run.time).toISOString(),
-      ...(run.status !== 'active' ? { check: runCheck(run) } : {})
+      ...(check => check ? { check } : {})(shownCheck(run))
     };
   });
 

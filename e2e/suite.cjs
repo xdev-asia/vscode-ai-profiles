@@ -189,29 +189,56 @@ exports.run = async () => {
     }
   });
 
-  await mainStep('merging a run that nothing checked warns first, and the confirmed merge is recorded and read as overridden', async () => {
+  await mainStep('merging a run whose Tests step reports "not run" warns first, and the warning and the confirmed merge are recorded', async () => {
     const { client: session, call } = await client();
     try {
       // A run of its own, with a committed file: the runs of the steps before are finished with nothing to merge, or are combined later.
+      // Its Implement step reports tests that passed and its Tests step reports that it ran none.
       const { plan } = await call('xdev_squad_submit_plan', {
-        request: 'Trial: a file nobody checked', summary: 'One task', tasks: [{ role: 'Implement', brief: 'Create UNCHECKED.md.', account }]
+        request: 'Trial: a file nobody checked', summary: 'Implement, then tests that do not run',
+        tasks: [
+          { role: 'Implement', brief: 'Create UNCHECKED.md.\nReport tests: 3 passed', account },
+          { role: 'Tests', brief: 'Test what UNCHECKED.md says.\nReport tests: not run', account }
+        ]
       });
       const { run } = await within(call('xdev_squad_approve_plan', { planId: plan.id }), 60_000, 'Approving the plan');
-      await call('xdev_squad_run_step', { runId: run.id, waitSeconds: 0 });
-      const state = await within(call('xdev_squad_wait', { runId: run.id, seconds: 60 }), 70_000, 'Waiting for the run');
-      if (!state.finished || state.run.status !== 'done' || !state.run.repositories?.[0]?.commit) throw new Error(`the run is not finished and committed: ${JSON.stringify(state.run)}`);
-      // The stand-in worker reports no tests and nothing ran the verify commands.
+      const first = await within(call('xdev_squad_run_step', { runId: run.id, waitSeconds: 60 }), 70_000, 'The Implement step');
+      if (first.run.steps[0]?.status !== 'done') throw new Error(`the Implement step did not finish: ${JSON.stringify(first.run)}`);
+      const state = await within(call('xdev_squad_run_step', { runId: run.id, waitSeconds: 60 }), 70_000, 'The Tests step');
+      if (state.run.status !== 'done' || !state.run.repositories?.[0]?.commit) throw new Error(`the run is not finished and committed: ${JSON.stringify(state.run)}`);
+      // Nothing ran the verify commands, and the Tests step said that it ran no tests.
       const before = (await call('xdev_squad_run', { runId: run.id })).check;
-      if (before?.state !== 'unchecked' || !before.reasons?.length) throw new Error(`the check is ${JSON.stringify(before)}`);
+      if (before?.state !== 'unchecked') throw new Error(`the check is ${JSON.stringify(before)}`);
+      if (!before.reasons?.includes('Tests step 2 reported that no tests ran.')) throw new Error(`no reason names the Tests step: ${JSON.stringify(before.reasons)}`);
+      if (before.reasons.some(reason => /^Implement step/.test(reason))) throw new Error(`the Implement step reported tests that passed: ${JSON.stringify(before.reasons)}`);
       const asked = await within(call('xdev_squad_merge', { runId: run.id }), 30_000, 'xdev_squad_merge');
       if (asked.needsConfirmation !== true || !asked.confirmId || !String(asked.title).startsWith('This run is not checked.')) throw new Error(`no warning: ${JSON.stringify(asked)}`);
+      if (!String(asked.detail).includes('- Tests step 2 reported that no tests ran.')) throw new Error(`the warning does not name the Tests step: ${JSON.stringify(asked.detail)}`);
+      if (!String(asked.detail).includes('Run the checks first with Run Checks on the run, or xdev_squad_verify.')) throw new Error(`the warning does not say how to check: ${JSON.stringify(asked.detail)}`);
+      // The button of the dialog in VS Code says that the merge is made anyway. Closing the dialog leaves the request waiting.
+      const { showQuickPick, showWarningMessage } = vscode.window;
+      const dialogs = [];
+      vscode.window.showQuickPick = async items => (await items).find(item => item.label === asked.title);
+      vscode.window.showWarningMessage = async (message, _options, ...buttons) => { dialogs.push({ message, buttons }); return undefined; };
+      try {
+        await vscode.commands.executeCommand('xdevAi.reviewMcpConfirmations');
+      } finally {
+        Object.assign(vscode.window, { showQuickPick, showWarningMessage });
+      }
+      if (dialogs.length !== 1 || dialogs[0].message !== asked.title || dialogs[0].buttons[0] !== 'Merge Anyway') throw new Error(`the dialog is ${JSON.stringify(dialogs)}`);
       if ((await call('xdev_squad_run', { runId: run.id })).check.state !== 'unchecked') throw new Error('asking already recorded an override');
       const merged = await within(call('xdev_confirm', { confirmId: asked.confirmId, approve: true }), 30_000, 'xdev_confirm');
       if (merged.done === false || !merged.summary) throw new Error(`the merge did not happen: ${JSON.stringify(merged)}`);
       const after = (await call('xdev_squad_run', { runId: run.id })).check;
-      if (after?.state !== 'overridden') throw new Error(`the check is ${JSON.stringify(after)}`);
-      const logged = (await call('xdev_audit_log', { last: 50 })).entries.find(entry => entry.action === 'squad_merge_unchecked');
-      if (!logged) throw new Error('the audit log has no squad_merge_unchecked entry');
+      if (after?.state !== 'overridden' || after.action !== 'merge') throw new Error(`the check is ${JSON.stringify(after)}`);
+      // The audit log holds the warning and the yes of this run, and says that an MCP client asked.
+      const entries = (await call('xdev_audit_log', { last: 100 })).entries.filter(entry => entry.details?.runId === run.id);
+      for (const action of ['squad_merge_warned', 'squad_merge_unchecked']) {
+        const logged = entries.find(entry => entry.action === action);
+        if (!logged) throw new Error(`the audit log has no ${action} entry for this run: ${JSON.stringify(entries)}`);
+        if (logged.ok !== true || logged.source !== 'mcp' || logged.details.state !== 'unchecked') throw new Error(`the ${action} entry is ${JSON.stringify(logged)}`);
+      }
+      if (entries.findIndex(entry => entry.action === 'squad_merge_warned') > entries.findIndex(entry => entry.action === 'squad_merge_unchecked')) throw new Error('the yes is recorded before the warning');
       // Squad keeps a fixed number of runs per project, and the steps after this one need the room.
       const removal = await within(call('xdev_squad_remove_run', { runId: run.id }), 30_000, 'xdev_squad_remove_run');
       if (removal.needsConfirmation !== true) throw new Error(`removing the run did not ask: ${JSON.stringify(removal)}`);

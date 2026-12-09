@@ -8,6 +8,7 @@ const { Accounts } = require('../dist/accounts.js');
 const { SquadChat } = require('../dist/squad-chat.js');
 const { SquadStore } = require('../dist/squad.js');
 const { runCheck, writeChangelog } = require('../dist/sdlc-check.js');
+const { runCheckState } = require('../dist/run-check.js');
 const { insertChangelog, parseRequirements, mentionedRequirements, verifyReport } = require('../dist/workflow.js');
 
 const roleNames = ['Lead', 'Implement', 'Review', 'Tests'];
@@ -128,13 +129,23 @@ test('an SDLC workflow plans with Lead, builds on a worktree, verifies with real
   assert.match(chat.snapshot().workflow.draft, /1 of 2 checks failed/);
   assert.match(chat.snapshot().workflow.draft, /lint: 2 problems/);
   await assert.rejects(chat.approveStage(id, 4, chat.snapshot().workflow.draft), /1 of 2 checks failed/);
+  // The stage ran its commands in the run's own worktree, so they are the run's checks too.
+  const failedVerify = chat.run(runId).verify;
+  assert.deepEqual(failedVerify.checks.map(check => [check.repo, check.command, check.ok]), [['.', 'npm test', true], ['.', 'npm run lint', false]]);
+  assert.ok(failedVerify.started <= failedVerify.time && failedVerify.running === undefined);
+  assert.deepEqual(runCheckState(chat.run(runId)), { state: 'failed', reasons: ['npm run lint failed with exit code 1.'] });
   host.result = () => ({ code: 0, output: 'ok', ms: 5 });
   await (await chat.verifyStage(id, 4)).finished;
   assert.match(chat.snapshot().workflow.draft, /All 2 checks passed/);
+  assert.deepEqual(runCheckState(chat.run(runId)), { state: 'passed', reasons: [] }, 'the run is checked by the Verify stage, without xdev_squad_verify');
   await chat.approveStage(id, 4, chat.snapshot().workflow.draft);
 
   // Release writes the approved entry to the worktree and commits it on the run branch.
+  await new Promise(resolve => setTimeout(resolve, 3));
   await chat.approveStage(id, 5, '## 1.1.0\n\n### Added\n\n- GET /health (REQ-1)');
+  // The release notes are written by xDev AI itself, so the run stays checked and Push does not warn after every release.
+  assert.equal(chat.run(runId).touched, undefined);
+  assert.deepEqual(runCheckState(chat.run(runId)), { state: 'passed', reasons: [] });
   assert.deepEqual(changelogs, [{ folder: tree, entry: '## 1.1.0\n\n### Added\n\n- GET /health (REQ-1)' }]);
   assert.match(worktrees.committed.at(-1), /^Release notes: /);
   assert.equal(chat.snapshot().runs[0].trees[0].commit, 'c0ffee2');

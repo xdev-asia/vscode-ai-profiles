@@ -145,7 +145,7 @@ test('an MCP client leads Squad: it hands tasks to accounts, runs the steps, and
   assert.equal(worktrees.committed.length, 1);
   // The fake worker reports tests: '', so nothing checked this run.
   assert.equal(last.run.check.state, 'unchecked');
-  assert.ok(last.run.check.reasons.includes('Implement step 1 reported no tests.'));
+  assert.ok(last.run.check.reasons.includes('Implement step 1 reported that no tests ran.'));
   const listed = (await call('squad_status')).runs[0];
   assert.equal(listed.checkState, 'unchecked', 'the brief list carries the state only');
   assert.equal(listed.check, undefined);
@@ -156,7 +156,7 @@ test('an MCP client leads Squad: it hands tasks to accounts, runs the steps, and
   const overridden = (await call('squad_run', { runId: run.id })).check;
   assert.equal(overridden.state, 'overridden');
   assert.deepEqual(overridden.reasons, unchecked.reasons);
-  assert.equal(await chat.recordOverride(run.id, 'push'), undefined);
+  assert.equal(await chat.recordOverride(run.id, 'merge'), undefined, 'the action that was confirmed is recorded once');
   assert.equal(await chat.recordOverride('missing', 'merge'), undefined);
 
   // Feedback goes back to the account that implemented the change, since Implement has no seat.
@@ -443,12 +443,11 @@ test('a step that is skipped keeps no end time, and the guarded merge asks with 
 
   const { guardDelivery } = require('../dist/run-check.js');
   const order = [];
-  const check = { state: 'unchecked', reasons: ['No verify command ran on this run.'] };
   chat.delivery = {
     merge: async () => guardDelivery({
       title: 'Merge xdev/squad/1?', detail: 'Merge detail', label: 'Merge',
       apply: async () => { order.push('apply'); return { summary: 'Merge done', links: [] }; }
-    }, check, 'merge', async () => { order.push('confirm'); }),
+    }, () => chat.run(run.id), 'merge', { source: 'mcp', record: () => {}, override: async () => { order.push('confirm'); } }),
     push: async () => { throw new Error('unused'); },
     deploy: async () => 'Nothing to deploy yet.'
   };
@@ -461,7 +460,7 @@ test('a step that is skipped keeps no end time, and the guarded merge asks with 
   assert.deepEqual(order, [], 'no means neither the record nor the merge');
   const second = await call('squad_merge', { runId: run.id });
   assert.deepEqual(await call('confirm', { confirmId: second.confirmId, approve: true }), { summary: 'Merge done', links: [] });
-  assert.deepEqual(order, ['confirm', 'apply']);
+  assert.deepEqual(order, ['apply', 'confirm'], 'the yes is recorded once the merge is made');
 });
 
 test('teammates\' requests are listed, and answering one asks the user first', { timeout: 20_000 }, async t => {
@@ -1176,11 +1175,11 @@ test('declining the merge of an unchecked run leaves it without an override and 
   const { run } = await call('squad_approve_plan', { planId: plan.id, approver: 'human' });
   await call('squad_run_step', { runId: run.id });
 
-  const { guardDelivery, runCheck } = require('../dist/run-check.js');
+  const { guardDelivery } = require('../dist/run-check.js');
   let merged = 0;
   chat.delivery = {
     merge: async () => guardDelivery({ title: 'Merge x?', detail: 'd', label: 'Merge', apply: async () => { merged += 1; return { summary: 'Merged', links: [] }; } },
-      runCheck(chat.run(run.id)), 'merge', async () => { await chat.recordOverride(run.id, 'merge'); }),
+      () => chat.run(run.id), 'merge', { source: 'mcp', record: () => {}, override: action => chat.recordOverride(run.id, action) }),
     push: async () => { throw new Error('unused'); },
     deploy: async () => 'Nothing to deploy yet.'
   };
@@ -1194,8 +1193,113 @@ test('declining the merge of an unchecked run leaves it without an override and 
   assert.equal((await call('squad_status')).runs.find(item => item.id === run.id).checkState, 'unchecked');
 
   const second = await call('squad_merge', { runId: run.id });
+  const waiting = await call('squad_merge', { runId: run.id });
   await call('confirm', { confirmId: second.confirmId, approve: true });
   assert.equal(merged, 1);
   assert.equal(chat.run(run.id).override.action, 'merge');
   assert.equal((await call('squad_run', { runId: run.id })).check.state, 'overridden');
+
+  // The other confirmation was asked while the run was unchecked; the run is not that any more when its yes arrives.
+  await assert.rejects(call('confirm', { confirmId: waiting.confirmId, approve: true }), /The run changed while this waited\. Ask again\./);
+  assert.equal(merged, 1, 'a yes to what is no longer true changes nothing');
+  assert.equal((await call('squad_merge', { runId: run.id })).title, 'Merge x?', 'the same action is not warned about twice');
+});
+
+/* ---------- The checks of a run, and what makes them old ---------- */
+const { tmpdir } = require('node:os');
+const waitFor = async (found, what) => {
+  const end = Date.now() + 5_000;
+  while (!found()) {
+    assert.ok(Date.now() < end, `${what} did not happen`);
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+};
+/** A Squad whose worktrees are in a folder that exists, so that the checks of a run can run; `check` answers each command. */
+async function squadWithChecks(tasks, check = async () => ({ code: 0, output: 'ok', ms: 1 }), respond) {
+  const squad = await squadWith(roleNames, respond);
+  squad.worktrees.create = async (folder, id) => ({ repo: folder, path: tmpdir(), branch: `xdev/squad/${id.slice(0, 8)}`, base: 'base0' });
+  squad.chat.host.verifyCommands = () => ['npm test'];
+  squad.chat.host.check = check;
+  await squad.chat.submitPlan({ request: 'Build', summary: 'Steps', tasks });
+  await (await squad.chat.approve(squad.chat.snapshot().plan.id)).finished;
+  return { ...squad, id: squad.chat.snapshot().runs[0].id };
+}
+
+test('the checks of a run keep when they started, and a step does not start while they run', { timeout: 20_000 }, async () => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const { chat, id } = await squadWithChecks([{ role: 'Implement', brief: 'a' }, { role: 'Tests', brief: 'b' }], async () => { await held; return { code: 0, output: 'ok', ms: 1 }; });
+  await (await chat.runStep(id)).finished;
+  const before = Date.now();
+  const checks = chat.verifyRun(id);
+  await waitFor(() => chat.run(id).verify?.running, 'the checks starting');
+  assert.ok(chat.run(id).verify.started >= before, 'the start is kept while the checks run');
+  await assert.rejects(chat.runStep(id), { message: 'The checks of this run are running. Start the step when they end.' });
+  await assert.rejects(chat.startTerminalStep(id), { message: 'The checks of this run are running. Start the step when they end.' });
+  assert.equal(chat.run(id).steps[1].status, 'pending');
+  release();
+  await checks;
+  const verify = chat.run(id).verify;
+  assert.equal(verify.running, undefined);
+  assert.ok(verify.started >= before && verify.started <= verify.time, 'the start and the end are both kept');
+  assert.equal(verify.checks.length, 1);
+  await (await chat.runStep(id)).finished;
+  assert.equal(chat.run(id).steps[1].status, 'done', 'the step starts once the checks ended');
+});
+
+test('the checks of a run do not start while a step of it works', { timeout: 20_000 }, async () => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const { chat, id } = await squadWithChecks([{ role: 'Implement', brief: 'a' }], undefined, () => held);
+  const step = await chat.runStep(id);
+  await waitFor(() => chat.run(id).steps[0].status === 'running', 'the step starting');
+  await assert.rejects(chat.verifyRun(id), { message: 'A step of this run is working. Run the checks when it ends.' });
+  release();
+  await step.finished;
+  assert.equal((await chat.verifyRun(id)).length, 1);
+});
+
+/** Saves a status on a step, as a window that was closed while the step worked leaves it. */
+const leaveStep = async (chat, id, index, status) => {
+  const state = structuredClone(chat.storage.get('squadChat.v1'));
+  state.runs.find(run => run.id === id).steps[index].status = status;
+  await chat.storage.update('squadChat.v1', state);
+};
+
+test('a step someone worked in gets an end time when it is skipped or closed by Finish, and a step that never started gets none', { timeout: 20_000 }, async () => {
+  const tasks = [{ role: 'Implement', brief: 'a' }, { role: 'Implement', brief: 'b' }, { role: 'Review', brief: 'c' }, { role: 'Tests', brief: 'd' }, { role: 'Tests', brief: 'e' }];
+  const { chat, id } = await squadWithChecks(tasks);
+  const before = Date.now();
+  await chat.startTerminalStep(id);
+  assert.equal(chat.run(id).steps[0].status, 'terminal');
+  await chat.skipStep(id);
+  await leaveStep(chat, id, 1, 'running');
+  await chat.skipStep(id);
+  await chat.startTerminalStep(id);
+  await leaveStep(chat, id, 3, 'running');
+  await chat.finish(id);
+  const steps = chat.run(id).steps;
+  assert.deepEqual(steps.map(step => step.status), ['skipped', 'skipped', 'skipped', 'skipped', 'skipped']);
+  for (const index of [0, 1, 2, 3]) assert.ok(steps[index].ended >= before, `step ${index + 1} was worked in, so files may have changed`);
+  assert.equal(steps[4].ended, undefined, 'a step that never started changed nothing');
+});
+
+test('discarding a file makes the checks of a run old until they run again', { timeout: 20_000 }, async () => {
+  const { runCheckState } = require('../dist/run-check.js');
+  const slow = async () => { await new Promise(resolve => setTimeout(resolve, 5)); return { code: 0, output: 'ok', ms: 5 }; };
+  const { chat, id } = await squadWithChecks([{ role: 'Implement', brief: 'a' }], slow);
+  await (await chat.runStep(id)).finished;
+  assert.equal(chat.run(id).status, 'done');
+  await chat.verifyRun(id);
+  assert.equal(runCheckState(chat.run(id)).state, 'passed');
+  assert.equal(chat.run(id).touched, undefined);
+
+  await chat.discardFile(id, 'src/a.ts');
+  assert.ok(chat.run(id).touched >= chat.run(id).verify.time);
+  const old = runCheckState(chat.run(id));
+  assert.equal(old.state, 'unchecked');
+  assert.ok(old.reasons.includes('The verify commands ran before the files last changed.'));
+  await new Promise(resolve => setTimeout(resolve, 2));
+  await chat.verifyRun(id);
+  assert.equal(runCheckState(chat.run(id)).state, 'passed');
 });

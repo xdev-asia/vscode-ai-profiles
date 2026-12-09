@@ -562,20 +562,56 @@ test('Project setup edits each setting in place and offers the GitLab preset', (
 test('a finished run shows its check state with the reasons in a tooltip, an older run and an active run show none', () => {
   const ui = mount();
   const base = { prompt: 'Work', request: 'Work', time: 0, finished: 60_000, approver: 'human', costUsd: 0, sessions: [], steps: [], trees: [] };
-  const check = { state: 'unchecked', reasons: ['No verify command ran on this run.', 'Tests step 2 reported no tests.'] };
+  const check = { state: 'unchecked', reasons: ['No verify command ran on this run.', 'Tests step 2 reported that no tests ran.'] };
   ui.post(state({ runs: [
     { ...base, id: 'c', status: 'done', check },
     { ...base, id: 'o', status: 'done' },
     { ...base, id: 'a', status: 'active', check },
     { ...base, id: 'f', status: 'stopped', check: { state: 'failed', reasons: ['npm test failed with exit code 1.'] } },
-    { ...base, id: 'p', status: 'done', check: { state: 'overridden', reasons: [] }, override: { action: 'push' } }
+    { ...base, id: 'p', status: 'done', check: { state: 'overridden', reasons: [], action: 'push' } },
+    { ...base, id: 'm', status: 'done', check: { state: 'overridden', reasons: [], action: 'merge' } }
   ] }));
-  const [checked, older, active, failed, pushed] = ui.$$('#run-list li.run');
+  const [checked, older, active, failed, pushed, merged] = ui.$$('#run-list li.run');
   assert.match(checked.querySelector('small').textContent, /· not checked$/);
-  assert.equal(checked.querySelector('small .check').title, 'No verify command ran on this run.\nTests step 2 reported no tests.');
+  assert.equal(checked.querySelector('small .check').title, 'No verify command ran on this run.\nTests step 2 reported that no tests ran.');
   assert.doesNotMatch(older.querySelector('small').textContent, /checked|checks/);
   assert.equal(older.querySelector('.check'), null);
   assert.equal(active.querySelector('.check'), null);
   assert.match(failed.querySelector('small').textContent, /· checks failed$/);
   assert.match(pushed.querySelector('small').textContent, /· pushed unchecked$/);
+  assert.match(merged.querySelector('small').textContent, /· merged unchecked$/);
+});
+
+test('Run Checks is offered on a run with worktrees while no step works, and the run says when its checks are running', () => {
+  const ui = mount();
+  const tree = { target: '.', repo: '/w', path: '/t', branch: 'xdev/squad/abcd1234', base: 'b', commit: 'c', files: 1 };
+  const base = { prompt: 'Work', request: 'Work', time: 0, finished: 60_000, approver: 'human', costUsd: 0, sessions: [], status: 'done', trees: [tree] };
+  const step = status => ({ ...job('Implement'), status });
+  const unchecked = { state: 'unchecked', reasons: ['No verify command ran on this run.'] };
+  ui.post(state({ busyRuns: ['w'], runs: [
+    { ...base, id: 'd', steps: [step('done')], check: unchecked },
+    { ...base, id: 'v', steps: [step('done')], check: unchecked, verify: { started: 1, time: 2, running: true, checks: [] } },
+    { ...base, id: 'p', status: 'active', finished: undefined, steps: [step('done'), step('pending')] },
+    { ...base, id: 't', status: 'active', finished: undefined, steps: [step('terminal')] },
+    { ...base, id: 'r', status: 'active', finished: undefined, steps: [step('running')] },
+    { ...base, id: 'w', status: 'active', finished: undefined, steps: [step('pending')] },
+    { ...base, id: 'n', steps: [step('done')], trees: [] }
+  ] }));
+  const [done, checking, waiting, terminal, running, working, text] = ui.$$('#run-list li.run');
+  const button = (item, label) => [...item.querySelectorAll(':scope > .actions button')].find(control => control.textContent === label);
+  const labels = item => [...item.querySelectorAll(':scope > .actions button')].map(control => control.textContent);
+
+  assert.deepEqual(labels(done).slice(2, 5), ['Run Checks', 'Merge', 'Push & MR'], 'beside Merge and Push');
+  assert.equal(button(done, 'Run Checks').disabled, false);
+  assert.match(done.querySelector('small').textContent, /· not checked$/);
+
+  assert.equal(button(checking, 'Run Checks').disabled, true, 'not twice at once');
+  assert.match(checking.querySelector('small').textContent, /· checking…$/);
+  assert.doesNotMatch(checking.querySelector('small').textContent, /not checked/);
+
+  assert.equal(button(waiting, 'Run Checks').disabled, false, 'a run with a step still to run can be checked');
+  for (const [name, item] of Object.entries({ terminal, running, working, text })) assert.equal(button(item, 'Run Checks'), undefined, name);
+
+  ui.click(button(done, 'Run Checks'));
+  assert.deepEqual(ui.last('runVerify'), { type: 'squadChat', action: 'runVerify', id: 'd' });
 });

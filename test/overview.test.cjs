@@ -234,16 +234,36 @@ test('a finished run whose checks failed and is not merged needs attention, and 
   const runs = [
     run('f1', 'done', [step('Implement', 'done')], { title: 'Broken', verify: failing, trees: [{ branch: 'b' }] }),
     run('f2', 'done', [step('Implement', 'done')], { title: 'Merged anyway', verify: failing, trees: [{ branch: 'b', merged: 9 }] }),
-    run('u1', 'done', [step('Implement', 'done')], { title: 'Unchecked' }),
-    run('a1', 'active', [step('Implement', 'pending')], { verify: failing })
+    run('u1', 'done', [step('Implement', 'done')], { title: 'Unchecked', trees: [{ branch: 'b' }] }),
+    run('a1', 'active', [step('Implement', 'pending')], { verify: failing, trees: [{ branch: 'b' }] }),
+    run('t1', 'done', [step('Review', 'done')], { title: 'Text only' })
   ];
   const overview = overviewData(source({ runs, accounts: [], terminals: [], audit: [], plan: undefined, workflow: undefined, mcp: undefined }));
   assert.deepEqual(overview.attention, ['Checks failed: Broken']);
+  assert.equal(overview.runs[2].check.state, 'unchecked');
   assert.equal(overview.runs[3].check, undefined);
+  assert.equal(overview.runs[4].check, undefined, 'a run without a worktree has nothing to merge or check');
   const { post, $$ } = mount();
   post({ type: 'overview', overview });
   const row = $$('#runs tbody tr')[0];
   assert.match(row.querySelector('.state').textContent, /checks failed/);
   assert.equal(row.querySelector('[title]').title, 'npm test failed with exit code 1.');
   assert.doesNotMatch($$('#runs tbody tr')[3].textContent, /checked|checks/);
+  // A run that is done but failed its checks does not carry the green of a run that is done.
+  const cell = row.querySelector('.state');
+  assert.ok(cell.classList.contains('state-failed'));
+  assert.ok(!cell.classList.contains('state-done'));
+  const unchecked = $$('#runs tbody tr')[2].querySelector('.state');
+  assert.ok(unchecked.classList.contains('state-done') && !unchecked.classList.contains('state-failed'), 'a run that is only not checked keeps the colour of its state');
+});
+
+test('a run that went ahead unchecked says in the Overview whether it was merged or pushed', () => {
+  const override = action => ({ time: now, action, state: 'unchecked', reasons: ['No verify command ran on this run.'] });
+  const runs = ['merge', 'push'].map(action => run(action, 'done', [step('Implement', 'done')], { trees: [{ branch: 'b' }], override: override(action) }));
+  const overview = overviewData(source({ runs, accounts: [], terminals: [], audit: [], plan: undefined, workflow: undefined, mcp: undefined }));
+  assert.deepEqual(overview.runs.map(item => item.check.action), ['merge', 'push']);
+  const { post, $$ } = mount();
+  post({ type: 'overview', overview });
+  const words = $$('#runs tbody tr').map(row => row.querySelector('.state .check').textContent);
+  assert.deepEqual(words, [' · merged unchecked', ' · pushed unchecked']);
 });

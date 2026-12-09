@@ -9,7 +9,7 @@ import {
 } from './terminal-profiles';
 import { chat, providers } from './core';
 import { isRole, noteLimit, readTask, roles, SquadStore, type Role } from './squad';
-import { guardDelivery, runCheck as checkOf } from './run-check';
+import { guardDelivery, type DeliveryGuard } from './run-check';
 import { approvalSettings, disposableRun, limitActions, poolModes, runName, settledAt, SquadChat, type DeliveryPlan, type RunRecord, type RunTree, type SquadDelivery, type SquadOptions, type SquadStorage, type WorkerHost, type SkillSyncResult, type SquadMcpServers } from './squad-chat';
 import { readClaudeQuota } from './account-usage';
 import { highestUse, type UsageStatus } from './usage-status';
@@ -1709,6 +1709,12 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
           await this.teamChat.runStep(message.id, undefined, undefined, message.answer ?? '');
           return;
         case 'runMerge': return this.mergeRun(message.id);
+        case 'runVerify':
+          // The verify commands can take minutes, so the view is not held until they end; the run shows that they run.
+          void this.teamChat.verifyRun(message.id).then(() => undefined, error => {
+            void vscode.window.showErrorMessage(error instanceof Error ? error.message : 'The checks could not run.');
+          }).then(() => this.refresh());
+          return;
         case 'runCombine':
           await this.teamChat.combine(message.id);
           return;
@@ -2018,8 +2024,8 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
 
   /** Merging, pushing, and deploying for MCP clients: the same plans the buttons show. */
   readonly delivery: SquadDelivery = {
-    merge: runId => this.mergePlan(runId),
-    push: (runId, options) => this.pushPlan(runId, options),
+    merge: runId => this.mergePlan(runId, 'mcp'),
+    push: (runId, options) => this.pushPlan(runId, options, 'mcp'),
     deploy: runId => this.deployPlan(runId),
     health: runId => this.checkHealth(runId, false, true),
     openStep: (runId, brief) => this.terminalStep(runId, brief),
@@ -2071,17 +2077,17 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
   };
 
   private async mergeRun(id: unknown): Promise<void> {
-    await this.confirmDelivery(await this.mergePlan(id), 'Open');
+    await this.confirmDelivery(await this.mergePlan(id, 'user'), 'Open');
   }
 
   /** Merges every committed repository of the run into the branch its checkout is on, locally. */
-  private async mergePlan(id: unknown): Promise<DeliveryPlan> {
+  private async mergePlan(id: unknown, source: DeliveryGuard['source']): Promise<DeliveryPlan> {
     const run = this.requireRun(id);
     const trees = (run.trees ?? []).filter(tree => tree.commit && !tree.merged);
     if (!trees.length) throw new Error('This run has no committed changes to merge.');
     const targets = await Promise.all(trees.map(async tree => ({ tree, into: (await git(['rev-parse', '--abbrev-ref', 'HEAD'], tree.repo)).trim() })));
     const multiple = trees.length > 1;
-    return this.guarded(run, 'merge', {
+    return this.guarded(run, 'merge', source, {
       title: multiple ? `Merge ${trees[0].branch} in ${trees.length} repositories?` : `Merge ${trees[0].branch} into ${targets[0].into}?`,
       detail: `${targets.map(({ tree, into }) => `${multiple ? `${tree.target}: into ${into} · ` : ''}${tree.files ?? 0} changed files`).join('\n')}\nNothing is pushed. Commit or stash local changes first.${multiple ? '' : `\n\n${trees[0].stat ?? ''}`}`,
       label: 'Merge',
@@ -2124,7 +2130,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       validateInput: value => value.trim() ? undefined : 'Enter a title.'
     });
     if (!title) return;
-    await this.confirmDelivery(await this.pushPlan(run.id, { target, title }), 'Open merge request');
+    await this.confirmDelivery(await this.pushPlan(run.id, { target, title }, 'user'), 'Open merge request');
   }
 
   private async pushTargets(run: RunRecord) {
@@ -2144,7 +2150,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     return { mode, plans, mergeRequests, differ: new Set(plans.map(plan => plan.target)).size > 1 };
   }
 
-  private async pushPlan(id: unknown, options: { target?: string; title?: string }): Promise<DeliveryPlan> {
+  private async pushPlan(id: unknown, options: { target?: string; title?: string }, source: DeliveryGuard['source']): Promise<DeliveryPlan> {
     const run = this.requireRun(id);
     const { mode, plans, mergeRequests, differ } = await this.pushTargets(run);
     const target = options.target?.trim();
@@ -2156,7 +2162,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     const multiple = plans.length > 1;
     const ahead = await Promise.all(plans.map(plan => this.worktrees.ahead(plan.tree, plan.remote.name, plan.target)));
     const lines = plans.map((plan, index) => `${multiple ? `${plan.tree.target}: ` : ''}${plan.tree.branch} → ${plan.remote.name} (${plan.remote.url}) · into ${plan.target}${ahead[index] !== undefined ? ` · ${ahead[index]} commit${ahead[index] === 1 ? '' : 's'} not on ${plan.target}` : ''}`);
-    return this.guarded(run, 'push', {
+    return this.guarded(run, 'push', source, {
       title: `Push ${plans[0].tree.branch}${multiple ? ` in ${plans.length} repositories` : ''}?`,
       detail: `${lines.join('\n')}\nTitle: ${title}\n${mergeRequests ? `GitLab opens a merge request into ${differ ? 'each repository\'s target' : plans[0].target} (or updates the open one).` : 'The remote may print a link to open a pull request.'} Teammates can see the branch once it is pushed.`,
       label: mergeRequests ? 'Push and open merge request' : 'Push',
@@ -2171,12 +2177,15 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     });
   }
 
-  /** Warns on a run that is not checked, and records the person's yes when they merge or push it anyway. */
-  private guarded(run: RunRecord, action: 'merge' | 'push', plan: DeliveryPlan): DeliveryPlan {
-    return guardDelivery(plan, checkOf(run), action, async check => {
-      await this.teamChat.recordOverride(run.id, action);
-      // The yes comes from the VS Code dialog or from an MCP client's xdev_confirm; either way a person gave it.
-      void this.audit?.record('user', action === 'merge' ? 'squad_merge_unchecked' : 'squad_push_unchecked', true, { runId: run.id, state: check.state, reasons: check.reasons });
+  /**
+   * Warns on a run that is not checked, and records the warning and the person's yes when they merge or push it anyway.
+   * `source` is who asked: the person at the buttons of this view, or an MCP client.
+   */
+  private guarded(run: RunRecord, action: 'merge' | 'push', source: DeliveryGuard['source'], plan: DeliveryPlan): DeliveryPlan {
+    return guardDelivery(plan, () => this.teamChat.run(run.id), action, {
+      source,
+      record: (...entry) => void this.audit?.record(...entry),
+      override: done => this.teamChat.recordOverride(run.id, done)
     });
   }
 

@@ -79,16 +79,41 @@ test('a finished run carries its check state with at most five reasons of 200 ch
   const many = Array.from({ length: 8 }, (_, index) => ({ role: 'Implement', status: 'done', tests: '', costUsd: index }));
   const payload = observePayload(source({ runs: [
     { id: 'r1', prompt: 'A', time: now - 9_000, status: 'active', steps: [{ role: 'Implement', status: 'running' }] },
-    { id: 'r2', prompt: 'B', time: now - 9_000, finished: now - 1000, status: 'done', steps: many },
-    { id: 'r3', prompt: 'C', time: now - 9_000, finished: now - 1000, status: 'done', steps: [{ role: 'Implement', status: 'done', tests: 'ok' }],
-      verify: { time: now, checks: [{ ok: false, command: `npm test ${'x'.repeat(400)}`, code: 1 }] } }
+    { id: 'r2', prompt: 'B', time: now - 9_000, finished: now - 1000, status: 'done', steps: many, trees: [{ target: '.', branch: 'b', commit: 'c' }] },
+    { id: 'r3', prompt: 'C', time: now - 9_000, finished: now - 1000, status: 'done', steps: [{ role: 'Implement', status: 'done', tests: 'ok' }], trees: [{ target: '.', branch: 'b', commit: 'c' }],
+      verify: { time: now, checks: [{ repo: '.', ok: false, command: `npm test ${'x'.repeat(400)}`, code: 1 }] } },
+    { id: 'r4', prompt: 'D', time: now - 9_000, finished: now - 1000, status: 'done', steps: [{ role: 'Review', status: 'done' }] }
   ] }));
   assert.equal(payload.runs[0].check, undefined, 'an active run carries no check');
+  assert.equal(payload.runs[3].check, undefined, 'a run without a worktree has nothing to check');
   assert.equal(payload.runs[1].check.state, 'unchecked');
   assert.equal(payload.runs[1].check.reasons.length, 5, 'more than five reasons are cut to five');
-  assert.equal(payload.runs[2].check.state, 'failed');
-  assert.ok(payload.runs[2].check.reasons[0].length <= 200);
-  assert.deepEqual(Object.keys(payload.runs[2].check).sort(), ['reasons', 'state']);
+  for (const reason of payload.runs[1].check.reasons) assert.ok(reason.length <= 200);
+  assert.deepEqual(payload.runs[2].check, { state: 'failed', reasons: ['1 verify command failed.'] }, 'only the state and the reasons, and no command');
+});
+
+test('failed checks leave the machine as a count, never as the text of a command, and an overridden run says which action', () => {
+  const trees = [{ target: '.', branch: 'b', commit: 'c' }];
+  const base = { prompt: 'P', time: now - 9_000, finished: now - 1000, status: 'done', steps: [{ role: 'Implement', status: 'done', tests: 'ok' }], trees };
+  // A shape of secret that the redaction does not know: only leaving the command out keeps it on the machine.
+  const failed = command => ({ repo: '.', ok: false, command, code: 1 });
+  const commands = ['DB_PASSWORD=hunter2 npm test', 'npm run lint -- --key hunter2'];
+  const lines = commands.map(command => `${command} failed with exit code 1.`);
+  const payload = observePayload(source({ runs: [
+    { ...base, id: 'f1', verify: { time: now, checks: [failed(commands[0])] } },
+    { ...base, id: 'f2', verify: { time: now, checks: [failed(commands[0]), { repo: '.', ok: true, command: 'npm run build', code: 0 }, failed(commands[1])] } },
+    { ...base, id: 'o1', override: { time: now, action: 'merge', state: 'failed', reasons: lines } },
+    { ...base, id: 'o2', override: { time: now, action: 'push', state: 'unchecked', reasons: ['No verify command ran on this run.'] } },
+    { ...base, id: 'u1' }
+  ] }));
+  assert.deepEqual(payload.runs.map(run => run.check), [
+    { state: 'failed', reasons: ['1 verify command failed.'] },
+    { state: 'failed', reasons: ['2 verify commands failed.'] },
+    { state: 'overridden', reasons: ['2 verify commands failed.'], action: 'merge' },
+    { state: 'overridden', reasons: ['No verify command ran on this run.'], action: 'push' },
+    { state: 'unchecked', reasons: ['No verify command ran on this run.'] }
+  ]);
+  assert.ok(!JSON.stringify(payload).includes('hunter2'));
 });
 
 test('the payload carries runs, steps, the workflow, quotas, and audit actions, and nothing a worker was told', () => {

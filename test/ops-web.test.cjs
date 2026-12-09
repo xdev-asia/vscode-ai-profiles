@@ -474,6 +474,7 @@ test('a run shows its check state in words with its reasons as text, and a run w
   assert.equal((await send('/api/ingest', {
     v: 1, extension: '0.40.0', project, planTasks: 0,
     runs: [run('chk-failed', 'Has failed', { state: 'failed', reasons }), run('chk-over', 'Was overridden', { state: 'overridden', reasons: [] }),
+      run('chk-merge', 'Went ahead merging', { state: 'overridden', reasons: [], action: 'merge' }), run('chk-push', 'Went ahead pushing', { state: 'overridden', reasons: [], action: 'push' }),
       run('chk-un', 'Unchecked one', { state: 'unchecked', reasons: [] }), run('chk-ok', 'Passed one', { state: 'passed', reasons: [] }), run('chk-none', 'Old extension', undefined)]
   })).status, 200);
   const page = await open();
@@ -494,7 +495,9 @@ test('a run shows its check state in words with its reasons as text, and a run w
   assert.ok(failed.textContent.includes('<img src=x onerror=alert(1)>'), 'a reason is shown as text');
   assert.equal(drawer.querySelector('img'), null, 'a reason creates no element');
   assert.equal(page.document.querySelector('[onerror]'), null);
-  assert.match((await show('Was overridden')).textContent, /^Đã merge khi chưa kiểm/);
+  assert.match((await show('Was overridden')).textContent, /^Đã merge khi chưa kiểm/, 'an older extension does not say which, and it was a merge more often');
+  assert.match((await show('Went ahead merging')).textContent, /^Đã merge khi chưa kiểm/);
+  assert.match((await show('Went ahead pushing')).textContent, /^Đã push khi chưa kiểm/);
   assert.match((await show('Unchecked one')).textContent, /^Chưa kiểm/);
   assert.match((await show('Passed one')).textContent, /^Đạt/);
   assert.equal(await show('Old extension'), undefined, 'a run without a check has no row');

@@ -77,7 +77,11 @@ function readPayload(body, now = Date.now()) {
         ? { time: moment(run.verify.at), passed: count(run.verify.passed, 999), failed: count(run.verify.failed, 999) } : undefined;
       // The check state of a finished run; anything that is not this shape leaves it out and does not fail the payload.
       const raw = run.check, check = raw && typeof raw === 'object' && !Array.isArray(raw) && CHECK_STATES.includes(raw.state) && Array.isArray(raw.reasons)
-        ? { state: raw.state, reasons: raw.reasons.filter(item => typeof item === 'string').map(item => line(item, 200)).filter(Boolean).slice(0, 5) } : undefined;
+        ? {
+          state: raw.state, reasons: raw.reasons.filter(item => typeof item === 'string').map(item => line(item, 200)).filter(Boolean).slice(0, 5),
+          // What an overridden run went ahead with; any other value is dropped, and the check is kept.
+          ...(raw.state === 'overridden' && (raw.action === 'merge' || raw.action === 'push') ? { action: raw.action } : {})
+        } : undefined;
       return {
         id: run.id, title: line(run.title, 160) || 'Run', status,
         state: status === 'active' ? oneOf(run.state, RUN_STATES.slice(0, 5), 'waiting') : status,

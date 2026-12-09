@@ -45,7 +45,9 @@
     const badges = element('span', 'badges');
     badges.append(element('span', 'badge', statusText[card.status] || card.status));
     if (card.check) {
-      const check = element('span', 'badge check', checkText[card.check.state] || card.check.state);
+      // An overridden run says what the person went ahead with.
+      const words = card.check.state === 'overridden' && card.check.action === 'push' ? 'pushed unchecked' : checkText[card.check.state] || card.check.state;
+      const check = element('span', 'badge check', words);
       check.title = card.check.reasons.join('\n');
       badges.append(check);
     }
