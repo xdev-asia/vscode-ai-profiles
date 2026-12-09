@@ -7,6 +7,7 @@ import { Accounts, type Account } from './accounts';
 import { chat } from './core';
 import { isRole, roles, SquadStore, type Role } from './squad';
 import { SquadCustomizations, type Skill } from './squad-customizations';
+import { taskSkillRule, taskSkills } from './default-skills';
 import type { SquadArtifacts } from './squad-artifacts';
 import { SquadMemory } from './squad-memory';
 import { sessionFolder } from './squad-storage';
@@ -712,6 +713,16 @@ export interface SkillSyncResult {
   accounts: number;
 }
 
+/** The operations web, in a window where it is registered. */
+export interface SquadObserve {
+  /** Whether this project is sent to an operations web, what is sent, and how the last send went. Never the token. */
+  status(): Promise<Record<string, unknown>>;
+  /** Sends the picture of this window now and, when the library is shared, syncs it. Throws when not connected. */
+  push(): Promise<Record<string, unknown>>;
+  /** Syncs skills, Squad memory and shared artifacts with the operations web now. Throws when the library is not shared. */
+  syncLibrary(): Promise<Record<string, unknown>>;
+}
+
 /** Notion for shared documents, in a window where it is registered. */
 export interface SquadNotion {
   status(): Promise<{ connected: boolean; parentPage?: string; syncArtifacts: boolean; publishReportOnRelease: boolean }>;
@@ -783,6 +794,7 @@ export class SquadChat {
   /** Set by the Squad view while the team board is shared. */
   teamRequests?: SquadTeamRequests;
   notion?: SquadNotion;
+  observe?: SquadObserve;
   specKit?: SquadSpecKit;
 
   constructor(
@@ -934,6 +946,8 @@ export class SquadChat {
       const claudeWorkers = Boolean(this.host) && [...workers.values()].some(candidate => candidate.kind === 'claude');
       const allowedCommands = claudeWorkers ? [...this.host!.settings('Implement').allowedCommands] : undefined;
       const multiple = repositories.length > 1;
+      // The project's ways of writing tasks, for Lead to pick one by the request.
+      const planning = role === 'Lead' ? taskSkills(this.customizations.read().skills) : [];
       const repositoryCommands = claudeWorkers && multiple
         ? Object.fromEntries(Object.entries(this.host!.repositoryCommands?.() ?? {}).filter(([repo]) => repositories.includes(repo)))
         : {};
@@ -944,9 +958,9 @@ export class SquadChat {
           : `${worker} (Claude Code worker: reads the repository, ${worker === 'Review' ? 'reviews the diff' : 'edits files and runs allowed commands'} in a git worktree)`
         : `${worker} (text API: proposes text only)`);
       const leadSystem = `${roleInstructions.Lead} ${agent.kind === 'api' ? textOnly : 'You may read the repository (read-only) to answer or to make briefs concrete; do not change files. Start from "code" when given, and keep reading short.'} Available worker roles: ${capabilities.join(', ') || 'none'}.${mixedPool ? ' The account pool may give a task to a Codex worker instead: it runs its commands in a sandbox without network access, not against the allowed list, and keeps its own model.' : ''}
-Return only a JSON object with a "reply" string and a "tasks" array. Each task has a "role" from the available worker roles and a "brief" string${multiple ? ' and a "repo"' : ''}. Use each role at most once${multiple ? ' per repository' : ''}.${claudeWorkers ? ' To save cost, a task for a Claude Code worker may set "model": "haiku" for simple mechanical work such as renames, small edits, or running tests; "sonnet" for most coding; "opus" only for the hardest tasks. Omit "model" to use the configured default. A task may also set "effort", how much its worker thinks: "low" for simple mechanical work, "medium" for most coding, "high" only for hard problems; omit it to use the configured default. Choose the cheapest model and the lowest effort that can do each task, and write one focused task instead of several that repeat each other\'s reading. When the request is several independent pieces of work that do not need each other\'s changes, set "parallel": true at the top level: each task then gets its own worktree and branch and they work at the same time, so a role may take several tasks; never use it for tasks that build on one another, such as a review of another task.' : ''}${dataNote} Use an empty tasks array for questions, summaries, or when no workers are available. Write briefs that a worker can act on without the chat history. Reply in the user's language. ${options.planApproval === 'auto' ? 'Proposed tasks start as soon as you return them, so propose tasks only when the request asks for a change; keep the reply to a short summary of the plan (at most 80 words).' : 'The user reviews proposed tasks in the xDev Squad panel and approves them with a button, then starts each step there, so keep the reply to a short summary of the plan (at most 80 words) and do not ask the user to reply to start it.'}${multiple ? ' Each Claude Code task runs in one git repository from "repositories": set its "repo" to that entry exactly. A change that spans repositories, such as a backend API and the frontend screen that calls it, gets one Implement task per repository, listed so that dependencies come first. Write file paths relative to the task\'s repository root.' : ''}${allowedCommands?.includes('*') ? ' Claude Code workers may run any shell command.' : allowedCommands ? ` Claude Code workers may only run "allowed_commands"${perRepository ? ' plus, in a repository listed in "repository_commands", the commands listed for it' : ''} and read-only git; do not ask them to run anything else, and do not tell them a command is not allowed.` : ''} When given, "code" is a CodeGraph excerpt of the relevant symbols and call paths: name concrete files and symbols in each brief so workers do not have to search.${keepLead ? ' Later turns of this chat continue this session: they send only the new request, "history" since your last reply, and "memory", "allowed_commands", "repository_commands", or "repositories" when they changed.' : ''}`;
+Return only a JSON object with a "reply" string and a "tasks" array. Each task has a "role" from the available worker roles and a "brief" string${multiple ? ' and a "repo"' : ''}. Use each role at most once${multiple ? ' per repository' : ''}.${claudeWorkers ? ' To save cost, a task for a Claude Code worker may set "model": "haiku" for simple mechanical work such as renames, small edits, or running tests; "sonnet" for most coding; "opus" only for the hardest tasks. Omit "model" to use the configured default. A task may also set "effort", how much its worker thinks: "low" for simple mechanical work, "medium" for most coding, "high" only for hard problems; omit it to use the configured default. Choose the cheapest model and the lowest effort that can do each task, and write one focused task instead of several that repeat each other\'s reading. When the request is several independent pieces of work that do not need each other\'s changes, set "parallel": true at the top level: each task then gets its own worktree and branch and they work at the same time, so a role may take several tasks; never use it for tasks that build on one another, such as a review of another task.' : ''}${dataNote} Use an empty tasks array for questions, summaries, or when no workers are available. Write briefs that a worker can act on without the chat history. Reply in the user's language. ${options.planApproval === 'auto' ? 'Proposed tasks start as soon as you return them, so propose tasks only when the request asks for a change; keep the reply to a short summary of the plan (at most 80 words).' : 'The user reviews proposed tasks in the xDev Squad panel and approves them with a button, then starts each step there, so keep the reply to a short summary of the plan (at most 80 words) and do not ask the user to reply to start it.'}${multiple ? ' Each Claude Code task runs in one git repository from "repositories": set its "repo" to that entry exactly. A change that spans repositories, such as a backend API and the frontend screen that calls it, gets one Implement task per repository, listed so that dependencies come first. Write file paths relative to the task\'s repository root.' : ''}${allowedCommands?.includes('*') ? ' Claude Code workers may run any shell command.' : allowedCommands ? ` Claude Code workers may only run "allowed_commands"${perRepository ? ' plus, in a repository listed in "repository_commands", the commands listed for it' : ''} and read-only git; do not ask them to run anything else, and do not tell them a command is not allowed.` : ''} When given, "code" is a CodeGraph excerpt of the relevant symbols and call paths: name concrete files and symbols in each brief so workers do not have to search.${keepLead ? ' Later turns of this chat continue this session: they send only the new request, "history" since your last reply, and "memory", "allowed_commands", "repository_commands", or "repositories" when they changed.' : ''}${planning.length ? taskSkillRule : ''}`;
       const standing = {
-        memory: memory.length ? memory : undefined, allowed_commands: allowedCommands,
+        memory: memory.length ? memory : undefined, task_skills: planning.length ? planning : undefined, allowed_commands: allowedCommands,
         repository_commands: perRepository ? repositoryCommands : undefined,
         repositories: multiple ? repositories.slice(0, 80) : undefined
       };

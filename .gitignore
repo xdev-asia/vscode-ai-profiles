@@ -5,3 +5,4 @@ dist/
 .vscode-test/
 .env
 .env.*
+ops-data/

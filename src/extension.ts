@@ -10,6 +10,7 @@ import { registerRemoteReview } from './remote-review-command';
 import { registerSpecKit } from './spec-kit-command';
 import { registerNotion } from './notion-command';
 import { registerXdevMcp } from './mcp';
+import { registerObserve } from './observe-command';
 import { registerOverview } from './overview-command';
 import { AuditLog } from './audit';
 import { chat, normalizeBaseUrl, providers, type ChatMessage, type ChatOptions, type Provider } from './core';
@@ -239,6 +240,7 @@ export function activate(context: vscode.ExtensionContext): XDevAI {
   );
 
   const overview = registerOverview(context, squad, accounts, profiles, terminals, audit);
+  registerObserve(context, squad, audit, () => overview.data());
   registerXdevMcp(context, squad, accounts, profiles, {
     audit,
     terminals,

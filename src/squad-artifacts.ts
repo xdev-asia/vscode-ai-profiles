@@ -112,8 +112,8 @@ export class SquadArtifacts {
     }
   }
 
-  /** Adds an artifact, or replaces the one with the same name. */
-  async save(input: ArtifactInput, author: string, run?: string): Promise<SquadArtifact> {
+  /** Adds an artifact, or replaces the one with the same name. `quiet` is for a copy that came from a sync: listeners are not told. */
+  async save(input: ArtifactInput, author: string, run?: string, quiet = false): Promise<SquadArtifact> {
     const name = nameOf(input?.name);
     const content = typeof input?.content === 'string' ? input.content : '';
     if (!content.trim() || content.length > artifactContentLimit) throw new Error(`Give the artifact content of up to ${artifactContentLimit.toLocaleString('en-US')} characters.`);
@@ -141,7 +141,7 @@ export class SquadArtifacts {
       else artifacts.push(next);
       return next;
     });
-    for (const listener of this.saved) {
+    for (const listener of quiet ? [] : this.saved) {
       try {
         listener(artifact, content);
       } catch {

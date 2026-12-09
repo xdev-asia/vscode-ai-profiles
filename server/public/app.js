@@ -1,0 +1,679 @@
+'use strict';
+/* The operations web of xDev AI. It only shows: every figure comes from /api/state, which the server cuts to what the
+   signed-in user may see. Text from machines is always set as text, never as HTML. */
+
+/* ---------- DOM ---------- */
+const NS = 'http://www.w3.org/2000/svg';
+const $ = (q, root = document) => root.querySelector(q);
+function build(node, attrs, kids) {
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value == null || value === false) continue;
+    if (key === 'text') node.textContent = value;
+    else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+    else node.setAttribute(key, value === true ? '' : value);
+  }
+  for (const kid of kids.flat(3)) if (kid != null && kid !== false) node.append(kid);
+  return node;
+}
+const el = (tag, attrs, ...kids) => build(document.createElement(tag), attrs, kids);
+const sv = (tag, attrs, ...kids) => build(document.createElementNS(NS, tag), attrs, kids);
+/* Dấu X của xDev AI: nửa mint đè lên nửa xanh dương, trên nền navy. */
+const logo = size => sv('svg', { class: 'logo', width: size, height: size, viewBox: '0 0 24 24', 'aria-hidden': 'true' },
+  sv('rect', { width: 24, height: 24, fill: '#03103a' }), sv('path', { d: 'M20 5.5h-4.6L10.6 12l4.8 6.5H20L15.2 12z', fill: '#3b9eff' }), sv('path', { d: 'M4 5.5h4.6L13.4 12l-4.8 6.5H4L8.8 12z', fill: '#4df3c0' }));
+$('#login-mark').prepend(logo(34)); $('#side-mark').prepend(logo(30));
+
+/* ---------- Máy chủ ---------- */
+class Unauthorized extends Error {}
+async function api(path, body, method) {
+  const response = await fetch(path, {
+    method: method ?? (body ? 'POST' : 'GET'), credentials: 'same-origin',
+    headers: { 'X-Requested-With': 'xdev-ops', ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined
+  });
+  const text = await response.text();
+  let data = {};
+  try { data = JSON.parse(text); } catch { /* Not JSON: the status says what happened. */ }
+  if (response.status === 401 && user) { signedOut(); throw new Unauthorized(data.error || 'Hãy đăng nhập lại.'); }
+  if (!response.ok) throw new Error(data.error || `Máy chủ trả lời ${response.status}.`);
+  return { data, text };
+}
+
+/* ---------- Dữ liệu ---------- */
+const ROLES = ['Implement', 'Review', 'Tests'], SERIES = { Implement: '--s1', Review: '--s2', Tests: '--s3' };
+const STAGES = ['Requirements', 'Design', 'Plan', 'Build', 'Verify', 'Release'];
+const EMPTY = { now: Date.now(), today: '', me: {}, projects: [], members: [], runs: [], workflows: [], accounts: [], audit: [], daily: [], machines: [], storage: { keep: {}, library: {} } };
+let S = EMPTY, fetchedAt = 0, stateText = '', lastOk = 0, lastPoll = 0, LIB = null, libAt = 0, ADMIN = null;
+let NAMES = new Map(), PROJECT = new Map();
+const nowMs = () => S.now + (performance.now() - fetchedAt);
+const mins = time => time ? Math.max(0, Math.round((nowMs() - time) / 60000)) : Infinity;
+const nameOf = id => NAMES.get(id) ?? id;
+const projectOf = id => PROJECT.get(id) ?? id;
+const initials = name => String(name).split(/\s+/).filter(Boolean).map(word => word[0]).slice(-2).join('').toUpperCase();
+const utcDay = text => Date.parse(`${text}T00:00:00Z`);
+function adopt(state) {
+  const first = S === EMPTY, known = new Set(S.audit.map(entry => `${entry.t}|${entry.machine}|${entry.action}`));
+  S = state; fetchedAt = performance.now();
+  NAMES = new Map(S.members.map(member => [member.id, member.name]));
+  PROJECT = new Map(S.projects.map(project => [project.id, project.name]));
+  const today = utcDay(S.today);
+  for (const row of S.daily) {
+    row.d = Math.round((today - utcDay(row.day)) / 86400000);
+    row.cost = { Implement: 0, Review: 0, Tests: 0 }; row.tokens = 0; row.steps = 0;
+    for (const [role, , , cost, tokens, steps] of row.g) { row.cost[role] = (row.cost[role] ?? 0) + cost; row.tokens += tokens; row.steps += steps; }
+  }
+  for (const entry of S.audit) entry.fresh = !first && !known.has(`${entry.t}|${entry.machine}|${entry.action}`);
+}
+
+/* ---------- Trạng thái và định dạng ---------- */
+const F = { range: 7, project: 'all', member: 'all' }, SCOPE = { overview: 'hero', monitor: 'no-range', library: 'project', archive: 'no-range', admin: 'none' };
+let user, view = 'overview', runFilter = 'all', auditFilter = 'all', tableView = false, todoAll = false;
+const pass = (p, m) => (F.project === 'all' || F.project === p) && (F.member === 'all' || F.member === m);
+const usd = v => '$' + (v >= 100 ? Math.round(v).toLocaleString('en-US') : v.toFixed(2));
+const compact = v => v >= 1e9 ? (v / 1e9).toFixed(1) + 'B' : v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(1) + 'K' : String(Math.round(v));
+const bytes = v => v >= 1048576 ? (v / 1048576).toFixed(1) + ' MB' : v >= 1024 ? (v / 1024).toFixed(1) + ' KB' : `${v} B`;
+const ago = min => min === Infinity ? 'chưa từng' : min < 1 ? 'vừa xong' : min < 60 ? `${min} phút trước` : min < 1440 ? `${Math.floor(min / 60)} giờ trước` : `${Math.floor(min / 1440)} ngày trước`;
+const span = min => min < 1 ? 'dưới 1 phút' : min < 60 ? `${min} phút` : `${Math.floor(min / 60)} giờ ${min % 60} phút`;
+const months = days => days % 365 === 0 ? `${days / 365 * 12} tháng` : days >= 60 && days % 30 === 0 ? `${days / 30} tháng` : `${days} ngày`;
+const pad = n => String(n).padStart(2, '0');
+const day = d => { const date = new Date(utcDay(S.today) - d * 86400000); return `${pad(date.getUTCDate())}/${pad(date.getUTCMonth() + 1)}`; };
+const clock = time => { const at = new Date(time), now = new Date(nowMs()); return at.toDateString() === now.toDateString() ? `${pad(at.getHours())}:${pad(at.getMinutes())}` : `${pad(at.getDate())}/${pad(at.getMonth() + 1)}`; };
+const second = time => { const at = new Date(time); return `${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}`; };
+function total(from, to) {
+  const sum = { cost: 0, tokens: 0, steps: 0, runs: 0, done: 0, first: 0, lead: 0, Implement: 0, Review: 0, Tests: 0, groups: new Map() };
+  for (const row of S.daily) {
+    if (row.d < from || row.d >= to || !pass(row.p, row.m)) continue;
+    for (const role of ROLES) { sum[role] += row.cost[role]; sum.cost += row.cost[role]; }
+    sum.tokens += row.tokens; sum.steps += row.steps; sum.runs += row.runs; sum.done += row.done; sum.first += row.first; sum.lead += row.leadMs / 3.6e6;
+    for (const [role, model, effort, cost, tokens] of row.g) {
+      const label = `${role} · ${model} · ${effort}`, group = sum.groups.get(label) ?? { cost: 0, tokens: 0 };
+      group.cost += cost; group.tokens += tokens; sum.groups.set(label, group);
+    }
+  }
+  return sum;
+}
+const STATE = {
+  working: ['Đang chạy', 'info', '▸'], running: ['Đang chạy', 'info', '▸'], blocked: ['Chờ trả lời', 'warn', '?'], failed: ['Lỗi', 'crit', '✕'], waiting: ['Chờ lượt', 'idle', '·'],
+  terminal: ['Ở terminal', 'idle', '›'], done: ['Xong', 'good', '✓'], stopped: ['Đã dừng', 'idle', '■'], pending: ['Chưa chạy', 'idle', '·'], skipped: ['Bỏ qua', 'idle', '–']
+};
+const icon = (kind, glyph) => el('span', { class: `ic ${kind}`, 'aria-hidden': 'true', text: glyph });
+const status = key => { const [label, kind, glyph] = STATE[key] ?? STATE.pending; return el('span', { class: `st ${key}` }, icon(kind, glyph), label); };
+
+/* ---------- Tooltip ---------- */
+const tip = $('#tip');
+function showTip(event, head, rows) {
+  tip.replaceChildren(el('span', { class: 'h', text: head }), ...rows.map(([label, value, color]) => el('span', { class: 'r' },
+    el('span', {}, color && el('i', { class: 'k', style: `background:var(${color})` }), label), el('b', { text: value }))));
+  tip.hidden = false;
+  const box = event.currentTarget.getBoundingClientRect(), x = event.clientX || box.left + box.width / 2, y = event.clientY || box.top;
+  tip.style.left = Math.max(8, Math.min(x + 14, innerWidth - tip.offsetWidth - 8)) + 'px';
+  tip.style.top = Math.max(8, y - tip.offsetHeight - 12) + 'px';
+}
+const hideTip = () => { tip.hidden = true; };
+const tips = (head, rows) => ({ onpointermove: event => showTip(event, head, rows), onpointerleave: hideTip, onfocus: event => showTip(event, head, rows), onblur: hideTip });
+
+/* ---------- Thành phần ---------- */
+function card(span, title, actions, ...body) {
+  return el('section', { class: `card ${span}` }, el('header', {}, el('h2', { text: title }), actions), body);
+}
+const nothing = text => el('p', { class: 'empty', text });
+function table(columns, rows, empty = 'Không có gì trong phạm vi lọc này.') {
+  if (!rows.length) return nothing(empty);
+  return el('div', { class: 'scroll' }, el('table', {}, el('thead', {}, el('tr', {}, columns.map(([label, num]) => el('th', { scope: 'col', class: num && 'num', text: label })))),
+    el('tbody', {}, rows.map(row => el('tr', row.open ? { class: 'click', tabindex: 0, onclick: row.open, onkeydown: event => event.key === 'Enter' && event.target === event.currentTarget && row.open() } : {},
+      row.cells.map((cell, index) => el('td', { class: columns[index][1] && 'num' }, cell)))))));
+}
+const two = (title, sub) => [el('span', { class: 't', text: title }), el('span', { class: 's', text: sub })];
+let sparkId = 0;
+function spark(values) {
+  const w = 72, h = 30, id = `sp${++sparkId}`, max = Math.max(...values, 1e-9), x = i => 4 + i * (w - 8) / (values.length - 1), y = v => h - 5 - v / max * (h - 11);
+  const line = values.map((v, i) => `${x(i)},${y(v)}`).join(' ');
+  return sv('svg', { width: w, height: h, 'aria-hidden': 'true' },
+    sv('linearGradient', { id, x1: 0, y1: 0, x2: 0, y2: 1 }, sv('stop', { offset: 0, 'stop-color': 'var(--accent)', 'stop-opacity': 0.28 }), sv('stop', { offset: 1, 'stop-color': 'var(--accent)', 'stop-opacity': 0 })),
+    sv('polygon', { points: `${x(0)},${h} ${line} ${x(values.length - 1)},${h}`, fill: `url(#${id})` }),
+    sv('polyline', { points: line, fill: 'none', stroke: 'var(--deemph)', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }),
+    sv('circle', { cx: x(values.length - 1), cy: y(values.at(-1)), r: 4, fill: 'var(--accent)', stroke: 'var(--surface)', 'stroke-width': 2 }));
+}
+function tile(label, value, now, before, upGood, trend) {
+  const change = before > 0 ? (now - before) / before * 100 : 0, up = change >= 0, flat = Math.abs(change) < 0.5;
+  return el('div', { class: 'tile' }, el('span', { class: 'label', text: label }), el('span', { class: 'value', text: value }), trend ? spark(trend) : el('span'),
+    el('span', { class: 'delta' }, before <= 0 ? 'Kỳ trước chưa có số liệu' : flat ? [el('b', { text: '→ không đổi' }), ' so với kỳ trước']
+      : [el('b', { class: `${up ? 'up' : 'down'}-${up === upGood ? 'good' : 'bad'}`, text: `${up ? '▲' : '▼'} ${Math.abs(change).toFixed(0)}%` }), ' so với kỳ trước']));
+}
+const stat = (label, value, note) => el('div', { class: 'tile' }, el('span', { class: 'label', text: label }), el('span', { class: 'value', text: value }), el('span'), el('span', { class: 'delta', text: note ?? '' }));
+function rank(rows, unit = usd) {
+  if (!rows.length) return nothing('Chưa có số liệu.');
+  const max = Math.max(...rows.map(row => row.value)), sum = rows.reduce((all, row) => all + row.value, 0);
+  return el('div', { class: 'rank' }, rows.map(row => el('div', { class: 'rank-row', tabindex: 0, ...tips(row.label, [['Giá trị', unit(row.value)], ['Tỉ lệ', `${Math.round(row.value / sum * 100)}%`]]) },
+    el('span', { class: 'rank-label', text: row.label }),
+    el('span', { class: 'rank-track' }, el('span', { class: 'rank-bar', style: `width:calc((100% - 64px) * ${row.value / max})` }), el('span', { class: 'rank-val', text: unit(row.value) })))));
+}
+/* Where the usage went. A CLI reports a cost or only tokens: the ranking uses whichever the period has. */
+function groups(sum) {
+  const field = sum.cost > 0 ? 'cost' : 'tokens';
+  return { unit: field === 'cost' ? usd : compact, whole: sum[field], rows: [...sum.groups].map(([label, group]) => ({ label, value: group[field] })).filter(row => row.value > 0).sort((a, b) => b.value - a.value) };
+}
+function byDay() {
+  const days = [];
+  for (let d = F.range - 1; d >= 0; d--) days.push({ label: day(d), ...total(d, d + 1) });
+  return days;
+}
+function costChart(days) {
+  const host = el('div', { class: 'chart' });
+  const draw = () => {
+    const W = Math.max(300, host.clientWidth || 600), H = 236, m = { t: 10, r: 6, b: 24, l: 42 }, top = Math.max(...days.map(d => d.cost), 1);
+    const step = [1, 2, 2.5, 5, 10].map(k => k * 10 ** Math.floor(Math.log10(top / 4))).find(k => top / k <= 4) ?? top, ceil = Math.ceil(top / step) * step;
+    const slot = (W - m.l - m.r) / days.length, bar = Math.min(24, Math.max(4, slot * 0.62)), y = v => m.t + (H - m.t - m.b) * (1 - v / ceil), every = Math.ceil(days.length / Math.max(1, Math.floor((W - m.l - m.r) / 48)));
+    const svg = sv('svg', { height: H, role: 'img', 'aria-label': `Chi phí mỗi ngày trong ${days.length} ngày, chia theo role` });
+    for (let v = 0; v <= ceil + 1e-9; v += step) svg.append(sv('line', { x1: m.l, x2: W - m.r, y1: y(v), y2: y(v), stroke: v ? 'var(--grid)' : 'var(--axis)' }), sv('text', { x: m.l - 8, y: y(v) + 4, 'text-anchor': 'end', text: '$' + Number(v.toFixed(2)) }));
+    days.forEach((d, i) => {
+      const x = m.l + slot * i + (slot - bar) / 2, shown = ROLES.filter(role => y(0) - y(d[role]) > 2.5);
+      svg.append(sv('rect', { class: 'hit', x: m.l + slot * i, y: m.t, width: slot, height: H - m.t - m.b, tabindex: 0, 'aria-label': `${d.label}: ${ROLES.map(role => `${role} ${usd(d[role])}`).join(', ')}, tổng ${usd(d.cost)}`,
+        ...tips(d.label, [...ROLES.map(role => [role, usd(d[role]), SERIES[role]]), ['Tổng', usd(d.cost)]]) }));
+      let base = 0;
+      for (const role of ROLES) {
+        const y1 = y(base), y0 = y(base + d[role]); base += d[role];
+        if (!shown.includes(role)) continue;
+        const last = role === shown.at(-1), topY = last ? y0 : y0 + 2, r = last ? Math.min(4, bar / 2, y1 - topY) : 0;
+        svg.append(sv('path', { d: `M${x},${y1}V${topY + r}Q${x},${topY} ${x + r},${topY}H${x + bar - r}Q${x + bar},${topY} ${x + bar},${topY + r}V${y1}Z`, fill: `var(${SERIES[role]})`, 'pointer-events': 'none' }));
+      }
+      if ((days.length - 1 - i) % every === 0) svg.append(sv('text', { x: x + bar / 2, y: H - 6, 'text-anchor': 'middle', text: d.label }));
+    });
+    host.replaceChildren(svg);
+  };
+  if (typeof ResizeObserver === 'function') new ResizeObserver(draw).observe(host); else draw();
+  return host;
+}
+function costCard(span) {
+  const days = byDay(), toggle = el('button', { class: 'btn', type: 'button', 'aria-pressed': String(tableView), text: 'Xem dạng bảng', onclick: () => { tableView = !tableView; render(); } });
+  return card(span, `Chi phí mỗi ngày · ${F.range} ngày`, toggle,
+    el('ul', { class: 'legend' }, ROLES.map(role => el('li', {}, el('i', { style: `background:var(${SERIES[role]})` }), role))),
+    tableView ? table([['Ngày'], ...ROLES.map(role => [role, true]), ['Tổng', true]], [...days].reverse().map(d => ({ cells: [d.label, ...ROLES.map(role => usd(d[role])), usd(d.cost)] }))) : costChart(days));
+}
+function meter(value, label) {
+  return el('div', { class: `meter ${value >= 90 ? 'crit' : value >= 75 ? 'warn' : ''}`, role: 'meter', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': value, 'aria-label': label }, el('i', { style: `width:${Math.min(100, value)}%` }));
+}
+const open = run => run.status === 'active';
+const flowRuns = () => S.runs.filter(run => pass(run.p, run.m) && (open(run) || mins(run.finished ?? run.changed ?? run.time) <= F.range * 1440));
+const openFlows = () => S.workflows.filter(flow => pass(flow.p, flow.m) && !flow.closed && flow.stage < flow.stages.length);
+const stepOf = run => run.steps[Math.min(run.at, run.steps.length - 1)];
+const where = item => `${projectOf(item.p)} · ${nameOf(item.m)}`;
+const short = id => id.length > 10 ? id.slice(0, 8) : id;
+function stepCell(run) {
+  if (!run.steps.length) return el('span', { class: 'stepcell sub', text: 'Chưa có bước' });
+  const bars = el('span', { class: 'steps', 'aria-hidden': 'true' }, run.steps.map((item, index) => el('i', { class: item.status === 'done' ? 'done' : index !== run.at || !open(run) ? '' : item.status === 'failed' ? 'bad' : item.status === 'blocked' ? 'ask' : item.status === 'pending' ? '' : 'now' })));
+  return el('span', { class: 'stepcell' }, bars, run.state === 'done' ? `${run.steps.length}/${run.steps.length}` : `${stepOf(run).role} ${Math.min(run.at, run.steps.length - 1) + 1}/${run.steps.length}`);
+}
+/* Run đang mở, mỗi run một hàng như thẻ của Squad Board. */
+function runCards(list, empty = 'Không có run nào đang mở.') {
+  if (!list.length) return nothing(empty);
+  return el('div', { class: 'rows' }, list.map(run => el('button', { class: `row runrow ${run.state}`, type: 'button', onclick: () => openRun(run) },
+    el('span', { class: 't', text: run.title }), status(run.state), el('span', { class: 's', text: `${short(run.id)} · ${where(run)}${run.stale ? ' · máy im lặng' : ''}` }),
+    el('span', { class: 'runmeta' }, stepCell(run), el('span', { class: 'num', text: usd(run.cost) }), el('span', { class: 'num sub', text: ago(mins(run.time)) })))));
+}
+function runRows(list) {
+  return list.map(run => {
+    // A finished run has no current step: name the step that cost the most.
+    const named = run.steps.length ? (run.state === 'done' ? run.steps.reduce((top, item) => item.cost > top.cost ? item : top) : stepOf(run)) : undefined;
+    return { cells: [two(run.title, `${short(run.id)} · ${where(run)}`), status(run.state), stepCell(run), named ? `${named.model} · ${named.effort}` : '–', compact(run.tokens), usd(run.cost), ago(mins(run.time))], open: () => openRun(run) };
+  });
+}
+function attention() {
+  const items = [], member = m => F.member === 'all' || F.member === m;
+  for (const run of S.runs) if (open(run) && pass(run.p, run.m) && (run.state === 'blocked' || run.state === 'failed')) {
+    const step = stepOf(run), failed = run.state === 'failed';
+    items.push({ rank: failed ? 0 : 1, kind: failed ? ['crit', '✕'] : ['warn', '?'], when: mins(run.changed), where: nameOf(run.m), open: () => openRun(run),
+      text: `${step ? `${step.role} (${run.at + 1}/${run.steps.length})` : 'Một bước'} của “${run.title}” ${failed ? 'lỗi' : 'hỏi'}${run.note ? `: ${run.note}` : ''}` });
+  }
+  for (const flow of openFlows()) {
+    if (flow.planWaiting) items.push({ rank: 4, kind: ['info', '!'], text: `Plan của “${flow.title}”${flow.planTasks ? ` (${flow.planTasks} task)` : ''} chờ duyệt`, where: nameOf(flow.m), when: mins(flow.updated) });
+    else if (flow.draft) items.push({ rank: 4, kind: ['info', '!'], text: `${flow.stages[flow.stage]} của “${flow.title}” có bản nháp chờ duyệt`, where: nameOf(flow.m), when: mins(flow.updated) });
+  }
+  for (const account of S.accounts) if (member(account.m) && (account.state === 'signIn' || account.state === 'nearLimit')) items.push(account.state === 'signIn'
+    ? { rank: 2, kind: ['serious', '!'], text: `${account.name} cần đăng nhập lại`, where: nameOf(account.m), when: mins(account.at) }
+    : { rank: 3, kind: ['warn', '!'], text: `${account.name} đã dùng ${Math.max(0, ...account.windows.map(window => window.used))}% quota`, where: nameOf(account.m), when: mins(account.at) });
+  for (const machine of S.machines) if (member(machine.m) && machine.last && mins(machine.last) > 1440) items.push({ rank: 5, kind: ['idle', '·'], text: `${machine.label} không gửi dữ liệu từ ${ago(mins(machine.last))}`, where: nameOf(machine.m), when: mins(machine.last) });
+  return items.sort((a, b) => a.rank - b.rank || a.when - b.when);
+}
+/* Hoạt động gần đây, viết như log của màn xem trực tiếp một task. */
+function logList(limit) {
+  const list = S.audit.filter(entry => F.member === 'all' || F.member === entry.m).slice(0, limit);
+  if (!list.length) return nothing('Chưa có hoạt động.');
+  return el('ul', { class: 'log', id: 'feed' }, list.map(entry => el('li', { class: `${entry.ok ? 'ok' : 'bad'} ${entry.fresh ? 'new' : ''}` },
+    el('span', { class: 'tm', text: clock(entry.t) }), el('span', { class: `src ${entry.source}`, text: entry.source }),
+    el('span', { class: 'txt' }, el('b', { text: entry.ok ? '✓ ' : '✕ ' }), entry.action, el('span', { class: 'by', text: `${nameOf(entry.m)} · ${entry.machine}${entry.error ? ' · ' + entry.error : ''}` })))));
+}
+/* Log của một bước: mỗi dòng một việc worker làm. */
+const KIND = { read: 'đọc', search: 'tìm', edit: 'sửa', run: 'chạy', tool: 'tool', denied: 'chặn', failed: 'lỗi' };
+const logLine = item => item.k === 'step' ? el('li', { class: 'step', text: `▸ ${item.x} · ${second(item.t)}` })
+  : el('li', {}, el('span', { class: 'tm', text: second(item.t) }), el('span', { class: `k k-${item.k}`, text: KIND[item.k] ?? item.k }), el('span', { class: 'txt', text: item.x }));
+function actLog(lines, full) {
+  const list = el('ul', { class: `log act ${full ? 'full' : ''}`, tabindex: 0, 'aria-label': 'Worker đang làm gì' }, lines.map(logLine));
+  // Dòng mới nhất ở cuối: luôn thấy nó khi danh sách vừa được vẽ.
+  requestAnimationFrame(() => { list.scrollTop = list.scrollHeight; });
+  return list;
+}
+const counts = live => [[live.counts.reads, 'đọc'], [live.counts.edits, 'sửa'], [live.counts.commands, 'lệnh'], [live.counts.problems, 'lỗi']].filter(([count]) => count).map(([count, label]) => `${count} ${label}`).join(' · ');
+function watchCard(run) {
+  const step = stepOf(run), live = run.live;
+  return el('section', { class: 'card c6 watch' },
+    el('header', {}, el('h2', { text: run.title }), status(run.state)),
+    el('p', { class: 's', text: `${short(run.id)} · ${where(run)} · ${run.machine}${run.stale ? ' · máy im lặng' : ''}` }),
+    el('div', { class: 'watchmeta' }, stepCell(run), step && el('span', { text: `${step.model} · ${step.effort}` }), live && el('span', { text: `Chạy được ${span(mins(live.since))}` }), live && counts(live) && el('span', { text: counts(live) }), el('span', { class: 'num', text: usd(run.cost) })),
+    live?.tail.length ? actLog(live.tail) : el('p', { class: 'note', text: !S.me.details ? 'Vai trò Viewer không xem log.' : 'Máy này chưa gửi log của bước đang chạy. Bật xdevAi.observe.activity trong VS Code để xem ở đây.' }),
+    el('button', { class: 'btn', type: 'button', style: 'align-self:start', text: run.lines ? `Mở log đầy đủ · ${run.lines} dòng` : 'Chi tiết run', onclick: () => openRun(run) }));
+}
+
+/* ---------- Màn hình ---------- */
+const VIEWS = {
+  overview: ['Điều hành', () => {
+    const now = total(0, F.range), before = total(F.range, F.range * 2), active = S.runs.filter(run => open(run) && pass(run.p, run.m));
+    const todo = attention(), series = key => { const out = []; for (let d = 11; d >= 0; d--) out.push(total(d, d + 1)[key]); return out; };
+    const top = groups(now), share = top.rows.length ? top.rows[0].value / top.whole : 0, flows = openFlows();
+    const members = S.members.filter(member => (F.member === 'all' || F.member === member.id) && (F.project === 'all' || member.projects.includes(F.project)));
+    const hstat = (count, kind, glyph, label) => el('div', { class: 'hstat' }, el('b', { text: String(count) }), el('span', { class: 'st' }, icon(kind, glyph), label));
+    const tally = (kind, glyph, count, label) => el('span', { title: label, 'aria-label': `${count} ${label}` }, icon(kind, glyph), String(count));
+    const waiting = flows.filter(flow => flow.draft || flow.planWaiting).length;
+    return [
+      el('section', { class: 'hero night', 'aria-label': 'Tình hình hiện tại' },
+        el('div', { class: 'hero-top' },
+          el('div', {},
+            el('p', { class: 'eyebrow' }, el('span', { class: 'pulse' }), `Trực tiếp · ${F.project !== 'all' ? projectOf(F.project) : 'mọi dự án được xem'} · ${F.member === 'all' ? 'cả nhóm' : nameOf(F.member)}`),
+            el('h2', {}, el('span', { class: 'grad', text: String(active.length) }), ' run đang mở, ', el('span', { class: 'grad', text: String(todo.length) }), ' việc chờ người.'),
+            el('p', { class: 'sub', text: `${flows.length} workflow đang đi qua sáu giai đoạn SDLC. Chi phí ${F.range} ngày: ${usd(now.cost)}.` })),
+          el('div', { class: 'hero-stats' }, hstat(active.filter(run => run.state === 'working').length, 'info', '▸', 'Đang chạy'), hstat(active.filter(run => run.state === 'blocked').length, 'warn', '?', 'Chờ trả lời'),
+            hstat(active.filter(run => run.state === 'failed').length, 'crit', '✕', 'Lỗi'), hstat(waiting, 'info', '!', 'Nháp chờ duyệt'))),
+        el('div', { class: 'flow-wrap' }, el('div', { class: 'flow' }, STAGES.map((name, index) => {
+          // A workflow of the older five-stage kind is shown at the stage of the same name, else at its number.
+          const here = flows.filter(flow => (STAGES.includes(flow.stages[flow.stage]) ? STAGES.indexOf(flow.stages[flow.stage]) : Math.min(flow.stage, 5)) === index);
+          return el('div', { class: `node ${here.length ? 'has' : ''}` }, el('span', { class: 'dot', text: String(here.length) }), el('h3', { text: `${index + 1}. ${name}` }),
+            el('div', { class: 'chips' }, here.map(flow => el('div', { class: `chip ${flow.draft || flow.planWaiting ? 'ask' : ''}` }, el('b', { text: flow.title }),
+              el('span', { class: 'sub', text: `${flow.issue ? flow.issue + ' · ' : ''}${where(flow)}` }), (flow.draft || flow.planWaiting) && el('span', { class: 'st' }, icon('info', '!'), 'Chờ duyệt')))));
+        })))),
+      !S.machines.some(machine => machine.last) && card('', 'Chưa có máy nào gửi dữ liệu', null, el('p', { class: 'sub', text: user.role === 'Admin'
+        ? 'Vào Quản trị, cấp token cho một máy. Trên máy đó, trong VS Code chạy lệnh “xDev AI: Connect Operations Web” rồi dán địa chỉ trang này và token.'
+        : 'Nhờ Admin cấp token cho máy của bạn. Trong VS Code chạy lệnh “xDev AI: Connect Operations Web” rồi dán địa chỉ trang này và token.' })),
+      el('div', { class: 'tiles' },
+        tile('Run hoàn tất', String(now.runs), now.runs, before.runs, true, series('runs')),
+        tile('Chi phí', usd(now.cost), now.cost, before.cost, false, series('cost')),
+        tile('Token', compact(now.tokens), now.tokens, before.tokens, false, series('tokens')),
+        tile('Lead time trung bình', now.runs ? (now.lead / now.runs).toFixed(1) + ' giờ' : 'Chưa có', now.runs ? now.lead / now.runs : 0, before.runs ? before.lead / before.runs : 0, false),
+        tile('Bước đạt lần đầu', now.done ? Math.round(now.first / now.done * 100) + '%' : 'Chưa có', now.done ? now.first / now.done : 0, before.done ? before.first / before.done : 0, true)),
+      card('c5', `Cần người xử lý · ${todo.length}`, el('span', { class: 'sub', text: 'Gấp nhất ở trên' }),
+        todo.length ? el('div', { class: 'rows' }, (todoAll ? todo : todo.slice(0, 6)).map(item => el(item.open ? 'button' : 'div', { class: `row todorow ${item.kind[0]}`, type: item.open && 'button', onclick: item.open },
+          icon(...item.kind), el('span', {}, item.text, el('span', { class: 's', text: `Máy của ${item.where}` })), el('span', { class: 'when sub', text: ago(item.when) })))) : nothing('Không có gì đang chờ.'),
+        todo.length > 6 && el('button', { class: 'btn', type: 'button', style: 'align-self:start', 'aria-expanded': String(todoAll), text: todoAll ? 'Thu gọn' : `Xem cả ${todo.length} việc`, onclick: () => { todoAll = !todoAll; render(); } }),
+        el('p', { class: 'sub', style: 'font-size:12px', text: 'Trả lời và duyệt ở VS Code hoặc qua MCP. Web chỉ hiển thị.' })),
+      card('c7', `Run đang mở · ${active.length}`, el('button', { class: 'btn', type: 'button', text: 'Giám sát', onclick: () => go('monitor') }), runCards(active)),
+      costCard('c7'),
+      card('c5', 'Chi phí đi đâu', el('span', { class: 'sub', text: 'role · model · effort' }), rank(top.rows, top.unit),
+        share >= 0.5 && top.rows.length > 1 && el('p', { class: 'sub', text: `${top.rows[0].label} chiếm ${Math.round(share * 100)}%. Hạ model hoặc effort ở đây tiết kiệm nhiều nhất.` })),
+      card('c4', 'Nhóm', null, members.length ? el('div', { class: 'people' }, members.map(member => {
+        const mine = S.runs.filter(run => run.m === member.id), last = mins(member.last), flow = S.workflows.find(item => item.m === member.id && !item.closed && item.stage < item.stages.length);
+        const working = mine.filter(run => run.state === 'working').length, asks = mine.filter(run => open(run) && (run.state === 'blocked' || run.state === 'failed')).length;
+        return el('div', { class: 'person' }, el('span', { class: `face ${last > 1440 ? '' : working ? 'working' : asks ? 'ask' : ''}`, 'aria-hidden': 'true', text: initials(member.name) }),
+          el('span', {}, two(member.name, flow ? `${flow.stages[flow.stage]} · ${flow.title}` : 'Chưa có workflow')),
+          el('span', {}, el('span', { class: 'tally' }, tally('info', '▸', working, 'đang chạy'), tally('warn', '?', asks, 'chờ người'), tally('good', '✓', mine.filter(run => run.state === 'done').length, 'xong')),
+            el('span', { class: 's num', text: last > 1440 ? `Im lặng ${ago(last)}` : ago(last) })));
+      })) : nothing('Chưa có thành viên nào gửi dữ liệu.')),
+      card('c4', 'Quota tài khoản AI', null, (list => list.length ? el('div', { class: 'meters' }, list.map(account => el('div', { class: 'mrow' },
+        el('div', { class: 'head' }, el('span', {}, el('b', { text: account.name }), el('span', { class: 'sub', text: ` · ${[account.plan, nameOf(account.m)].filter(Boolean).join(' · ')}` })),
+          account.state === 'signIn' ? el('span', { class: 'st' }, icon('serious', '!'), 'Cần đăng nhập') : account.state === 'nearLimit' ? el('span', { class: 'st' }, icon('warn', '!'), 'Gần giới hạn') : account.state === 'disabled' ? el('span', { class: 'st' }, icon('idle', '·'), 'Đang tắt') : null),
+        account.windows.length ? account.windows.map(window => el('div', { class: 'mpair' }, window.label, meter(window.used, `${account.name}, cửa sổ ${window.label}`), el('span', { class: 'num', text: window.used + '%' })))
+          : el('span', { class: 's', text: account.state === 'signIn' ? 'Chưa đọc được quota.' : 'Chưa có số liệu quota.' })))) : nothing('Chưa có tài khoản nào.'))(S.accounts.filter(account => F.member === 'all' || F.member === account.m))),
+      card('c4', 'Hoạt động', el('button', { class: 'btn', type: 'button', text: 'Audit', onclick: () => go('audit') }), logList(8))
+    ];
+  }],
+  monitor: ['Giám sát', () => {
+    const active = S.runs.filter(run => open(run) && pass(run.p, run.m)), working = active.filter(run => run.state === 'working'), rest = active.filter(run => run.state !== 'working');
+    const count = state => active.filter(run => run.state === state).length;
+    return [
+      el('div', { class: 'tiles' }, stat('Đang chạy', String(working.length), 'Cập nhật vài giây một lần'), stat('Chờ trả lời', String(count('blocked')), 'Worker đang hỏi'), stat('Lỗi', String(count('failed')), 'Bước dừng vì lỗi'),
+        stat('Chờ lượt', String(count('waiting') + count('terminal')), 'Chưa ai bấm chạy bước kế')),
+      working.length ? working.map(watchCard) : card('', 'Đang chạy', null, nothing('Không có task nào đang chạy lúc này.')),
+      card('', `Đang chờ · ${rest.length}`, el('span', { class: 'sub', text: 'Bấm vào một run để xem log đã lưu' }), runCards(rest, 'Không có run nào đang chờ.'))
+    ];
+  }],
+  runs: ['Run', () => {
+    const all = flowRuns(), filters = [['all', 'Tất cả'], ['working', 'Đang chạy'], ['blocked', 'Chờ trả lời'], ['failed', 'Lỗi'], ['done', 'Xong']];
+    const list = all.filter(run => runFilter === 'all' || run.state === runFilter);
+    return [card('', `Run trong ${F.range} ngày`, el('span', { class: 'seg' }, filters.map(([key, label]) => el('button', { type: 'button', 'aria-pressed': String(runFilter === key), text: `${label} ${key === 'all' ? all.length : all.filter(run => run.state === key).length}`, onclick: () => { runFilter = key; render(); } }))),
+      table([['Run'], ['Trạng thái'], ['Bước'], ['Model · effort'], ['Token', true], ['Chi phí', true], ['Bắt đầu', true]], runRows(list)))];
+  }],
+  cost: ['Chi phí', () => {
+    const now = total(0, F.range), before = total(F.range, F.range * 2), per = (key, label) => { const map = new Map();
+      for (const row of S.daily) if (row.d < F.range && pass(row.p, row.m)) map.set(row[key], (map.get(row[key]) || 0) + ROLES.reduce((sum, role) => sum + row.cost[role], 0));
+      return [...map].map(([id, value]) => ({ label: label(id), value })).filter(row => row.value > 0).sort((a, b) => b.value - a.value); };
+    const top = groups(now);
+    return [
+      el('div', { class: 'tiles' }, tile('Chi phí', usd(now.cost), now.cost, before.cost, false), tile('Token', compact(now.tokens), now.tokens, before.tokens, false),
+        tile('Chi phí mỗi run', now.runs ? usd(now.cost / now.runs) : 'Chưa có', now.runs ? now.cost / now.runs : 0, before.runs ? before.cost / before.runs : 0, false), tile('Bước đã chạy', String(now.steps), now.steps, before.steps, true)),
+      costCard(''),
+      card('c6', 'Theo thành viên', null, rank(per('m', nameOf))), card('c6', 'Theo dự án', null, rank(per('p', projectOf))),
+      card('', 'Theo role, model và effort', null, table([['Role · model · effort'], [top.unit === usd ? 'Chi phí' : 'Token', true], ['Tỉ lệ', true]], top.rows.map(row => ({ cells: [row.label, top.unit(row.value), Math.round(row.value / top.whole * 100) + '%'] }))))
+    ];
+  }],
+  library: ['Thư viện', () => {
+    if (!LIB) return [card('', 'Thư viện', null, nothing('Đang tải…'))];
+    const shelves = LIB.projects.filter(project => F.project === 'all' || F.project === project.id), each = pick => shelves.flatMap(shelf => pick(shelf).map(item => ({ ...item, p: shelf.id })));
+    const skills = each(shelf => shelf.skills), notes = each(shelf => shelf.memory).sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.time - a.time), docs = each(shelf => shelf.artifacts);
+    const by = item => `${item.by} · ${ago(mins(item.updated))}`;
+    return [
+      el('p', { class: 'banner', text: 'Máy nào bật xdevAi.observe.library sẽ gửi skills, bộ nhớ Squad và tài liệu dự án lên đây, và tự nhận phần của đồng đội về. Sửa ở VS Code; web chỉ hiển thị.' }),
+      card('c7', `Skills · ${skills.length}`, el('span', { class: 'sub', text: 'Worker và Lead nhận khi skill đang bật' }), table([['Skill'], ['Dự án'], ['Cỡ', true], ['Cập nhật', true]],
+        skills.map(skill => ({ cells: [two(skill.name, skill.description || 'Chưa có mô tả'), el('span', { class: 'nw', text: projectOf(skill.p) }), el('span', { class: 'nw', text: `${compact(skill.size)} ký tự` }), el('span', { class: 'nw', text: by(skill) })], open: skill.instructions ? () => openText(skill.name, `Skill · ${projectOf(skill.p)} · ${by(skill)}`, skill.instructions) : undefined })), 'Chưa có skill nào được gửi lên.')),
+      card('c5', `Bộ nhớ Squad · ${notes.length}`, el('span', { class: 'sub', text: 'Ghi chú mọi agent nhận kèm task' }), notes.length ? el('div', { class: 'memo' }, notes.slice(0, 60).map(note => el('div', { class: `row ${note.pinned ? 'info' : ''}` },
+        el('span', {}, note.text, el('span', { class: 's', text: `${projectOf(note.p)} · ${note.source && note.source !== note.by ? `${note.source} · ` : ''}${by(note)}` })), note.pinned && el('span', { class: 'tag', text: 'Ghim' })))) : nothing('Chưa có ghi chú nào được gửi lên.')),
+      card('', `Tài liệu dự án · ${docs.length}`, el('span', { class: 'sub', text: 'Artifact dùng chung: design, report, spec' }), table([['Tài liệu'], ['Dự án'], ['Loại'], ['Bản', true], ['Cỡ', true], ['Cập nhật', true]],
+        docs.map(doc => ({ cells: [two(doc.name, doc.description || 'Chưa có mô tả'), projectOf(doc.p), el('span', { class: 'tag', text: doc.kind }), `v${doc.version}`, `${compact(doc.size)} ký tự`, by(doc)],
+          open: S.me.details ? () => openRemote(doc.name, `Tài liệu · ${projectOf(doc.p)} · ${by(doc)}`, `/api/artifact?project=${doc.p}&name=${encodeURIComponent(doc.name)}`, data => data.artifact.content) : undefined })), 'Chưa có tài liệu nào được gửi lên.'))
+    ];
+  }],
+  archive: ['Lưu trữ', () => {
+    const store = S.storage, keep = store.keep, lib = store.library ?? {};
+    const kept = [
+      ['Run và bước', `${store.runs} run`, months(keep.eventsDays)], ['Workflow', `${store.workflows} workflow`, months(keep.eventsDays)],
+      ['Chi phí theo ngày', `${store.days} dòng`, months(keep.eventsDays)], ['Tài liệu giai đoạn', `${store.documents} tài liệu · ${bytes(store.documentBytes)}`, 'Không xoá'],
+      ['Log của bước', `${store.logs} run · ${store.logLines} dòng`, months(keep.logDays)], ['Audit', `${store.audit} dòng`, months(keep.auditDays)],
+      ['Thư viện', `${lib.skills ?? 0} skill · ${lib.notes ?? 0} ghi chú · ${lib.artifacts ?? 0} tài liệu`, 'Đến khi xoá ở VS Code']
+    ];
+    const flows = S.workflows.filter(flow => pass(flow.p, flow.m));
+    return [
+      card('c7', 'Đang lưu', el('span', { class: 'sub', text: `Số liệu trên đĩa: ${bytes(store.bytes)}` }), table([['Loại'], ['Đang có'], ['Giữ', true]], kept.map(cells => ({ cells })))),
+      card('c5', 'Nhận gì, không nhận gì', null,
+        el('p', { class: 'note', text: 'Luôn nhận: tên run, role, model, effort, trạng thái, token, chi phí, thời gian của từng bước, câu hỏi của bước đang chờ, phần trăm quota, audit.' }),
+        el('p', { class: 'note', text: 'Chỉ khi máy bật riêng: log của bước đang chạy (file đọc, file sửa, lệnh), tài liệu giai đoạn, thư viện.' }),
+        el('p', { class: 'note bad', text: 'Không bao giờ nhận: API key, dữ liệu đăng nhập, mã nguồn, diff, nội dung chat với AI.' })),
+      card('', 'Tài liệu đã lưu theo workflow', el('span', { class: 'sub', text: S.me.details ? 'Bấm vào một workflow để đọc' : 'Vai trò Viewer không mở tài liệu' }), table([['Workflow'], ['Giai đoạn'], ['Tài liệu', true], ['Cỡ', true], ['Cập nhật', true]],
+        flows.map(flow => ({ cells: [two(flow.title, `${flow.issue ? flow.issue + ' · ' : ''}${where(flow)}`), flow.stage >= flow.stages.length ? status('done') : flow.closed ? status('stopped') : `${flow.stage + 1}. ${flow.stages[flow.stage]}`,
+          String(flow.docs.length), flow.docs.length ? bytes(flow.docs.reduce((sum, doc) => sum + doc.size, 0)) : '–', ago(mins(flow.updated))], open: flow.docs.length && S.me.details ? () => openFlow(flow) : undefined })), 'Chưa có workflow nào.'))
+    ];
+  }],
+  audit: ['Audit', () => {
+    const all = S.audit.filter(entry => (F.member === 'all' || F.member === entry.m) && mins(entry.t) <= F.range * 1440), filters = [['all', 'Tất cả'], ['mcp', 'MCP'], ['user', 'Người dùng'], ['team', 'Nhóm'], ['failed', 'Thất bại']];
+    const list = all.filter(entry => auditFilter === 'all' || (auditFilter === 'failed' ? !entry.ok : entry.source === auditFilter));
+    return [card('', `Audit trong ${F.range} ngày`, el('span', { class: 'seg' }, filters.map(([key, label]) => el('button', { type: 'button', 'aria-pressed': String(auditFilter === key), text: label, onclick: () => { auditFilter = key; render(); } }))),
+      table([['Lúc'], ['Nguồn'], ['Hành động'], ['Ai'], ['Máy'], ['Kết quả']], list.slice(0, 400).map(entry => ({ cells: [ago(mins(entry.t)), el('span', { class: 'tag', text: entry.source }), el('code', { text: entry.action }), nameOf(entry.m), entry.machine,
+        el('span', { class: 'st' }, icon(entry.ok ? 'good' : 'crit', entry.ok ? '✓' : '✕'), entry.ok ? 'Thành công' : entry.error || 'Thất bại')] }))),
+      el('p', { class: 'sub', style: 'font-size:12px', text: 'Audit ghi theo máy, không theo dự án, nên bộ lọc dự án không áp dụng ở đây.' }))];
+  }],
+  admin: ['Quản trị', () => {
+    if (!ADMIN) return [card('', 'Quản trị', null, nothing('Đang tải…'))];
+    const projects = new Map(ADMIN.projects.map(project => [project.id, project.name])), names = new Map(ADMIN.users.map(item => [item.username, item.name]));
+    const seen = item => item.projects === 'all' ? 'Tất cả' : item.projects.length ? item.projects.map(id => projects.get(id) ?? id).join(', ') : item.role === 'Member' ? 'Dự án máy mình gửi' : 'Chưa có';
+    const button = (text, onclick, extra = '') => el('button', { class: `btn small ${extra}`, type: 'button', text, onclick });
+    return [
+      card('c7', 'Người dùng', el('button', { class: 'btn', type: 'button', text: 'Thêm người dùng', onclick: () => userForm() }), table([['Tên đăng nhập'], ['Vai trò'], ['Dự án được xem'], ['Đăng nhập cuối', true], ['', true]],
+        ADMIN.users.map(item => ({ cells: [two(item.username, item.name), item.disabled ? el('span', { class: 'st' }, icon('idle', '■'), `${item.role} · đã khoá`) : item.role, seen(item), item.lastLogin ? ago(mins(item.lastLogin)) : 'Chưa từng',
+          el('span', { class: 'acts' }, button('Sửa', () => userForm(item)), item.username !== user.username && button('Xoá', () => removeUser(item), 'danger'))] })))),
+      card('c5', 'Vai trò', null, table([['Vai trò'], ['Được làm gì']], [['Admin', 'Mọi dự án, người dùng, máy'], ['Lead', 'Mọi số liệu của các dự án được giao'], ['Member', 'Dự án máy mình gửi và dự án được giao'], ['Viewer', 'Tổng quan và chi phí; không mở log, tài liệu']].map(cells => ({ cells }))),
+        el('p', { class: 'note', text: 'Không vai trò nào duyệt, merge hay deploy được từ web.' })),
+      card('', 'Máy gửi dữ liệu', el('button', { class: 'btn', type: 'button', text: 'Cấp token cho máy', onclick: () => machineForm() }), table([['Máy'], ['Chủ máy'], ['xDev AI'], ['Dự án gần nhất'], ['Lần gửi cuối', true], ['Trạng thái'], ['', true]],
+        ADMIN.machines.map(machine => ({ cells: [el('code', { text: machine.label }), names.get(machine.owner) ?? machine.owner, machine.version || '–', machine.project ? projects.get(machine.project) ?? machine.project : '–', machine.last ? ago(mins(machine.last)) : 'Chưa từng',
+          !machine.last ? el('span', { class: 'st' }, icon('idle', '·'), 'Chưa gửi') : mins(machine.last) > 1440 ? el('span', { class: 'st' }, icon('idle', '·'), 'Im lặng') : el('span', { class: 'st' }, icon('good', '✓'), 'Bình thường'),
+          el('span', { class: 'acts' }, button('Thu hồi', () => removeMachine(machine), 'danger'))] })), 'Chưa cấp token cho máy nào.'))
+    ];
+  }]
+};
+
+/* ---------- Ngăn bên: chi tiết run, log, tài liệu, biểu mẫu ---------- */
+const drawer = $('#drawer');
+let shown = null, logTimer = 0;
+function showDrawer(wide, ...kids) {
+  clearInterval(logTimer);
+  drawer.className = wide ? 'wide' : '';
+  drawer.replaceChildren(...kids.flat().filter(Boolean));
+  drawer.hidden = false;
+  $('button', drawer)?.focus();
+}
+function closeDrawer() { clearInterval(logTimer); shown = null; drawer.hidden = true; }
+const drawerHead = (title, sub) => el('header', { style: 'display:flex;gap:10px;align-items:start' }, el('div', { style: 'margin-right:auto' }, el('h2', { text: title }), el('p', { class: 'sub', text: sub })), el('button', { class: 'btn', type: 'button', text: 'Đóng', onclick: closeDrawer }));
+function runFacts(run) {
+  const flow = S.workflows.find(item => item.p === run.p && item.m === run.m && item.runs?.includes(run.id)), link = run.mr && /^https?:\/\//.test(run.mr);
+  return [
+    el('dl', { class: 'kv' }, el('dt', { text: 'Trạng thái' }), el('dd', {}, status(run.state), run.stale ? ' · máy im lặng' : ''), el('dt', { text: 'Bắt đầu' }), el('dd', { text: ago(mins(run.time)) }),
+      run.finished && [el('dt', { text: 'Kết thúc' }), el('dd', { text: ago(mins(run.finished)) })], el('dt', { text: 'Máy' }), el('dd', { text: run.machine }),
+      flow && [el('dt', { text: 'Workflow' }), el('dd', { text: `${flow.title}${flow.issue ? ` · ${flow.issue}` : ''}` })],
+      run.branch && [el('dt', { text: 'Nhánh' }), el('dd', {}, el('code', { text: run.branch }))],
+      el('dt', { text: 'Merge request' }), el('dd', {}, link ? el('a', { href: run.mr, target: '_blank', rel: 'noopener noreferrer', text: run.mr }) : 'Chưa có'),
+      run.verify && [el('dt', { text: 'Verify' }), el('dd', { text: `${run.verify.passed} đạt · ${run.verify.failed} hỏng · ${ago(mins(run.verify.time))}` })],
+      el('dt', { text: 'Tổng' }), el('dd', { text: `${usd(run.cost)} · ${compact(run.tokens)} token` })),
+    run.note && open(run) && el('p', { class: `note ${run.state === 'failed' ? 'bad' : 'ask'}` }, el('b', { text: run.state === 'failed' ? 'Lỗi: ' : 'Đang hỏi: ' }), run.note),
+    table([['Bước'], ['Trạng thái'], ['Lần', true], ['Token', true], ['Chi phí', true], ['Phút', true]], run.steps.map((step, index) => ({ cells: [two(`${index + 1}. ${step.role}`, `${step.model} · ${step.effort}`), status(step.status),
+      ...(step.tries ? [String(step.tries), compact(step.tokens), usd(step.cost), String(Math.round(step.ms / 60000))] : ['–', '–', '–', '–'])] })), 'Run này chưa có bước.')
+  ];
+}
+function openRun(run) {
+  const facts = el('div', { id: 'run-facts', style: 'display:grid;gap:14px' }, runFacts(run)), hasLog = S.me.details && run.lines > 0;
+  const list = actLog([], true), state = el('p', { class: 'sub', style: 'font-size:12px' });
+  showDrawer(hasLog, drawerHead(run.title, `${short(run.id)} · ${where(run)}`), facts,
+    hasLog ? [el('h3', { style: 'font-size:14px', text: 'Log của các bước' }), list, state] : S.me.details && el('p', { class: 'note', text: 'Chưa có log nào của run này. Máy gửi log khi bật xdevAi.observe.activity.' }),
+    el('p', { class: 'note', text: 'Web chỉ hiển thị. Trả lời câu hỏi, duyệt, merge và deploy làm trên máy của chủ run, trong VS Code hoặc qua MCP.' }));
+  shown = { key: run.key, facts };
+  if (!hasLog) return;
+  let next = 0, busy = false;
+  const load = async () => {
+    if (busy || shown?.key !== run.key) return;
+    busy = true;
+    try {
+      const { data } = await api(`/api/log?run=${encodeURIComponent(run.key)}&after=${next}`), bottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+      list.append(...data.lines.map(logLine));
+      next = data.next;
+      // Follows the end of the log unless the reader scrolled up.
+      if (data.lines.length && bottom) list.scrollTop = list.scrollHeight;
+      state.textContent = data.working ? `Đang chạy · tự cập nhật · ${next} dòng` : `${next} dòng đã lưu`;
+    } catch (error) {
+      state.textContent = error.message;
+    } finally {
+      busy = false;
+    }
+  };
+  void load();
+  logTimer = setInterval(load, 3000);
+}
+function openText(title, sub, text) {
+  showDrawer(true, drawerHead(title, sub), el('pre', { class: 'doc', tabindex: 0, text }));
+}
+async function openRemote(title, sub, path, pick) {
+  const body = el('pre', { class: 'doc', tabindex: 0, text: 'Đang tải…' });
+  showDrawer(true, drawerHead(title, sub), body);
+  try { body.textContent = pick((await api(path)).data); } catch (error) { body.textContent = error.message; }
+}
+function openFlow(flow) {
+  const body = el('pre', { class: 'doc', tabindex: 0, text: 'Chọn một tài liệu ở trên.' });
+  const pick = async doc => { body.textContent = 'Đang tải…'; try { body.textContent = (await api(`/api/document?workflow=${encodeURIComponent(flow.key)}&name=${encodeURIComponent(doc.name)}`)).data.text; } catch (error) { body.textContent = error.message; } };
+  showDrawer(true, drawerHead(flow.title, `${flow.issue ? flow.issue + ' · ' : ''}${where(flow)}`),
+    el('div', { style: 'display:flex;flex-wrap:wrap;gap:6px' }, flow.docs.map(doc => el('button', { class: 'btn', type: 'button', text: `${doc.name} · ${bytes(doc.size)}`, onclick: () => pick(doc) }))), body);
+  if (flow.docs[0]) void pick(flow.docs[0]);
+}
+/* Một biểu mẫu trong ngăn bên: gửi, báo lỗi tại chỗ. */
+function form(title, sub, fields, label, submit) {
+  const message = el('p', { class: 'msg', role: 'alert' }), node = el('form', { class: 'form', onsubmit: async event => {
+    event.preventDefault();
+    message.textContent = '';
+    try { await submit(new FormData(node), node); } catch (error) { message.textContent = error.message; }
+  } }, fields, el('button', { class: 'btn primary', type: 'submit', text: label }), message);
+  showDrawer(false, drawerHead(title, sub), node);
+  $('input,select', node)?.focus();
+}
+const field = (label, attrs) => el('label', { class: 'field' }, el('span', { text: label }), el('input', attrs));
+const choice = (label, name, options, value) => el('label', { class: 'field' }, el('span', { text: label }), el('select', { name }, options.map(([key, text]) => el('option', { value: key, selected: key === value, text }))));
+async function reloadAdmin() { ADMIN = (await api('/api/admin')).data; if (view === 'admin') render(); }
+function userForm(item) {
+  const picked = new Set(item && item.projects !== 'all' ? item.projects : []);
+  const role = choice('Vai trò', 'role', [['Member', 'Member'], ['Lead', 'Lead'], ['Viewer', 'Viewer'], ['Admin', 'Admin']], item?.role ?? 'Member');
+  const scope = choice('Dự án được xem', 'scope', [['all', 'Tất cả dự án'], ['some', 'Chỉ các dự án chọn dưới đây (Member luôn thấy dự án máy mình gửi)']], item ? (item.projects === 'all' ? 'all' : 'some') : 'some');
+  // A new account starts with what its role usually sees, until the admin chooses otherwise.
+  let chosen = Boolean(item);
+  $('select', scope).addEventListener('change', () => { chosen = true; });
+  $('select', role).addEventListener('change', event => { if (!chosen) $('select', scope).value = event.target.value === 'Member' ? 'some' : 'all'; });
+  form(item ? `Sửa ${item.username}` : 'Thêm người dùng', item ? item.name : 'Người này đăng nhập bằng tên và mật khẩu dưới đây', [
+    !item && field('Tên đăng nhập', { name: 'username', required: true, autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false' }),
+    field('Tên hiển thị', { name: 'name', required: true, value: item?.name ?? '', autocomplete: 'off' }),
+    role, scope,
+    ADMIN.projects.length ? el('div', { class: 'checks' }, ADMIN.projects.map(project => el('label', {}, el('input', { type: 'checkbox', name: 'project', value: project.id, checked: picked.has(project.id) }), project.name))) : null,
+    field(item ? 'Mật khẩu mới (để trống nếu giữ nguyên)' : 'Mật khẩu (từ 10 ký tự)', { name: 'password', type: 'password', minlength: 10, required: !item, autocomplete: 'new-password' }),
+    item && item.username !== user.username && el('label', { style: 'display:flex;gap:8px;align-items:center;font-size:13px' }, el('input', { type: 'checkbox', name: 'disabled', checked: item.disabled }), 'Khoá tài khoản này')
+  ], item ? 'Lưu' : 'Thêm', async data => {
+    const body = { name: data.get('name'), role: data.get('role'), projects: data.get('scope') === 'all' ? 'all' : data.getAll('project') };
+    if (data.get('password')) body.password = data.get('password');
+    if (item) await api(`/api/admin/users/${encodeURIComponent(item.username)}`, { ...body, disabled: data.get('disabled') === 'on' }, 'PUT');
+    else await api('/api/admin/users', { ...body, username: data.get('username') });
+    closeDrawer();
+    await reloadAdmin();
+  });
+}
+async function removeUser(item) {
+  if (!confirm(`Xoá người dùng ${item.username}? Token của các máy thuộc người này cũng bị thu hồi; dữ liệu đã gửi được giữ lại.`)) return;
+  try { await api(`/api/admin/users/${encodeURIComponent(item.username)}`, undefined, 'DELETE'); await reloadAdmin(); } catch (error) { alert(error.message); }
+}
+function machineForm() {
+  form('Cấp token cho máy', 'Mỗi máy một token. Dữ liệu máy gửi được ghi dưới tên chủ máy.', [
+    field('Tên máy', { name: 'label', required: true, maxlength: 40, placeholder: 'AN-LAPTOP', autocomplete: 'off' }),
+    choice('Chủ máy', 'owner', ADMIN.users.filter(item => !item.disabled).map(item => [item.username, `${item.name} (${item.username})`]), user.username)
+  ], 'Cấp token', async data => {
+    const { data: made } = await api('/api/admin/machines', { label: data.get('label'), owner: data.get('owner') });
+    showDrawer(false, drawerHead(`Token của ${made.machine.label}`, 'Chỉ hiện một lần. Máy chủ không giữ token, chỉ giữ dấu vết của nó.'),
+      el('p', { class: 'token', tabindex: 0, text: made.token }),
+      el('button', { class: 'btn', type: 'button', text: 'Chép token', onclick: event => navigator.clipboard?.writeText(made.token).then(() => { event.target.textContent = 'Đã chép'; }, () => { event.target.textContent = 'Không chép được, hãy bôi đen và chép tay'; }) }),
+      el('p', { class: 'note', text: `Trên máy đó, trong VS Code chạy “xDev AI: Connect Operations Web”, dán địa chỉ ${location.origin} rồi dán token này.` }));
+    await reloadAdmin();
+  });
+}
+async function removeMachine(machine) {
+  if (!confirm(`Thu hồi token của máy ${machine.label}? Máy này không gửi được nữa; dữ liệu đã gửi được giữ lại.`)) return;
+  try { await api(`/api/admin/machines/${encodeURIComponent(machine.id)}`, undefined, 'DELETE'); await reloadAdmin(); } catch (error) { alert(error.message); }
+}
+$('#password').addEventListener('click', () => form('Đổi mật khẩu', `${user.name} · ${user.username}`, [
+  field('Mật khẩu hiện tại', { name: 'current', type: 'password', required: true, autocomplete: 'current-password' }),
+  field('Mật khẩu mới (từ 10 ký tự)', { name: 'next', type: 'password', required: true, minlength: 10, autocomplete: 'new-password' })
+], 'Đổi mật khẩu', async data => {
+  await api('/api/password', { current: data.get('current'), next: data.get('next') });
+  showDrawer(false, drawerHead('Đã đổi mật khẩu', 'Những nơi khác đang đăng nhập bằng tài khoản này phải đăng nhập lại.'));
+}));
+addEventListener('keydown', event => event.key === 'Escape' && closeDrawer());
+
+/* ---------- Khung ---------- */
+function go(next) {
+  view = next; closeDrawer(); render(); scrollTo(0, 0);
+  if (next === 'library') void loadLibrary(true);
+  if (next === 'admin') void reloadAdmin().catch(() => undefined);
+}
+function options(select, first, list) {
+  const signature = JSON.stringify([first, list]);
+  if (select.dataset.signature === signature) return;
+  const value = select.value || 'all';
+  select.dataset.signature = signature;
+  select.replaceChildren(el('option', { value: 'all', text: first }), ...list.map(([key, label]) => el('option', { value: key, text: label })));
+  select.value = list.some(([key]) => key === value) ? value : 'all';
+}
+function render() {
+  if (!user) return;
+  hideTip();
+  options($('#f-project'), 'Mọi dự án được xem', S.projects.map(project => [project.id, project.name]));
+  options($('#f-member'), 'Cả nhóm', S.members.map(member => [member.id, member.name]));
+  F.project = $('#f-project').value; F.member = $('#f-member').value;
+  $('#title').textContent = VIEWS[view][0];
+  const waiting = attention().length, scope = SCOPE[view], running = S.runs.filter(run => open(run) && run.state === 'working').length;
+  const badge = { overview: waiting && [waiting, 'Việc cần người xử lý'], monitor: running && [running, 'Task đang chạy'] };
+  $('#nav').replaceChildren(...Object.entries(VIEWS).filter(([key]) => key !== 'admin' || user.role === 'Admin').map(([key, [label]]) =>
+    el('button', { type: 'button', 'aria-current': key === view && 'page', onclick: () => go(key) }, label, badge[key] ? el('span', { class: 'count', text: String(badge[key][0]), title: badge[key][1] }) : null)));
+  $('#range').replaceChildren(...[7, 14, 30].map(days => el('button', { type: 'button', 'aria-pressed': String(F.range === days), text: `${days} ngày`, onclick: () => { F.range = days; render(); } })));
+  $('#range').hidden = Boolean(scope) && scope !== 'hero'; $('#f-project').hidden = scope === 'none'; $('#f-member').hidden = scope === 'none' || scope === 'project';
+  const said = scope === 'none' ? 'Chỉ Admin thấy màn hình này.' : scope === 'hero' || scope === 'project' ? ''
+    : `Phạm vi: ${scope ? '' : F.range + ' ngày · '}${F.project === 'all' ? 'mọi dự án được xem' : projectOf(F.project)} · ${F.member === 'all' ? 'cả nhóm' : nameOf(F.member)}.`;
+  $('#main').replaceChildren(said ? el('p', { class: 'banner', text: said }) : '', ...VIEWS[view][1]().flat().filter(Boolean));
+  if (shown && !drawer.hidden) {
+    const run = S.runs.find(item => item.key === shown.key);
+    if (run) shown.facts.replaceChildren(...runFacts(run).flat().filter(Boolean));
+  }
+}
+/* What changes on every answer is the server's clock; the page is drawn again only when something else did. */
+const meaning = text => text.replace(/^\{"now":\d+,/, '{');
+async function refresh(force) {
+  lastPoll = Date.now();
+  const { data, text } = await api('/api/state');
+  lastOk = Date.now();
+  const same = meaning(text) === stateText;
+  if (same && !force) { S.now = data.now; fetchedAt = performance.now(); return; }
+  stateText = meaning(text);
+  adopt(data);
+  render();
+}
+async function loadLibrary(force) {
+  if (!force && Date.now() - libAt < 30000) return;
+  libAt = Date.now();
+  try {
+    const { data, text } = await api('/api/library');
+    if (LIB?.text === text) return;
+    LIB = { ...data, text };
+    if (view === 'library') render();
+  } catch { /* Shown as still loading; the next round tries again. */ }
+}
+function signedOut() {
+  user = undefined; S = EMPTY; stateText = ''; LIB = ADMIN = null;
+  closeDrawer();
+  $('#app').hidden = true;
+  void showLogin();
+}
+async function showLogin() {
+  let setup = false;
+  try { setup = (await api('/api/session')).data.setup; } catch { /* The form still shows; signing in reports the error. */ }
+  $('#login').hidden = false;
+  $('#login-form').hidden = setup; $('#setup-form').hidden = !setup;
+  $(setup ? '#setup-form input' : '#user').focus();
+}
+async function enter(account) {
+  user = account;
+  $('#who-name').textContent = user.name; $('#who-role').textContent = user.role; $('#avatar').textContent = initials(user.name);
+  await refresh(true);
+  $('#login').hidden = true; $('#app').hidden = false;
+  const wanted = new URLSearchParams(location.search).get('view');
+  if (wanted && VIEWS[wanted] && (wanted !== 'admin' || user.role === 'Admin')) go(wanted); else go('overview');
+}
+function signIn(formId, messageId, path, read) {
+  $(formId).addEventListener('submit', async event => {
+    event.preventDefault();
+    $(messageId).textContent = '';
+    try {
+      const { data } = await api(path, read(new FormData(event.target)));
+      event.target.reset();
+      await enter(data.user);
+    } catch (error) {
+      $(messageId).textContent = error.message;
+    }
+  });
+}
+signIn('#login-form', '#login-msg', '/api/login', data => ({ username: data.get('username'), password: data.get('password') }));
+signIn('#setup-form', '#setup-msg', '/api/setup', data => ({ code: data.get('code'), username: data.get('username'), name: data.get('name'), password: data.get('password') }));
+$('#logout').addEventListener('click', async () => { await api('/api/logout', {}).catch(() => undefined); signedOut(); });
+$('#f-project').addEventListener('change', render);
+$('#f-member').addEventListener('change', render);
+const THEMES = [['dark', 'tối'], ['light', 'sáng'], [null, 'theo máy']];
+let theme = 0;
+function setTheme(index) {
+  theme = index;
+  if (THEMES[theme][0]) document.documentElement.dataset.theme = THEMES[theme][0]; else delete document.documentElement.dataset.theme;
+  $('#theme').textContent = `Giao diện: ${THEMES[theme][1]}`;
+  try { localStorage.setItem('xdev-ops-theme', String(theme)); } catch { /* Private mode: the choice lasts for this visit. */ }
+}
+$('#theme').addEventListener('click', () => setTheme((theme + 1) % 3));
+/* Đồng hồ, và hỏi lại máy chủ: vài giây một lần khi đang xem task chạy, thưa hơn ở các màn khác. */
+setInterval(() => {
+  if (!user) return;
+  const now = new Date(), stale = Date.now() - lastOk > 30000;
+  $('#clock').textContent = stale ? 'Mất kết nối với máy chủ' : `Trực tiếp · ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+  $('#live').classList.toggle('offline', stale);
+  if (document.hidden) return;
+  if (Date.now() - lastPoll >= (view === 'monitor' || shown ? 3000 : 10000)) refresh().catch(() => undefined);
+  if (view === 'library') void loadLibrary();
+}, 1000);
+const query = new URLSearchParams(location.search);
+let savedTheme = 0;
+try { savedTheme = Number(localStorage.getItem('xdev-ops-theme')) || 0; } catch { /* Keeps the default. */ }
+setTheme(query.get('theme') ? Math.max(0, THEMES.findIndex(([name]) => name === query.get('theme'))) : Math.min(2, Math.max(0, savedTheme)));
+(async () => {
+  try {
+    const { data } = await api('/api/session');
+    if (data.user) return await enter(data.user);
+  } catch { /* Falls through to the sign-in form. */ }
+  await showLogin();
+})();

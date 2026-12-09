@@ -1,0 +1,447 @@
+'use strict';
+/**
+ * What the operations web keeps: the runs, workflows, account quotas, audit entries and stage documents that
+ * machines send, and the cost of each day. Everything a machine sends is read as untrusted input: each field is
+ * checked and cut to a size before it is kept. One JSON file holds the records; documents are files beside it.
+ */
+const { createHash } = require('node:crypto');
+const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } = require('node:fs');
+const { join } = require('node:path');
+
+const ROLES = ['Implement', 'Review', 'Tests'];
+const RUN_STATUS = ['active', 'done', 'stopped'];
+const RUN_STATES = ['working', 'blocked', 'failed', 'waiting', 'terminal', 'done', 'stopped'];
+const STEP_STATES = ['pending', 'running', 'terminal', 'done', 'blocked', 'failed', 'skipped'];
+const ACCOUNT_STATES = ['ok', 'signIn', 'nearLimit', 'disabled', 'unknown'];
+const AUDIT_SOURCES = ['mcp', 'user', 'team'];
+/** What a worker did in one line of its log; 'step' is the line this server adds where a step starts. */
+const ACTIVITY_KINDS = ['read', 'search', 'edit', 'run', 'tool', 'denied', 'failed'];
+const idPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/;
+const projectPattern = /^[0-9a-f]{16}$/;
+const documentPattern = /^[A-Za-z][A-Za-z ]{0,29}$/;
+const dayMs = 86_400_000;
+/** A machine that sent nothing for this long is not known to be working. */
+const staleMs = 15 * 60_000;
+const limits = {
+  runs: 50, steps: 40, accounts: 40, audit: 300, documents: 12, documentChars: 200_000, live: 8, liveItems: 300,
+  /** Lines of one run's log: kept in its file, sent to a browser at once, and shown on the monitoring wall. */
+  logFile: 4000, logServed: 1000, logTail: 14,
+  served: { runs: 500, audit: 1000, days: 90 }
+};
+
+class PayloadError extends Error {}
+
+const text = (value, max) => typeof value === 'string' ? value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').slice(0, max) : '';
+const line = (value, max) => text(value, max * 4).replace(/\s+/g, ' ').trim().slice(0, max);
+const amount = (value, max = 1e12) => typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(0, value)) : 0;
+const count = (value, max) => Math.round(amount(value, max));
+const oneOf = (value, list, fallback) => list.includes(value) ? value : fallback;
+const list = (value, max) => Array.isArray(value) ? value.slice(0, max).filter(item => item && typeof item === 'object' && !Array.isArray(item)) : [];
+function moment(value) {
+  const time = typeof value === 'string' && value.length <= 40 ? Date.parse(value) : NaN;
+  return Number.isFinite(time) && time > 0 ? time : undefined;
+}
+const link = value => typeof value === 'string' && value.length <= 300 && /^https?:\/\/[^\s<>"']+$/.test(value) ? value : undefined;
+
+function dayOf(time) {
+  const date = new Date(time);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+/** Checks what a machine sent and returns only the fields the web keeps. Throws PayloadError for a body it cannot use. */
+function readPayload(body, now = Date.now()) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new PayloadError('Send a JSON object.');
+  if (body.v !== 1) throw new PayloadError('This server reads payload version 1. Update xDev AI or the server.');
+  const project = body.project;
+  if (!project || typeof project !== 'object' || !projectPattern.test(project.id)) throw new PayloadError('The payload names no project.');
+  const workflow = body.workflow && typeof body.workflow === 'object' && idPattern.test(body.workflow.id) ? body.workflow : undefined;
+  const stages = workflow ? (Array.isArray(workflow.stages) ? workflow.stages : []).slice(0, 12).map(name => line(name, 30)).filter(Boolean) : [];
+  return {
+    extension: line(body.extension, 20),
+    project: { id: project.id, name: line(project.name, 80) || project.id },
+    planTasks: count(body.planTasks, 99),
+    runs: list(body.runs, limits.runs).filter(run => idPattern.test(run.id)).map(run => {
+      const steps = list(run.steps, limits.steps).map(step => ({
+        // Lead plans and does not run steps; a role this server does not know is counted with Implement.
+        role: oneOf(step.role, ROLES, 'Implement'), model: line(step.model, 40) || 'default', effort: line(step.effort, 20) || 'default',
+        status: oneOf(step.status, STEP_STATES, 'pending'), tries: count(step.attempts, 999),
+        cost: amount(step.costUsd, 1e6), tokens: amount(step.tokens), ms: amount(step.ms, 1e10)
+      }));
+      const status = oneOf(run.status, RUN_STATUS, 'active');
+      const verify = run.verify && typeof run.verify === 'object' && moment(run.verify.at)
+        ? { time: moment(run.verify.at), passed: count(run.verify.passed, 999), failed: count(run.verify.failed, 999) } : undefined;
+      return {
+        id: run.id, title: line(run.title, 160) || 'Run', status,
+        state: status === 'active' ? oneOf(run.state, RUN_STATES.slice(0, 5), 'waiting') : status,
+        at: Math.min(Math.max(0, steps.length - 1), count(run.step, 99)), time: moment(run.startedAt) ?? now, finished: moment(run.finishedAt),
+        branch: line(run.branch, 120) || undefined, note: line(run.note, 300) || undefined, mr: link(run.mergeRequest), verify, steps
+      };
+    }),
+    workflow: workflow && stages.length ? {
+      id: workflow.id, title: line(workflow.title, 160) || 'Workflow', stages, stage: Math.min(stages.length, count(workflow.stage, 12)),
+      draft: workflow.draft === true, planWaiting: workflow.planWaiting === true, time: moment(workflow.startedAt), issue: line(workflow.issue, 60) || undefined,
+      runs: (Array.isArray(workflow.runs) ? workflow.runs : []).slice(0, 20).filter(id => idPattern.test(id))
+    } : undefined,
+    accounts: list(body.accounts, limits.accounts).map(account => ({
+      name: line(account.name, 80) || 'Account', provider: line(account.provider, 30), plan: line(account.plan, 30) || undefined,
+      state: oneOf(account.state, ACCOUNT_STATES, 'unknown'),
+      windows: list(account.windows, 4).map(window => ({ label: line(window.label, 12), used: Math.round(amount(window.usedPercent, 100) * 10) / 10 })).filter(window => window.label)
+    })),
+    audit: list(body.audit, limits.audit).map(entry => ({
+      t: moment(entry.at), source: oneOf(entry.source, AUDIT_SOURCES, 'user'), action: line(entry.action, 80), ok: entry.ok === true, error: line(entry.error, 200) || undefined
+    })).filter(entry => entry.t && entry.t <= now + dayMs && entry.action),
+    live: list(body.live, limits.live).filter(item => idPattern.test(item.run) && amount(item.since) > 0).map(item => ({
+      run: item.run, step: count(item.step, 99), role: oneOf(item.role, ROLES, 'Implement'), since: Math.round(amount(item.since, 1e14)),
+      counts: Object.fromEntries(['reads', 'edits', 'commands', 'problems'].map(field => [field, count(item.counts?.[field], 1e6)])),
+      items: list(item.items, limits.liveItems).map(entry => ({
+        n: count(entry.n, 1e9), k: oneOf(entry.kind, ACTIVITY_KINDS, 'tool'), x: line(entry.text, 240), t: Math.round(amount(entry.time, 1e14)) || now
+      })).filter(entry => entry.n > 0 && entry.x).sort((a, b) => a.n - b.n)
+    })),
+    documents: list(body.documents, limits.documents).filter(item => idPattern.test(item.workflow) && typeof item.name === 'string' && documentPattern.test(item.name))
+      .map(item => ({ workflow: item.workflow, name: item.name, text: text(item.text, limits.documentChars) })).filter(item => item.text.trim())
+  };
+}
+
+/** What the steps of a run used, by role, model and effort. A step that never started used nothing. */
+function groupTotals(steps) {
+  const groups = new Map();
+  for (const step of steps) {
+    if (!step.tries && !step.cost && !step.tokens && !step.ms) continue;
+    const key = `${step.role}\n${step.model}\n${step.effort}`;
+    const group = groups.get(key) ?? { cost: 0, tokens: 0, steps: 0, ms: 0 };
+    group.cost += step.cost; group.tokens += step.tokens; group.steps += 1; group.ms += step.ms;
+    groups.set(key, group);
+  }
+  return groups;
+}
+
+class Store {
+  constructor(dir, { now = Date.now, keepEventsDays = 730, keepAuditDays = 1095, keepLogDays = 90 } = {}) {
+    this.dir = dir;
+    this.file = join(dir, 'store.json');
+    this.now = now;
+    this.keep = { eventsDays: keepEventsDays, auditDays: keepAuditDays, logDays: keepLogDays };
+    /** The newest lines of the logs that were read or written last, so the wall does not read files on every request. */
+    this.tails = new Map();
+    this.projects = new Map();
+    this.runs = new Map();
+    this.workflows = new Map();
+    this.accounts = new Map();
+    this.machines = new Map();
+    this.daily = new Map();
+    this.audit = [];
+    this.auditKeys = new Set();
+    this.dirty = false;
+    mkdirSync(join(dir, 'docs'), { recursive: true, mode: 0o700 });
+    mkdirSync(join(dir, 'logs'), { recursive: true, mode: 0o700 });
+    this.load();
+    this.prune();
+  }
+
+  load() {
+    if (!existsSync(this.file)) return;
+    let saved;
+    try {
+      saved = JSON.parse(readFileSync(this.file, 'utf8'));
+    } catch (error) {
+      throw new Error(`Cannot read ${this.file}: ${error.message}. Move the file away to start empty.`);
+    }
+    for (const project of saved.projects ?? []) this.projects.set(project.id, project);
+    for (const run of saved.runs ?? []) this.runs.set(`${run.p}/${run.m}/${run.id}`, run);
+    for (const workflow of saved.workflows ?? []) this.workflows.set(`${workflow.p}/${workflow.m}/${workflow.id}`, workflow);
+    for (const [id, value] of saved.accounts ?? []) this.accounts.set(id, value);
+    for (const [id, value] of saved.machines ?? []) this.machines.set(id, value);
+    for (const row of saved.daily ?? []) this.daily.set(`${row.day}|${row.p}|${row.m}`, { ...row, groups: new Map(row.groups) });
+    this.audit = saved.audit ?? [];
+    for (const entry of this.audit) this.auditKeys.add(`${entry.machine}|${entry.t}|${entry.source}|${entry.action}`);
+  }
+
+  save() {
+    this.dirty = true;
+    if (this.timer) return;
+    this.timer = setTimeout(() => this.flush(), 1000);
+    this.timer.unref?.();
+  }
+
+  /** Writes the records now. The file is replaced in one step, so a crash leaves the old file or the new one. */
+  flush() {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    if (!this.dirty) return;
+    this.dirty = false;
+    const data = JSON.stringify({
+      v: 1, projects: [...this.projects.values()], runs: [...this.runs.values()], workflows: [...this.workflows.values()],
+      accounts: [...this.accounts], machines: [...this.machines],
+      daily: [...this.daily.values()].map(row => ({ ...row, groups: [...row.groups] })), audit: this.audit
+    });
+    writeFileSync(`${this.file}.tmp`, data, { mode: 0o600 });
+    renameSync(`${this.file}.tmp`, this.file);
+  }
+
+  day(day, p, m) {
+    const key = `${day}|${p}|${m}`;
+    let row = this.daily.get(key);
+    if (!row) this.daily.set(key, row = { day, p, m, runs: 0, leadMs: 0, done: 0, first: 0, groups: new Map() });
+    return row;
+  }
+
+  documentFile(key, name) {
+    return join(this.dir, 'docs', createHash('sha256').update(key).digest('hex').slice(0, 24), `${name.replace(/ /g, '-')}.md`);
+  }
+
+  logFile(key) {
+    return join(this.dir, 'logs', `${createHash('sha256').update(key).digest('hex').slice(0, 24)}.jsonl`);
+  }
+
+  /** The kept lines of a run's log, oldest first. */
+  logLines(key) {
+    let lines = this.tails.get(key);
+    if (lines) return lines;
+    const file = this.logFile(key);
+    lines = !existsSync(file) ? [] : readFileSync(file, 'utf8').split('\n').flatMap(text => {
+      try { return text ? [JSON.parse(text)] : []; } catch { return []; }
+    });
+    this.tails.set(key, lines);
+    if (this.tails.size > 60) this.tails.delete(this.tails.keys().next().value);
+    return lines;
+  }
+
+  /**
+   * Adds what a working step did since the machine last sent it. `since` is when the step started working and
+   * `n` counts its lines, so a line that arrives twice is kept once.
+   */
+  appendLog(key, run, live, now) {
+    const cursor = run.log ?? { since: 0, n: 0, seq: 0 };
+    if (live.since < cursor.since) return 0;
+    const fresh = live.items.filter(item => live.since > cursor.since || item.n > cursor.n);
+    const added = [];
+    if (live.since > cursor.since) added.push({ i: ++cursor.seq, s: live.step, k: 'step', x: `${live.role} · bước ${live.step + 1}`, t: live.since });
+    for (const item of fresh) added.push({ i: ++cursor.seq, s: live.step, k: item.k, x: item.x, t: item.t });
+    run.log = { since: live.since, n: Math.max(live.since > cursor.since ? 0 : cursor.n, ...fresh.map(item => item.n)), seq: cursor.seq };
+    run.live = { step: live.step, role: live.role, since: live.since, counts: live.counts, at: now };
+    if (!added.length) return 0;
+    const lines = this.logLines(key), file = this.logFile(key);
+    lines.push(...added);
+    if (lines.length > limits.logFile) {
+      lines.splice(0, lines.length - limits.logFile / 2);
+      writeFileSync(file, `${lines.map(item => JSON.stringify(item)).join('\n')}\n`, { mode: 0o600 });
+    } else appendFileSync(file, `${added.map(item => JSON.stringify(item)).join('\n')}\n`, { mode: 0o600 });
+    return fresh.length;
+  }
+
+  /** Records that a user's machine works on a project. */
+  touchProject(p, name, owner) {
+    const now = this.now(), project = this.projects.get(p) ?? { id: p, name, first: now, members: [] };
+    if (name) project.name = name;
+    project.last = now;
+    if (!project.members.includes(owner)) project.members.push(owner);
+    this.projects.set(p, project);
+    this.save();
+    return project;
+  }
+
+  /** Keeps what one machine sent for one project. `machine` is the token's record: its id and the user it belongs to. */
+  ingest(machine, payload) {
+    const now = this.now(), m = machine.owner, p = payload.project.id;
+    this.touchProject(p, payload.project.name, m);
+    this.machines.set(machine.id, { ...this.machines.get(machine.id), last: now, version: payload.extension, project: p });
+
+    const seen = new Set();
+    for (const run of payload.runs) {
+      const key = `${p}/${m}/${run.id}`, old = this.runs.get(key);
+      seen.add(key);
+      const totals = groupTotals(run.steps), before = new Map(old?.groups ?? []);
+      // What a run used since it was last seen belongs to today; a run seen for the first time belongs to the day it ended or began.
+      const row = this.day(old ? dayOf(now) : dayOf(run.finished ?? run.time), p, m);
+      for (const [group, total] of totals) {
+        const prev = before.get(group) ?? { cost: 0, tokens: 0, steps: 0, ms: 0 }, sum = row.groups.get(group) ?? { cost: 0, tokens: 0, steps: 0, ms: 0 };
+        for (const field of ['cost', 'tokens', 'steps', 'ms']) sum[field] += Math.max(0, total[field] - prev[field]);
+        row.groups.set(group, sum);
+      }
+      const record = {
+        ...run, p, m, machine: machine.id, groups: [...totals], counted: old?.counted === true, updated: now, finished: run.finished ?? old?.finished,
+        log: old?.log, live: old?.live,
+        // When the run came to the state it is in, so the page can say how long something has waited.
+        changed: old && old.state === run.state && old.at === run.at ? old.changed : now,
+        cost: run.steps.reduce((sum, step) => sum + step.cost, 0), tokens: run.steps.reduce((sum, step) => sum + step.tokens, 0)
+      };
+      if (run.status === 'done' && !record.counted) {
+        const ended = run.finished ?? now, ran = run.steps.filter(step => step.tries > 0), finish = this.day(dayOf(ended), p, m);
+        finish.runs += 1;
+        finish.leadMs += Math.max(0, ended - run.time);
+        finish.done += ran.length;
+        finish.first += ran.filter(step => step.tries === 1).length;
+        record.counted = true;
+        record.finished = ended;
+      }
+      this.runs.set(key, record);
+    }
+    // A run this machine no longer reports was removed there.
+    for (const [key, run] of this.runs) {
+      if (run.machine === machine.id && run.p === p && run.status === 'active' && !seen.has(key)) Object.assign(run, { status: 'stopped', state: 'stopped', gone: true, updated: now });
+    }
+
+    let logged = 0;
+    for (const live of payload.live) {
+      const key = `${p}/${m}/${live.run}`, run = this.runs.get(key);
+      if (run && seen.has(key)) logged += this.appendLog(key, run, live, now);
+    }
+
+    const current = payload.workflow && `${p}/${m}/${payload.workflow.id}`;
+    if (payload.workflow) {
+      const old = this.workflows.get(current), next = payload.workflow;
+      const moved = !old || old.stage !== next.stage || old.draft !== next.draft || old.planWaiting !== next.planWaiting || old.title !== next.title;
+      this.workflows.set(current, {
+        ...next, p, m, machine: machine.id, time: next.time ?? old?.time ?? now, updated: moved ? now : old.updated, docs: old?.docs ?? [],
+        planTasks: next.planWaiting ? payload.planTasks : 0
+      });
+    }
+    // The window works on one workflow: an unfinished one it no longer reports was replaced.
+    for (const [key, workflow] of this.workflows) {
+      if (workflow.machine === machine.id && workflow.p === p && key !== current && !workflow.closed && workflow.stage < workflow.stages.length) workflow.closed = true;
+    }
+
+    let documents = 0;
+    for (const document of payload.documents) {
+      const key = `${p}/${m}/${document.workflow}`, workflow = this.workflows.get(key);
+      if (!workflow) continue;
+      const hash = createHash('sha256').update(document.text).digest('hex').slice(0, 16), known = workflow.docs.find(item => item.name === document.name);
+      if (known?.hash === hash) continue;
+      const file = this.documentFile(key, document.name);
+      mkdirSync(join(file, '..'), { recursive: true, mode: 0o700 });
+      writeFileSync(file, document.text, { mode: 0o600 });
+      const entry = { name: document.name, size: Buffer.byteLength(document.text), time: now, hash };
+      workflow.docs = [...workflow.docs.filter(item => item.name !== document.name), entry];
+      documents++;
+    }
+
+    this.accounts.set(machine.id, { m, at: now, list: payload.accounts });
+
+    let entries = 0;
+    for (const entry of payload.audit) {
+      const key = `${machine.id}|${entry.t}|${entry.source}|${entry.action}`;
+      if (this.auditKeys.has(key)) continue;
+      this.auditKeys.add(key);
+      this.audit.push({ ...entry, m, machine: machine.id });
+      entries++;
+    }
+    if (entries) this.audit.sort((a, b) => a.t - b.t);
+    this.save();
+    return { runs: payload.runs.length, workflow: Boolean(payload.workflow), documents, audit: entries, log: logged };
+  }
+
+  /** Drops what is older than the time each kind is kept. Documents and the workflows that hold them stay. */
+  prune() {
+    const now = this.now(), events = now - this.keep.eventsDays * dayMs, audit = now - this.keep.auditDays * dayMs, firstDay = dayOf(events);
+    const logs = now - this.keep.logDays * dayMs;
+    let changed = false;
+    for (const [key, run] of this.runs) {
+      const old = run.status !== 'active' && run.updated < events;
+      if (run.log && (old || (run.status !== 'active' && run.updated < logs))) {
+        rmSync(this.logFile(key), { force: true });
+        this.tails.delete(key);
+        run.log = run.live = undefined;
+        changed = true;
+      }
+      if (old) changed = this.runs.delete(key) || changed;
+    }
+    for (const [key, workflow] of this.workflows) {
+      if (workflow.updated < events && !workflow.docs.length && (workflow.closed || workflow.stage >= workflow.stages.length)) changed = this.workflows.delete(key) || changed;
+    }
+    for (const [key, row] of this.daily) if (row.day < firstDay) changed = this.daily.delete(key) || changed;
+    const kept = this.audit.filter(entry => entry.t >= audit);
+    if (kept.length !== this.audit.length) {
+      this.audit = kept;
+      this.auditKeys = new Set(kept.map(entry => `${entry.machine}|${entry.t}|${entry.source}|${entry.action}`));
+      changed = true;
+    }
+    if (changed) this.save();
+  }
+
+  /** Forgets a machine whose token was withdrawn. Its runs and documents stay. */
+  forgetMachine(id) {
+    this.machines.delete(id);
+    this.accounts.delete(id);
+    this.save();
+  }
+
+  /** Which projects and whose machines a user may see. */
+  scope(user) {
+    const everything = user.role === 'Admin' || user.projects === 'all';
+    const project = p => everything || (Array.isArray(user.projects) && user.projects.includes(p)) || Boolean(this.projects.get(p)?.members.includes(user.username));
+    const owners = new Set();
+    for (const item of this.projects.values()) if (project(item.id)) for (const member of item.members) owners.add(member);
+    // A member sees teammates' runs in shared projects, but only their own accounts and audit entries.
+    const machineOf = owner => user.role === 'Member' ? owner === user.username : everything || owners.has(owner);
+    return { project, owners, machineOf };
+  }
+
+  /** Everything the dashboard shows to one user. `directory` names the users and the machines that hold a token. */
+  state(user, directory) {
+    const now = this.now(), scope = this.scope(user);
+    const machines = new Map(directory.machines.map(machine => [machine.id, machine]));
+    const names = new Map(directory.users.map(item => [item.username, item.name]));
+    const label = id => machines.get(id)?.label ?? 'Máy đã thu hồi';
+    const seen = id => this.machines.get(id)?.last ?? 0;
+    const firstDay = dayOf(now - limits.served.days * dayMs);
+    const projects = [...this.projects.values()].filter(project => scope.project(project.id));
+    const lastOf = owner => Math.max(0, ...directory.machines.filter(machine => machine.owner === owner).map(machine => seen(machine.id)));
+    const details = user.role !== 'Viewer';
+    let documents = 0, documentBytes = 0, logs = 0, logLines = 0;
+    for (const workflow of this.workflows.values()) for (const doc of workflow.docs) { documents++; documentBytes += doc.size; }
+    for (const run of this.runs.values()) if (run.log?.seq) { logs++; logLines += Math.min(run.log.seq, limits.logFile); }
+    return {
+      now, today: dayOf(now),
+      me: { username: user.username, name: user.name, role: user.role, details },
+      projects: projects.map(({ id, name }) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name)),
+      members: [...scope.owners].map(owner => ({
+        id: owner, name: names.get(owner) ?? owner, projects: projects.filter(project => project.members.includes(owner)).map(project => project.id), last: lastOf(owner)
+      })).sort((a, b) => a.name.localeCompare(b.name)),
+      runs: [...this.runs.values()].filter(run => scope.project(run.p)).sort((a, b) => b.time - a.time).slice(0, limits.served.runs)
+        .map(({ groups, counted, machine, gone, log, live, ...run }) => {
+          const key = `${run.p}/${run.m}/${run.id}`, working = run.state === 'working' && live && details;
+          return {
+            ...run, key, machine: label(machine), stale: run.status === 'active' && now - seen(machine) > staleMs, lines: details ? log?.seq ?? 0 : 0,
+            // The wall shows the end of a working step's log; the whole log is asked for by itself.
+            live: working ? { ...live, tail: this.logLines(key).slice(-limits.logTail) } : undefined
+          };
+        }),
+      workflows: [...this.workflows.values()].filter(workflow => scope.project(workflow.p)).sort((a, b) => b.updated - a.updated)
+        .map(({ machine, docs, ...workflow }) => ({ ...workflow, key: `${workflow.p}/${workflow.m}/${workflow.id}`, docs: docs.map(({ name, size, time }) => ({ name, size, time })) })),
+      accounts: [...this.accounts].filter(([, value]) => scope.machineOf(value.m)).flatMap(([id, value]) => value.list.map(account => ({ ...account, m: value.m, machine: label(id), at: value.at }))),
+      audit: this.audit.filter(entry => scope.machineOf(entry.m)).slice(-limits.served.audit).reverse().map(({ machine, ...entry }) => ({ ...entry, machine: label(machine) })),
+      daily: [...this.daily.values()].filter(row => row.day >= firstDay && scope.project(row.p)).map(({ groups, ...row }) => ({
+        ...row, g: [...groups].map(([key, total]) => [...key.split('\n'), Number(total.cost.toFixed(4)), Math.round(total.tokens), total.steps])
+      })),
+      machines: directory.machines.filter(machine => scope.machineOf(machine.owner)).map(machine => ({
+        label: machine.label, m: machine.owner, version: this.machines.get(machine.id)?.version, last: seen(machine.id), project: this.machines.get(machine.id)?.project
+      })),
+      storage: {
+        runs: this.runs.size, workflows: this.workflows.size, documents, documentBytes, logs, logLines, audit: this.audit.length, days: this.daily.size,
+        bytes: existsSync(this.file) ? statSync(this.file).size : 0, keep: this.keep
+      }
+    };
+  }
+
+  /** The text of one kept document, or undefined when the user may not read it. */
+  document(user, key, name) {
+    const workflow = this.workflows.get(key);
+    if (!workflow || user.role === 'Viewer' || !this.scope(user).project(workflow.p) || !workflow.docs.some(doc => doc.name === name)) return undefined;
+    const file = this.documentFile(key, name);
+    return existsSync(file) ? readFileSync(file, 'utf8') : undefined;
+  }
+
+  /** The lines of a run's log after line `after`, or undefined when the user may not read it. */
+  log(user, key, after = 0) {
+    const run = this.runs.get(key);
+    if (!run || user.role === 'Viewer' || !this.scope(user).project(run.p)) return undefined;
+    const lines = this.logLines(key).filter(item => item.i > after).slice(-limits.logServed);
+    return { lines, next: run.log?.seq ?? 0, working: run.state === 'working', live: run.live };
+  }
+
+  close() {
+    this.flush();
+  }
+}
+
+module.exports = { Store, PayloadError, readPayload, dayOf, limits };
