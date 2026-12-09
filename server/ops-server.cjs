@@ -306,11 +306,12 @@ function createOps({
     return { token, machine };
   }
 
-  /** Withdraws a machine's token. What it sent stays. */
+  /** Withdraws a machine's token. What it sent stays; the knowledge list no longer names it as a clone of the team. */
   function dropMachine(machine) {
     machines.delete(machine.id);
     byToken.delete(machine.hash);
     store.forgetMachine(machine.id);
+    if (library.forgetMachine(machine.id)) announce(undefined, 'library', machine.w);
   }
 
   /**
@@ -435,7 +436,7 @@ function createOps({
     if (req.method !== 'POST') throw new HttpError(400, 'Send the list of documents with POST.');
     const input = await readBody(req, bodyLimit.library), project = input.project;
     if (input.v !== 1) throw new HttpError(400, 'This server reads a knowledge list of version 1. Update xDev AI or the server.');
-    if (!project || typeof project !== 'object' || !projectPattern.test(project.id)) throw new HttpError(400, 'The request names no project.');
+    if (!project || typeof project !== 'object' || typeof project.id !== 'string' || !projectPattern.test(project.id)) throw new HttpError(400, 'The request names no project.');
     ownProject(project.id, machine);
     const result = library.setKnowledge(shelfOf(machine.w), { id: machine.id, label: machine.label }, owner.name, input.knowledge);
     if (!result) throw new HttpError(400, 'The list of documents is not usable: it names no commit.');
@@ -449,7 +450,7 @@ function createOps({
     if (req.method === 'POST' && url.pathname === '/api/machine/library') {
       const input = await readBody(req, bodyLimit.library), project = input.project;
       if (input.v !== 1) throw new HttpError(400, 'This server reads library changes of version 1. Update xDev AI or the server.');
-      if (!project || typeof project !== 'object' || !projectPattern.test(project.id)) throw new HttpError(400, 'The request names no project.');
+      if (!project || typeof project !== 'object' || typeof project.id !== 'string' || !projectPattern.test(project.id)) throw new HttpError(400, 'The request names no project.');
       ownProject(project.id, machine);
       store.touchProject(project.id, plain(project.name, 80) || project.id, owner.username, machine.w);
       const { applied, skipped } = library.apply(project.id, owner.name, input);

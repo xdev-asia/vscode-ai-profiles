@@ -63,7 +63,9 @@ function memento() {
 async function site(t) {
   const root = mkdtempSync(join(tmpdir(), 'xdev-observe-'));
   const ops = createOps({ dataDir: join(root, 'server'), scryptN: 1024, log: () => {} });
-  const server = http.createServer(ops.handle);
+  // A test may answer a request in place of the server: `intercept` returns true when it did.
+  let intercept;
+  const server = http.createServer((request, response) => intercept?.(request, response) || ops.handle(request, response));
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   const machines = [];
@@ -136,10 +138,10 @@ async function site(t) {
       async () => ({
         accounts: [{ name: 'Max', provider: 'Claude Code', plan: 'max', state: 'ok', windows: [{ label: '5h', usedPercent: 10 }] }],
         runs: squad.runs.map(item => ({ id: item.id, title: item.prompt, state: squad.busyRuns.includes(item.id) ? 'working' : 'waiting' }))
-      }), async () => self.knowledge);
+      }), async () => typeof self.knowledge === 'function' ? self.knowledge() : self.knowledge);
     return self;
   };
-  return { base, page, machine, ops };
+  return { base, page, machine, ops, answerWith: handler => { intercept = handler; } };
 }
 
 const run = (id, title, extra = {}) => ({
@@ -470,8 +472,78 @@ test('the list of the knowledge repository goes up with the library; the newer c
   await sync(a);
   assert.deepEqual((await page('/api/library')).knowledge.entries.map(item => item.title), ['Rules', 'Git conventions']);
 
-  // Reading the repository fails: the library still syncs.
+  // Reading the repository fails: the library still syncs, the status says why no list went up, and the web keeps the list it has.
+  await a.squad.memory.add(['Note made while the repository cannot be read'], 'You');
+  a.knowledge = () => { throw new Error('fatal: not a repository'); };
+  const failed = await sync(a);
+  assert.equal(typeof failed.summary, 'string');
+  assert.equal(failed.sent, 1, 'the note went up');
+  const status = await a.as(() => a.squad.observe.status());
+  assert.equal(status.library.error, undefined);
+  assert.deepEqual(status.knowledge, { error: 'The knowledge repository could not be read: fatal: not a repository' });
+  assert.deepEqual((await page('/api/library')).knowledge.entries.map(item => item.title), ['Rules', 'Git conventions']);
+
+  // No repository is chosen any more: the status says nothing about one.
   a.knowledge = undefined;
   assert.equal(typeof (await sync(a)).summary, 'string');
   assert.equal((await a.as(() => a.squad.observe.status())).knowledge, undefined);
+});
+
+test('a server that does not take the knowledge list, or fails on it, does not fail the library sync; the status says what it answered', { timeout: 60_000 }, async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { page, machine, answerWith } = await site(t);
+  const a = await machine('linh');
+  const head = 'c'.repeat(40);
+  a.knowledge = { index: {
+    remote: 'https://gitlab.example.com/team/kb', branch: 'main', head, headDate: '2026-12-09T10:00:00+07:00', recent: [head], entry: 'AGENTS.md', total: 1,
+    entries: [{ path: 'AGENTS.md', title: 'Rules', size: 10, hash: '0abcdef0', commit: head.slice(0, 12), date: '2026-12-09T10:00:00+07:00' }]
+  } };
+  const asked = [];
+  /** Answers the knowledge list as another server would; everything else goes to the real one. */
+  const answer = (status, body) => answerWith((request, response) => {
+    if (request.url !== '/api/machine/knowledge') return false;
+    asked.push(status);
+    request.resume();
+    response.writeHead(status, { 'Content-Type': typeof body === 'string' ? 'text/html' : 'application/json' });
+    response.end(typeof body === 'string' ? body : JSON.stringify(body));
+    return true;
+  });
+  const sync = () => a.as(() => a.squad.observe.syncLibrary());
+  const status = () => a.as(() => a.squad.observe.status());
+
+  // An operations web from before the knowledge list: it has no such address.
+  answer(404, { error: 'Not found' });
+  await a.connect();
+  await a.squad.memory.add(['Note of linh'], 'You');
+  const first = await sync();
+  assert.equal(typeof first.summary, 'string');
+  assert.equal(first.sent, 1, 'the note went up');
+  assert.ok(asked.includes(404), 'the list was offered');
+  let now = await status();
+  assert.equal(now.library.error, undefined);
+  assert.equal(now.library.summary, first.summary);
+  assert.deepEqual([now.knowledge.head, now.knowledge.documents, now.knowledge.error, now.knowledge.state], [head, 1, 'This operations web does not take a knowledge list yet. Update the server.', undefined]);
+  assert.match(now.knowledge.sentAt, /^\d{4}-\d\d-\d\dT/);
+  assert.equal((await page('/api/library')).projects[0].memory.length, 1, 'the web has the note');
+  assert.equal((await page('/api/library')).knowledge, undefined);
+
+  // A server that fails on it: its own words, with or without a reason it can read.
+  asked.length = 0;
+  answer(500, { error: 'disk is full' });
+  await a.squad.memory.add(['Second note'], 'You');
+  const second = await sync();
+  assert.deepEqual([typeof second.summary, second.sent, asked], ['string', 1, [500]]);
+  now = await status();
+  assert.deepEqual([now.library.error, now.knowledge.head, now.knowledge.error, now.knowledge.state], [undefined, head, 'The operations web answered 500: disk is full', undefined]);
+  answer(500, '<html>Bad gateway</html>');
+  assert.equal(typeof (await sync()).summary, 'string');
+  now = await status();
+  assert.deepEqual([now.library.error, now.knowledge.error], [undefined, 'The operations web answered 500']);
+
+  // A list that was not taken is offered again at the next sync, and then shown.
+  answerWith(undefined);
+  assert.equal(typeof (await sync()).summary, 'string');
+  now = await status();
+  assert.deepEqual([now.knowledge.head, now.knowledge.error, now.knowledge.state], [head, undefined, 'The web shows this list.']);
+  assert.deepEqual((await page('/api/library')).knowledge.entries.map(item => item.title), ['Rules']);
 });

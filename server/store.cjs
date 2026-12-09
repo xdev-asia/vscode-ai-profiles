@@ -19,6 +19,8 @@ const ACTIVITY_KINDS = ['read', 'search', 'edit', 'run', 'tool', 'denied', 'fail
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/;
 const projectPattern = /^[0-9a-f]{16}$/;
 const documentPattern = /^[A-Za-z][A-Za-z ]{0,29}$/;
+/** An id is a string. A pattern alone also takes a list of one id, a number, or nothing at all (read as "undefined"), because it reads the value as text. */
+const isId = value => typeof value === 'string' && idPattern.test(value);
 const dayMs = 86_400_000;
 /** A machine that sent nothing for this long is not known to be working. */
 const staleMs = 15 * 60_000;
@@ -53,14 +55,14 @@ function readPayload(body, now = Date.now()) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new PayloadError('Send a JSON object.');
   if (body.v !== 1) throw new PayloadError('This server reads payload version 1. Update xDev AI or the server.');
   const project = body.project;
-  if (!project || typeof project !== 'object' || !projectPattern.test(project.id)) throw new PayloadError('The payload names no project.');
-  const workflow = body.workflow && typeof body.workflow === 'object' && idPattern.test(body.workflow.id) ? body.workflow : undefined;
+  if (!project || typeof project !== 'object' || typeof project.id !== 'string' || !projectPattern.test(project.id)) throw new PayloadError('The payload names no project.');
+  const workflow = body.workflow && typeof body.workflow === 'object' && isId(body.workflow.id) ? body.workflow : undefined;
   const stages = workflow ? (Array.isArray(workflow.stages) ? workflow.stages : []).slice(0, 12).map(name => line(name, 30)).filter(Boolean) : [];
   return {
     extension: line(body.extension, 20),
     project: { id: project.id, name: line(project.name, 80) || project.id },
     planTasks: count(body.planTasks, 99),
-    runs: list(body.runs, limits.runs).filter(run => idPattern.test(run.id)).map(run => {
+    runs: list(body.runs, limits.runs).filter(run => isId(run.id)).map(run => {
       const steps = list(run.steps, limits.steps).map(step => ({
         // Lead plans and does not run steps; a role this server does not know is counted with Implement.
         role: oneOf(step.role, ROLES, 'Implement'), model: line(step.model, 40) || 'default', effort: line(step.effort, 20) || 'default',
@@ -82,7 +84,7 @@ function readPayload(body, now = Date.now()) {
     workflow: workflow && stages.length ? {
       id: workflow.id, title: line(workflow.title, 160) || 'Workflow', stages, stage: Math.min(stages.length, count(workflow.stage, 12)),
       draft: workflow.draft === true, planWaiting: workflow.planWaiting === true, time: moment(workflow.startedAt), issue: line(workflow.issue, 60) || undefined,
-      runs: (Array.isArray(workflow.runs) ? workflow.runs : []).slice(0, 20).filter(id => idPattern.test(id))
+      runs: (Array.isArray(workflow.runs) ? workflow.runs : []).slice(0, 20).filter(isId)
     } : undefined,
     accounts: list(body.accounts, limits.accounts).map(account => ({
       name: line(account.name, 80) || 'Account', provider: line(account.provider, 30), plan: line(account.plan, 30) || undefined,
@@ -92,14 +94,14 @@ function readPayload(body, now = Date.now()) {
     audit: list(body.audit, limits.audit).map(entry => ({
       t: moment(entry.at), source: oneOf(entry.source, AUDIT_SOURCES, 'user'), action: line(entry.action, 80), ok: entry.ok === true, error: line(entry.error, 200) || undefined
     })).filter(entry => entry.t && entry.t <= now + dayMs && entry.action),
-    live: list(body.live, limits.live).filter(item => idPattern.test(item.run) && amount(item.since) > 0).map(item => ({
+    live: list(body.live, limits.live).filter(item => isId(item.run) && amount(item.since) > 0).map(item => ({
       run: item.run, step: count(item.step, 99), role: oneOf(item.role, ROLES, 'Implement'), since: Math.round(amount(item.since, 1e14)),
       counts: Object.fromEntries(['reads', 'edits', 'commands', 'problems'].map(field => [field, count(item.counts?.[field], 1e6)])),
       items: list(item.items, limits.liveItems).map(entry => ({
         n: count(entry.n, 1e9), k: oneOf(entry.kind, ACTIVITY_KINDS, 'tool'), x: line(entry.text, 240), t: Math.round(amount(entry.time, 1e14)) || now
       })).filter(entry => entry.n > 0 && entry.x).sort((a, b) => a.n - b.n)
     })),
-    documents: list(body.documents, limits.documents).filter(item => idPattern.test(item.workflow) && typeof item.name === 'string' && documentPattern.test(item.name))
+    documents: list(body.documents, limits.documents).filter(item => isId(item.workflow) && typeof item.name === 'string' && documentPattern.test(item.name))
       .map(item => ({ workflow: item.workflow, name: item.name, text: text(item.text, limits.documentChars) })).filter(item => item.text.trim())
   };
 }

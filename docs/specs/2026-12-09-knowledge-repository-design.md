@@ -124,6 +124,21 @@ Read what the task needs. Change nothing there.
 6. By hand, in the reviewer's workspace: choose `ai-sdlc-knowledge-base`, run a Review task in `vscode-ai-sdlc` that asks for the team's commit convention, and the answer quotes `handbook/conventions/`.
 7. `npm test` and the e2e suites pass.
 
+## Changes after the review of 2026-12-09
+
+Two independent reviews of the build found gaps between this spec's requirements and the code. These were closed on `fix/knowledge-review`:
+
+- **What is listed.** Only regular files of the commit (modes 100644 and 100755); no links, no path with a backslash or a `.` or `..` part.
+- **Titles.** The first heading of a Markdown file (`.md`, `.markdown`) that is as its commit has it, outside fenced code; in every other case the file name. A changed or staged file gives its file name, so text nobody committed is not sent.
+- **The section for agents.** A top folder is named only when its name is short and plain (letters, digits, space, `.`, `-`, `_`; at most 40 characters); the others are counted as "other folders". The lines "Start with …" and "Read what the task needs. Change nothing there." are always whole.
+- **Consent.** The choice is kept with its `include` and `entry`. A different value in the settings means "not chosen" until a person chooses again. A choice kept by 0.39.0 (the path alone) stands for the default patterns.
+- **`include`.** Present without a usable pattern lists nothing. Repeated `**/` is one.
+- **Git.** On Windows xDev AI starts the `git.exe` it finds in the absolute folders of `PATH`.
+- **Update.** Refused when git cannot tell whether the clone has changes; says when the remote was not reached.
+- **Server.** The newer of two diverged lists is decided by time, not by the text of the date; a date that does not parse or lies more than a day ahead is dropped; a removed machine leaves the list; `.git` is cut from the stored address; per-file links only for `github.com` and hosts named `gitlab.…`.
+
+Left open, for Phase S: a list from another remote can replace the kept one; a glob with many `**/*/` parts is slow; a workspace folder that is a subfolder of a repository; a machine without git on `PATH`; `xdev_knowledge_status` asks the remote on every call; the list of a removed workspace stays in the server's data file.
+
 ## Open questions
 
 Not answered before the build. What was built for each is in brackets; say so if it must change.

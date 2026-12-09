@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Your choice of a knowledge repository covers what is listed.** **Choose Knowledge Repository** now shows the patterns of the documents that are listed (`include`) and the file agents start with, and remembers them with the folder. When those settings change afterwards, the repository is not used until you choose again; `xdev_knowledge_status` says so. A folder chosen on 0.39.0 with the default patterns stays chosen. When a chosen repository is not used any more, a warning says so once and offers to choose again.
+- **An `include` without a usable pattern lists nothing** instead of every Markdown file, and the status says that the patterns are not usable.
+- **The operations web names the host of the repository** on its button (**Mở kho · host**), and links each document only on `github.com` and on hosts named `gitlab.…`.
+
+### Fixed
+
+- **The knowledge repository is read more strictly.** Only regular files of the commit are listed. A title is taken only from a Markdown file that is as its commit has it, outside code blocks; other files show their file name. Folder names enter the agents' instructions only when they are short and plain, and the instructions always end with the line that says to change nothing there.
+- **xDev AI starts the git that is on `PATH`,** also when a repository's folder holds a program with that name. On Windows, a machine without git on `PATH` now gets “git was not found on PATH.”
+- **Update Knowledge Repository** says when the remote could not be asked, instead of "up to date", and refuses when git cannot tell whether the clone has changes.
+- **Operations web:** a folder you opened in the knowledge list stays open when the page refreshes; of two clones on different commits the later one is kept by time, whatever the time zone of the date; a date that is no date or lies in the future is not kept; a machine that was removed is no longer named with the list; a project, run or workflow id that is not a string is refused or left out.
+
 ## 0.39.0 - 2026-12-09
 
 ### Added
