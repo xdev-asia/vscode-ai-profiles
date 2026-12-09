@@ -465,8 +465,16 @@ function mountSquadChat(vscode, roles) {
       const took = run.finished ? ` · ${duration(run.finished - run.time)}` : '';
       const approvedBy = { human: 'you approve', 'ai+human': 'AI reviews, you approve', ai: 'AI approves' }[run.approver ?? 'human'];
       const where = trees.filter(tree => tree.target !== '.').map(tree => tree.target).join(' + ');
-      item.append(element('strong', run.prompt.split('\n', 1)[0]),
-        element('small', `${where ? `${where} · ` : ''}${branch ?? 'text only'} · ${run.status} · ${approvedBy}${files}${took}${cost}`));
+      const line = element('small', `${where ? `${where} · ` : ''}${branch ?? 'text only'} · ${run.status} · ${approvedBy}${files}${took}${cost}`);
+      // Only a finished run has a check state; a run saved before it existed has none.
+      if (run.status !== 'active' && run.check) {
+        const words = run.check.state === 'overridden' && run.override?.action === 'push' ? 'pushed unchecked'
+          : { unchecked: 'not checked', passed: 'checked', failed: 'checks failed', overridden: 'merged unchecked' }[run.check.state] ?? run.check.state;
+        const check = element('span', ` · ${words}`, 'check');
+        check.title = (run.check.reasons ?? []).join('\n');
+        line.append(check);
+      }
+      item.append(element('strong', run.prompt.split('\n', 1)[0]), line);
 
       const steps = element('ol', undefined, 'steps');
       const current = run.status === 'active'

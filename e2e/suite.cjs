@@ -178,6 +178,35 @@ exports.run = async () => {
     }
   });
 
+  await mainStep('merging a run that nothing checked warns first, and the confirmed merge is recorded and read as overridden', async () => {
+    const { client: session, call } = await client();
+    try {
+      // A run of its own, with a committed file: the runs of the steps before are finished with nothing to merge, or are combined later.
+      const { plan } = await call('xdev_squad_submit_plan', {
+        request: 'Trial: a file nobody checked', summary: 'One task', tasks: [{ role: 'Implement', brief: 'Create UNCHECKED.md.', account }]
+      });
+      const { run } = await within(call('xdev_squad_approve_plan', { planId: plan.id }), 60_000, 'Approving the plan');
+      await call('xdev_squad_run_step', { runId: run.id, waitSeconds: 0 });
+      const state = await within(call('xdev_squad_wait', { runId: run.id, seconds: 60 }), 70_000, 'Waiting for the run');
+      if (!state.finished || state.run.status !== 'done' || !state.run.repositories?.[0]?.commit) throw new Error(`the run is not finished and committed: ${JSON.stringify(state.run)}`);
+      // The stand-in worker reports no tests and nothing ran the verify commands.
+      const before = (await call('xdev_squad_run', { runId: run.id })).check;
+      if (before?.state !== 'unchecked' || !before.reasons?.length) throw new Error(`the check is ${JSON.stringify(before)}`);
+      const asked = await within(call('xdev_squad_merge', { runId: run.id }), 30_000, 'xdev_squad_merge');
+      if (asked.needsConfirmation !== true || !asked.confirmId || !String(asked.title).startsWith('This run is not checked.')) throw new Error(`no warning: ${JSON.stringify(asked)}`);
+      if ((await call('xdev_squad_run', { runId: run.id })).check.state !== 'unchecked') throw new Error('asking already recorded an override');
+      const merged = await within(call('xdev_confirm', { confirmId: asked.confirmId, approve: true }), 30_000, 'xdev_confirm');
+      if (merged.done === false || !merged.summary) throw new Error(`the merge did not happen: ${JSON.stringify(merged)}`);
+      const after = (await call('xdev_squad_run', { runId: run.id })).check;
+      if (after?.state !== 'overridden') throw new Error(`the check is ${JSON.stringify(after)}`);
+      const logged = (await call('xdev_audit_log', { last: 50 })).entries.find(entry => entry.action === 'squad_merge_unchecked');
+      if (!logged) throw new Error('the audit log has no squad_merge_unchecked entry');
+      return `${asked.title.slice(0, 60)}; ${merged.summary}; ${before.reasons.length} reason${before.reasons.length === 1 ? '' : 's'}`;
+    } finally {
+      await session.close();
+    }
+  });
+
   await mainStep('a parallel plan becomes one run per task, and their steps work at the same time, each committing to its own branch', async () => {
     const { client: session, call } = await client();
     try {

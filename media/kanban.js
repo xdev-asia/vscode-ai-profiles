@@ -3,6 +3,7 @@
 (() => {
   const vscode = acquireVsCodeApi();
   const titles = { backlog: 'Backlog', running: 'Running', blocked: 'Blocked', review: 'Review', done: 'Done' };
+  const checkText = { unchecked: 'not checked', passed: 'checked', failed: 'checks failed', overridden: 'merged unchecked' };
   const statusText = { planned: 'planned', pending: 'to do', running: 'working', terminal: 'in a terminal', done: 'done', blocked: 'needs an answer', failed: 'failed', skipped: 'skipped' };
   const $ = selector => document.querySelector(selector);
   let cards = new Map();
@@ -41,7 +42,14 @@
     item.draggable = card.moves.length > 0;
     item.setAttribute('aria-label', `${card.role}: ${card.brief}`);
     const head = element('div', 'card-head');
-    head.append(element('strong', 'role', card.role), element('span', 'badge', statusText[card.status] || card.status));
+    const badges = element('span', 'badges');
+    badges.append(element('span', 'badge', statusText[card.status] || card.status));
+    if (card.check) {
+      const check = element('span', 'badge check', checkText[card.check.state] || card.check.state);
+      check.title = card.check.reasons.join('\n');
+      badges.append(check);
+    }
+    head.append(element('strong', 'role', card.role), badges);
     item.append(head, element('p', 'brief', card.brief));
     const meta = element('p', 'meta subtle', [card.title, card.profile, card.branch].filter(Boolean).join(' · '));
     item.append(meta);

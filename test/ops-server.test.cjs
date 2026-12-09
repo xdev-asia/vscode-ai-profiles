@@ -692,6 +692,35 @@ test('a payload is read field by field: unknown and oversized values never reach
   assert.equal(read.live[0].items[0].k, 'tool', 'an unknown kind of line becomes a plain tool call');
 });
 
+test('the check state of a run is read strictly: a good one is kept, a wrong one is left out, and the payload still stands', async t => {
+  const now = Date.parse('2026-12-09T08:00:00Z');
+  const checkOf = check => readPayload({ ...picture(now, projectA), runs: [{ ...picture(now, projectA).runs[0], check }] }, now).runs[0].check;
+  assert.deepEqual(checkOf({ state: 'failed', reasons: ['npm test failed with exit code 1.'], extra: 'dropped' }), { state: 'failed', reasons: ['npm test failed with exit code 1.'] });
+  for (const state of ['unchecked', 'passed', 'overridden']) assert.equal(checkOf({ state, reasons: [] }).state, state);
+  assert.equal(checkOf({ state: 'great', reasons: [] }), undefined, 'a wrong state drops the check');
+  assert.equal(checkOf({ state: 'passed', reasons: 'text' }), undefined, 'reasons that are not a list drop the check');
+  for (const bad of [null, 'passed', ['passed'], 7]) assert.equal(checkOf(bad), undefined);
+  assert.deepEqual(checkOf({ state: 'failed', reasons: ['a', 7, null, {}, '  ', ' b\r\n c '] }).reasons, ['a', 'b c'], 'what is not a string or is empty is dropped, and line breaks become a space');
+  assert.deepEqual(checkOf({ state: 'unchecked', reasons: ['1', '2', '3', '4', '5', '6', '7'] }).reasons, ['1', '2', '3', '4', '5'], 'a sixth reason is cut');
+  assert.equal(checkOf({ state: 'failed', reasons: ['x'.repeat(300)] }).reasons[0].length, 200);
+  assert.ok(!('check' in readPayload(picture(now, projectA), now).runs[0]) || readPayload(picture(now, projectA), now).runs[0].check === undefined, 'an older extension sends none');
+
+  const { clock, admin, addMachine } = await withAdmin(t);
+  const pc = await addMachine('admin', 'PC-1');
+  const sent = picture(clock.now, projectA);
+  assert.equal((await pc.send('/api/ingest', sent)).status, 200);
+  assert.equal((await admin('/api/state')).data.runs[0].check, undefined, 'a run without a check is stored as before');
+  sent.runs[0].check = { state: 'failed', reasons: ['npm test failed with exit code 1.'] };
+  assert.equal((await pc.send('/api/ingest', sent)).status, 200);
+  assert.deepEqual((await admin('/api/state')).data.runs[0].check, { state: 'failed', reasons: ['npm test failed with exit code 1.'] }, 'the page route returns it');
+  sent.runs[0].check = { state: 'passed', reasons: [] };
+  await pc.send('/api/ingest', sent);
+  assert.equal((await admin('/api/state')).data.runs[0].check.state, 'passed', 'the newer payload replaces it');
+  delete sent.runs[0].check;
+  await pc.send('/api/ingest', sent);
+  assert.equal((await admin('/api/state')).data.runs[0].check, undefined, 'as verify does, a newer payload without it removes it');
+});
+
 /* ---------- The knowledge repository ---------- */
 const commit = letter => letter.repeat(40);
 /** The list of documents of a knowledge repository as a machine sends it. */

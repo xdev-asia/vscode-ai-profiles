@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **A run has a check state.** A run is not checked, checked, checks failed, or merged unchecked. It is read from the verify commands xDev AI ran, not from a worker's own report. Merging or pushing a run that is not checked, or whose checks failed, warns first and names what was not checked; the choice is written to the audit log. The state shows in the Squad view, on the board, in the Overview, and on the operations web, and `xdev_squad_run` returns it.
+
 ## 0.39.1 - 2026-12-09
 
 ### Changed

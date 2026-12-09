@@ -737,8 +737,8 @@ ${item.entry}`, item);
     batch: record.batch, combinedInto: record.combinedInto,
     combined: record.combined?.map(({ run, title, branch, merged, conflicts, resolved }) => ({ runId: run, task: clip(title, 200), branch, merged, conflicts, resolved })),
     steps: record.steps.map((step, index) => stepView(step, index, brief)),
-    ...(brief ? {} : {
-      // Whether the run was checked: the verify commands, not the workers' own reports of their tests.
+    // Whether the run was checked: the verify commands, not the workers' own reports of their tests.
+    ...(brief ? { checkState: runCheck(record).state } : {
       check: runCheck(record),
       droppedCommands: droppedView(record.steps.map(step => squad.workerCommands(step)?.dropped)),
       // The last xdev_squad_verify of this run; call it for the output of each command.

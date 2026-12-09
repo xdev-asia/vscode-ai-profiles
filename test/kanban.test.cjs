@@ -226,3 +226,18 @@ test('clicking a task opens its live view, which follows what the worker does un
   $('#watch-close').click();
   assert.deepEqual(sent.at(-1), { type: 'unwatch' });
 });
+
+test('the cards of a finished run carry its check state, those of an active run do not, and the page shows it', () => {
+  const finished = run('r1', [step('Implement', 'done')], { status: 'done' });
+  const board = kanbanBoard({ busyRuns: [], runs: [finished, run('r2', [step('Implement', 'pending')])] });
+  assert.deepEqual(findCard(board, 'step:r1:0').check, { state: 'unchecked', reasons: ['No verify command ran on this run.', 'Implement step 1 reported no tests.'] });
+  assert.equal('check' in findCard(board, 'step:r2:0'), false);
+
+  const { post, $$ } = mount();
+  post({ type: 'board', board });
+  const badges = $$('[data-id="step:r1:0"] .badge');
+  assert.equal(badges.length, 2);
+  assert.equal(badges[1].textContent, 'not checked');
+  assert.equal(badges[1].title, 'No verify command ran on this run.\nImplement step 1 reported no tests.');
+  assert.equal($$('[data-id="step:r2:0"] .badge').length, 1);
+});

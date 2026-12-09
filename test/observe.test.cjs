@@ -75,6 +75,22 @@ function source(extra = {}) {
   };
 }
 
+test('a finished run carries its check state with at most five reasons of 200 characters, and an active run carries none', () => {
+  const many = Array.from({ length: 8 }, (_, index) => ({ role: 'Implement', status: 'done', tests: '', costUsd: index }));
+  const payload = observePayload(source({ runs: [
+    { id: 'r1', prompt: 'A', time: now - 9_000, status: 'active', steps: [{ role: 'Implement', status: 'running' }] },
+    { id: 'r2', prompt: 'B', time: now - 9_000, finished: now - 1000, status: 'done', steps: many },
+    { id: 'r3', prompt: 'C', time: now - 9_000, finished: now - 1000, status: 'done', steps: [{ role: 'Implement', status: 'done', tests: 'ok' }],
+      verify: { time: now, checks: [{ ok: false, command: `npm test ${'x'.repeat(400)}`, code: 1 }] } }
+  ] }));
+  assert.equal(payload.runs[0].check, undefined, 'an active run carries no check');
+  assert.equal(payload.runs[1].check.state, 'unchecked');
+  assert.equal(payload.runs[1].check.reasons.length, 5, 'more than five reasons are cut to five');
+  assert.equal(payload.runs[2].check.state, 'failed');
+  assert.ok(payload.runs[2].check.reasons[0].length <= 200);
+  assert.deepEqual(Object.keys(payload.runs[2].check).sort(), ['reasons', 'state']);
+});
+
 test('the payload carries runs, steps, the workflow, quotas, and audit actions, and nothing a worker was told', () => {
   const payload = observePayload(source());
   assert.equal(payload.v, 1);

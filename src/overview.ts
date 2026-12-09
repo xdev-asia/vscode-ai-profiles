@@ -1,6 +1,7 @@
 import type { AccountUsage } from './account-usage';
 import type { AuditEntry } from './audit';
 import type { McpPanelState } from './mcp-control';
+import { runCheck, type RunCheck } from './run-check';
 import type { RunRecord } from './squad-chat';
 import { terminalProfileId, terminalProviders, type TerminalProfile } from './terminal-profiles';
 import type { OpenTerminalInfo } from './terminal-restore';
@@ -62,6 +63,8 @@ export interface Overview {
   runs: {
     id: string; title: string; status: RunRecord['status']; state: RunState; step?: string; question?: string;
     costUsd: number; branch?: string; startedAt: string;
+    /** The check state of a run that is not active. */
+    check?: RunCheck;
   }[];
   /**
    * Where the usage of the kept runs went: the steps that ran, grouped by role, model, and effort, the most
@@ -128,7 +131,8 @@ export function overviewData(source: OverviewSource): Overview {
       id: run.id, title: clip(run.title ?? run.prompt, 120), status: run.status, state,
       step: step ? `${step.role} (${index + 1}/${run.steps.length})` : undefined,
       question: state === 'blocked' && step?.question ? clip(step.question, 200) : undefined,
-      costUsd: Number(run.costUsd.toFixed(4)), branch: run.trees?.[0]?.branch, startedAt: new Date(run.time).toISOString()
+      costUsd: Number(run.costUsd.toFixed(4)), branch: run.trees?.[0]?.branch, startedAt: new Date(run.time).toISOString(),
+      ...(run.status !== 'active' ? { check: runCheck(run) } : {})
     };
   });
 
@@ -186,6 +190,8 @@ export function overviewData(source: OverviewSource): Overview {
   const attention = [
     ...team.requests.map(request => `${request.from} asks you: ${request.summary}`),
     ...blocked.map(run => `${run.step ?? 'A step'} of “${clip(run.title, 60)}” ${run.state === 'blocked' ? `asks: ${run.question ?? 'needs an answer'}` : 'failed'}`),
+    ...source.runs.flatMap((run, index) => runs[index].check?.state === 'failed' && !(run.trees ?? []).some(tree => tree.merged)
+      ? [`Checks failed: ${clip(runs[index].title, 60)}`] : []),
     ...(source.plan ? [`A plan of ${plural(source.plan.jobs.length, 'task')} waits for approval`] : []),
     ...(workflow?.hasDraft && workflow.stage ? [`The ${workflow.stage} stage has a draft to approve`] : []),
     ...accounts.filter(account => account.state === 'signIn').map(account => `${account.name} needs sign-in`),

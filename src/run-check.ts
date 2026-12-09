@@ -1,5 +1,5 @@
 // The check state of a run: whether anything checked the work, apart from the workers' own reports.
-import type { RunRecord } from './squad-chat';
+import type { DeliveryPlan, RunRecord } from './squad-chat';
 
 export type RunCheckState = 'unchecked' | 'passed' | 'failed' | 'overridden';
 
@@ -31,12 +31,14 @@ export function runCheck(run: RunRecord): RunCheck {
     return undefined;
   };
 
-  if (run.override) {
-    if (verify && verify.time > run.override.time) {
+  // An override covers the work that existed when the person confirmed; a step that ended later is not covered.
+  const override = run.override && lastEnded <= run.override.time ? run.override : undefined;
+  if (override) {
+    if (verify && verify.time > override.time) {
       const later = decided();
       if (later) return later;
     }
-    return { state: 'overridden', reasons: run.override.reasons.map(line) };
+    return { state: 'overridden', reasons: override.reasons.map(line) };
   }
   if (fresh) {
     const now = decided();
@@ -51,4 +53,26 @@ export function runCheck(run: RunRecord): RunCheck {
     if (step.status === 'skipped' && step.role === 'Tests') reasons.push('The Tests step was skipped.');
   });
   return { state: 'unchecked', reasons };
+}
+
+const shownReasons = 8;
+
+/**
+ * Warns on a merge or push of a run that is not checked or failed its checks: the title and detail say so, and
+ * confirming first calls onConfirm (which records it). A passed or overridden run keeps its plan as it is.
+ */
+export function guardDelivery(plan: DeliveryPlan, check: RunCheck, action: 'merge' | 'push', onConfirm: (check: RunCheck) => Promise<void>): DeliveryPlan {
+  if (check.state !== 'unchecked' && check.state !== 'failed') return plan;
+  const failed = check.state === 'failed';
+  const more = check.reasons.length - shownReasons;
+  const reasons = [...check.reasons.slice(0, shownReasons).map(reason => `- ${reason}`), ...(more > 0 ? [`- and ${more} more`] : [])];
+  return {
+    title: `${failed ? 'The checks of this run failed.' : 'This run is not checked.'} ${plan.title}`,
+    detail: `${failed ? 'Failed:' : 'Not checked:'}\n${reasons.join('\n')}\n\n${plan.detail}`,
+    label: `${action === 'merge' ? 'Merge' : 'Push'} ${failed ? 'Failed' : 'Unchecked'} Run`,
+    apply: async () => {
+      await onConfirm(check);
+      return plan.apply();
+    }
+  };
 }

@@ -462,3 +462,41 @@ test('the knowledge card says which host its button opens, and links files only 
   }
   assert.deepEqual(page.problems, []);
 });
+
+test('a run shows its check state in words with its reasons as text, and a run without one shows no row', { timeout: 60_000 }, async t => {
+  const { open, send } = await site(t);
+  const now = Date.now();
+  const run = (id, title, check) => ({
+    id, title, status: 'done', state: 'done', step: 0, startedAt: new Date(now - 900_000).toISOString(), finishedAt: new Date(now - 60_000).toISOString(),
+    steps: [{ role: 'Implement', model: 'opus', effort: 'high', status: 'done', attempts: 1, costUsd: 1, tokens: 100, ms: 60_000 }], ...(check ? { check } : {})
+  });
+  const reasons = ['npm test failed with exit code 1.', '<img src=x onerror=alert(1)>'];
+  assert.equal((await send('/api/ingest', {
+    v: 1, extension: '0.40.0', project, planTasks: 0,
+    runs: [run('chk-failed', 'Has failed', { state: 'failed', reasons }), run('chk-over', 'Was overridden', { state: 'overridden', reasons: [] }),
+      run('chk-un', 'Unchecked one', { state: 'unchecked', reasons: [] }), run('chk-ok', 'Passed one', { state: 'passed', reasons: [] }), run('chk-none', 'Old extension', undefined)]
+  })).status, 200);
+  const page = await open();
+  await page.signIn('admin');
+  const drawer = page.document.getElementById('drawer');
+  const show = async title => {
+    await page.go('Run');
+    const row = [...page.document.querySelectorAll('#main tr')].find(item => item.textContent.includes(title));
+    assert.ok(row, `no row for ${title}`);
+    row.click();
+    await page.until(() => !drawer.hidden && drawer.textContent.includes(title), `the drawer of ${title}`);
+    return [...drawer.querySelectorAll('dt')].find(item => item.textContent === 'Kiểm tra')?.nextElementSibling;
+  };
+  const failed = await show('Has failed');
+  assert.ok(failed, 'the row Kiểm tra');
+  assert.match(failed.textContent, /^Hỏng/);
+  assert.match(failed.textContent, /npm test failed with exit code 1\./);
+  assert.ok(failed.textContent.includes('<img src=x onerror=alert(1)>'), 'a reason is shown as text');
+  assert.equal(drawer.querySelector('img'), null, 'a reason creates no element');
+  assert.equal(page.document.querySelector('[onerror]'), null);
+  assert.match((await show('Was overridden')).textContent, /^Đã merge khi chưa kiểm/);
+  assert.match((await show('Unchecked one')).textContent, /^Chưa kiểm/);
+  assert.match((await show('Passed one')).textContent, /^Đạt/);
+  assert.equal(await show('Old extension'), undefined, 'a run without a check has no row');
+  assert.deepEqual(page.problems, []);
+});

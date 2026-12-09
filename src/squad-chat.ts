@@ -170,7 +170,10 @@ export interface RunStep extends Job {
   commitMessage?: string;
   /** What the worker reported about the tests it ran, as it wrote it; empty when it ran none. */
   tests?: string;
-  /** When the step last became done, failed, or skipped, in milliseconds since the epoch. */
+  /**
+   * When the step's work last stopped, in milliseconds since the epoch: it became done, failed, or blocked, or its worker
+   * was lost. It tells whether files could have changed after the verify commands ran, so skipping a step never sets it.
+   */
   ended?: number;
 }
 
@@ -845,7 +848,8 @@ export class SquadChat {
       approver: options.approver,
       accountPool: options.accountPool,
       onLimit: options.onLimit,
-      runs: runs ?? [],
+      /** The saved runs; a finished one carries its check state, which is worked out here and never saved. */
+      runs: (runs ?? []).map(run => run.status === 'active' ? run : { ...run, check: runCheck(run) }),
       workflow,
       /** The stages of the current workflow: the version 2 stages, or the text stages of an older workflow. */
       workflowStages: stagesOf(workflow),
@@ -2209,7 +2213,6 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     const { record, index, step } = this.activeRun(id);
     await this.updateRun(record.id, (saved, state) => {
       saved.steps[index].status = 'skipped';
-      saved.steps[index].ended = Date.now();
       state.entries.push({ author: 'Squad', run: record.id, text: `Skipped ${step.role}.` });
     });
     await this.afterStep(record.id);
@@ -2255,7 +2258,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     }
     await this.updateRun(id, (saved, state) => {
       const remaining = saved.steps.some(step => step.status !== 'done' && step.status !== 'skipped');
-      for (const step of saved.steps) if (step.status !== 'done' && step.status !== 'skipped') Object.assign(step, { status: 'skipped', ended: Date.now() });
+      for (const step of saved.steps) if (step.status !== 'done' && step.status !== 'skipped') Object.assign(step, { status: 'skipped' });
       for (const tree of saved.trees ?? []) {
         const changes = results.get(tree.target);
         if (changes) Object.assign(tree, { commit: changes.commit, stat: changes.stat, files: changes.files });
@@ -3189,7 +3192,7 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
           for (const saved of state.runs ?? []) {
             if (rest.some(job => job.claims.has(saved.id))) continue;
             if (!run.claims.has(saved.id) && rest.length) continue;
-            for (const step of saved.steps ?? []) if (step.status === 'running') step.status = 'failed';
+            for (const step of saved.steps ?? []) if (step.status === 'running') Object.assign(step, { status: 'failed', ended: Date.now() });
           }
           if (notice) state.entries.push({ author: 'Squad', ...(run.key ? { run: run.key } : {}), text: notice });
         }, run);

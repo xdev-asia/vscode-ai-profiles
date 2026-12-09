@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto';
 import type { AuditEntry } from './audit';
 import type { Overview } from './overview';
+import { runCheck } from './run-check';
 import type { RunRecord } from './squad-chat';
 import { stagesOf, type Workflow } from './workflow';
 
@@ -40,6 +41,8 @@ export interface ObservePayload {
   runs: {
     id: string; title: string; status: RunRecord['status']; state: string; step: number; startedAt: string; finishedAt?: string;
     branch?: string; note?: string; mergeRequest?: string; verify?: { at: string; passed: number; failed: number };
+    /** Whether anything checked the work: the state, and up to five reasons (commands and step roles only). Not sent for an active run. */
+    check?: { state: string; reasons: string[] };
     /** `account` is the AI account the step ran on, with an email address in its name shortened. */
     steps: { role: string; model: string; effort: string; status: string; attempts: number; costUsd: number; tokens: number; ms: number; account?: string }[];
   }[];
@@ -163,11 +166,13 @@ export function observePayload(source: ObserveSource): ObservePayload {
     const verify = run.verify && !run.verify.running ? {
       at: new Date(run.verify.time).toISOString(), passed: run.verify.checks.filter(check => check.ok).length, failed: run.verify.checks.filter(check => !check.ok).length
     } : undefined;
+    const found = run.status === 'active' ? undefined : runCheck(run);
+    const check = found ? { state: found.state, reasons: found.reasons.slice(0, 5).map(reason => clip(redactSecrets(reason), 200)) } : undefined;
     return {
       id: run.id, title: redactSecrets(view?.title ?? clip(run.title ?? run.prompt, 120)), status: run.status, state, step: Math.max(0, current),
       startedAt: new Date(run.time).toISOString(), finishedAt: iso(run.finished), branch: run.trees?.[0]?.branch,
       note: note ? clip(redactSecrets(note), 200) : undefined,
-      mergeRequest: run.trees?.map(tree => tree.pushed?.url).find(Boolean), verify,
+      mergeRequest: run.trees?.map(tree => tree.pushed?.url).find(Boolean), verify, ...(check ? { check } : {}),
       steps: run.steps.map(item => {
         const ran = Boolean(item.attempts || item.costUsd || item.tokens || item.ms);
         return {

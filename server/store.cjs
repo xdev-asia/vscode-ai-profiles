@@ -23,6 +23,7 @@ const documentPattern = /^[A-Za-z][A-Za-z ]{0,29}$/;
 const isId = value => typeof value === 'string' && idPattern.test(value);
 const dayMs = 86_400_000;
 /** A machine that sent nothing for this long is not known to be working. */
+const CHECK_STATES = ['unchecked', 'passed', 'failed', 'overridden'];
 const staleMs = 15 * 60_000;
 const limits = {
   runs: 50, steps: 40, accounts: 40, audit: 300, documents: 12, documentChars: 200_000, live: 8, liveItems: 300,
@@ -74,11 +75,14 @@ function readPayload(body, now = Date.now()) {
       const status = oneOf(run.status, RUN_STATUS, 'active');
       const verify = run.verify && typeof run.verify === 'object' && moment(run.verify.at)
         ? { time: moment(run.verify.at), passed: count(run.verify.passed, 999), failed: count(run.verify.failed, 999) } : undefined;
+      // The check state of a finished run; anything that is not this shape leaves it out and does not fail the payload.
+      const raw = run.check, check = raw && typeof raw === 'object' && !Array.isArray(raw) && CHECK_STATES.includes(raw.state) && Array.isArray(raw.reasons)
+        ? { state: raw.state, reasons: raw.reasons.filter(item => typeof item === 'string').map(item => line(item, 200)).filter(Boolean).slice(0, 5) } : undefined;
       return {
         id: run.id, title: line(run.title, 160) || 'Run', status,
         state: status === 'active' ? oneOf(run.state, RUN_STATES.slice(0, 5), 'waiting') : status,
         at: Math.min(Math.max(0, steps.length - 1), count(run.step, 99)), time: moment(run.startedAt) ?? now, finished: moment(run.finishedAt),
-        branch: line(run.branch, 120) || undefined, note: line(run.note, 300) || undefined, mr: link(run.mergeRequest), verify, steps
+        branch: line(run.branch, 120) || undefined, note: line(run.note, 300) || undefined, mr: link(run.mergeRequest), verify, check, steps
       };
     }),
     workflow: workflow && stages.length ? {

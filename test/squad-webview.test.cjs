@@ -558,3 +558,24 @@ test('Project setup edits each setting in place and offers the GitLab preset', (
   ui.click(ui.$('#setup-preset'));
   assert.deepEqual(ui.last('applyPreset'), { type: 'project', action: 'applyPreset' });
 });
+
+test('a finished run shows its check state with the reasons in a tooltip, an older run and an active run show none', () => {
+  const ui = mount();
+  const base = { prompt: 'Work', request: 'Work', time: 0, finished: 60_000, approver: 'human', costUsd: 0, sessions: [], steps: [], trees: [] };
+  const check = { state: 'unchecked', reasons: ['No verify command ran on this run.', 'Tests step 2 reported no tests.'] };
+  ui.post(state({ runs: [
+    { ...base, id: 'c', status: 'done', check },
+    { ...base, id: 'o', status: 'done' },
+    { ...base, id: 'a', status: 'active', check },
+    { ...base, id: 'f', status: 'stopped', check: { state: 'failed', reasons: ['npm test failed with exit code 1.'] } },
+    { ...base, id: 'p', status: 'done', check: { state: 'overridden', reasons: [] }, override: { action: 'push' } }
+  ] }));
+  const [checked, older, active, failed, pushed] = ui.$$('#run-list li.run');
+  assert.match(checked.querySelector('small').textContent, /· not checked$/);
+  assert.equal(checked.querySelector('small .check').title, 'No verify command ran on this run.\nTests step 2 reported no tests.');
+  assert.doesNotMatch(older.querySelector('small').textContent, /checked|checks/);
+  assert.equal(older.querySelector('.check'), null);
+  assert.equal(active.querySelector('.check'), null);
+  assert.match(failed.querySelector('small').textContent, /· checks failed$/);
+  assert.match(pushed.querySelector('small').textContent, /· pushed unchecked$/);
+});

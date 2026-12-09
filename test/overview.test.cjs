@@ -228,3 +228,22 @@ test('usage is grouped by role, model, and effort, the most expensive first, and
   assert.equal($('[data-empty="usage"]').hidden, false);
   window.close();
 });
+
+test('a finished run whose checks failed and is not merged needs attention, and the page shows the words and reasons', () => {
+  const failing = { time: 5, checks: [{ repo: '.', command: 'npm test', ok: false, code: 1, ms: 1, output: '' }] };
+  const runs = [
+    run('f1', 'done', [step('Implement', 'done')], { title: 'Broken', verify: failing, trees: [{ branch: 'b' }] }),
+    run('f2', 'done', [step('Implement', 'done')], { title: 'Merged anyway', verify: failing, trees: [{ branch: 'b', merged: 9 }] }),
+    run('u1', 'done', [step('Implement', 'done')], { title: 'Unchecked' }),
+    run('a1', 'active', [step('Implement', 'pending')], { verify: failing })
+  ];
+  const overview = overviewData(source({ runs, accounts: [], terminals: [], audit: [], plan: undefined, workflow: undefined, mcp: undefined }));
+  assert.deepEqual(overview.attention, ['Checks failed: Broken']);
+  assert.equal(overview.runs[3].check, undefined);
+  const { post, $$ } = mount();
+  post({ type: 'overview', overview });
+  const row = $$('#runs tbody tr')[0];
+  assert.match(row.querySelector('.state').textContent, /checks failed/);
+  assert.equal(row.querySelector('[title]').title, 'npm test failed with exit code 1.');
+  assert.doesNotMatch($$('#runs tbody tr')[3].textContent, /checked|checks/);
+});

@@ -232,3 +232,14 @@ test('workspace customizations persist across sessions and disable tool use', as
   await restored.removeSkill(id);
   assert.deepEqual(openChat().customizations.read().skills, []);
 });
+
+test('the snapshot gives a finished run its check state, and an active run none, without saving it', async t => {
+  const { openChat, storage } = await setup(t);
+  const base = { request: 'r', prompt: 'p', time: 1, steps: [], costUsd: 0, sessions: [] };
+  await storage.update('squadChat.v1', { entries: [], runs: [{ ...base, id: 'a', status: 'active' }, { ...base, id: 'd', status: 'done' }, { ...base, id: 's', status: 'stopped' }] });
+  const { runs } = openChat().snapshot();
+  assert.equal(runs.find(run => run.id === 'a').check, undefined);
+  assert.equal(runs.find(run => run.id === 'd').check.state, 'unchecked');
+  assert.deepEqual(runs.find(run => run.id === 's').check.reasons, ['No verify command ran on this run.']);
+  assert.equal(storage.get('squadChat.v1').runs[1].check, undefined);
+});

@@ -146,7 +146,9 @@ test('an MCP client leads Squad: it hands tasks to accounts, runs the steps, and
   // The fake worker reports tests: '', so nothing checked this run.
   assert.equal(last.run.check.state, 'unchecked');
   assert.ok(last.run.check.reasons.includes('Implement step 1 reported no tests.'));
-  assert.equal((await call('squad_status')).runs[0].check, undefined, 'the brief list leaves the check out');
+  const listed = (await call('squad_status')).runs[0];
+  assert.equal(listed.checkState, 'unchecked', 'the brief list carries the state only');
+  assert.equal(listed.check, undefined);
   // Merging past that is recorded once: the first call returns what was unchecked, the run then reads overridden.
   const unchecked = await chat.recordOverride(run.id, 'merge');
   assert.equal(unchecked.state, 'unchecked');
@@ -419,6 +421,47 @@ test('merge, push, and deploy ask the user every time, in the client or in VS Co
     { done: true, summary: 'Push done', links: ['https://gitlab.example/mr/1'] });
   assert.deepEqual(applied.at(-1), ['Push', { target: 'main', title: 'feat: ship' }]);
   assert.deepEqual(dialogs, ['Push xdev/squad/1?', 'Push xdev/squad/1?']);
+});
+
+test('a step that is skipped keeps no end time, and the guarded merge asks with the reasons first', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t, { window: { showWarningMessage: async () => { throw new Error('No VS Code dialog is expected.'); } } });
+  const { chat, accounts, profiles } = await squadWith();
+  const host = {
+    level: () => 'read', squadLevel: () => 'run', confirmIn: () => 'client',
+    confirm: async () => false, notify: (_request, settled) => new Promise(resolve => void settled.then(() => resolve(undefined)))
+  };
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
+  const { plan } = await call('squad_submit_plan', { request: 'Ship', summary: 'Two steps', tasks: [{ role: 'Review', brief: 'Look' }, { role: 'Tests', brief: 'Test' }] });
+  const { run } = await call('squad_approve_plan', { planId: plan.id, approver: 'human' });
+  await call('squad_run_step', { runId: run.id });
+  await chat.skipStep(run.id);
+  const saved = chat.run(run.id);
+  assert.equal(saved.steps[0].status, 'done');
+  assert.equal(typeof saved.steps[0].ended, 'number');
+  assert.equal(saved.steps[1].status, 'skipped');
+  assert.equal(saved.steps[1].ended, undefined, 'skipping is not work that changes files');
+
+  const { guardDelivery } = require('../dist/run-check.js');
+  const order = [];
+  const check = { state: 'unchecked', reasons: ['No verify command ran on this run.'] };
+  chat.delivery = {
+    merge: async () => guardDelivery({
+      title: 'Merge xdev/squad/1?', detail: 'Merge detail', label: 'Merge',
+      apply: async () => { order.push('apply'); return { summary: 'Merge done', links: [] }; }
+    }, check, 'merge', async () => { order.push('confirm'); }),
+    push: async () => { throw new Error('unused'); },
+    deploy: async () => 'Nothing to deploy yet.'
+  };
+  const first = await call('squad_merge', { runId: run.id });
+  assert.equal(first.needsConfirmation, true);
+  assert.match(first.title, /^This run is not checked\. /);
+  assert.match(first.detail, /Not checked:\n- No verify command ran on this run\./);
+  assert.deepEqual(order, []);
+  await call('confirm', { confirmId: first.confirmId, approve: false });
+  assert.deepEqual(order, [], 'no means neither the record nor the merge');
+  const second = await call('squad_merge', { runId: run.id });
+  assert.deepEqual(await call('confirm', { confirmId: second.confirmId, approve: true }), { summary: 'Merge done', links: [] });
+  assert.deepEqual(order, ['confirm', 'apply']);
 });
 
 test('teammates\' requests are listed, and answering one asks the user first', { timeout: 20_000 }, async t => {

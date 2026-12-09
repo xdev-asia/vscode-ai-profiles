@@ -9,6 +9,7 @@ import {
 } from './terminal-profiles';
 import { chat, providers } from './core';
 import { isRole, noteLimit, readTask, roles, SquadStore, type Role } from './squad';
+import { guardDelivery, runCheck as checkOf } from './run-check';
 import { approvalSettings, disposableRun, limitActions, poolModes, runName, settledAt, SquadChat, type DeliveryPlan, type RunRecord, type RunTree, type SquadDelivery, type SquadOptions, type SquadStorage, type WorkerHost, type SkillSyncResult, type SquadMcpServers } from './squad-chat';
 import { readClaudeQuota } from './account-usage';
 import { highestUse, type UsageStatus } from './usage-status';
@@ -2080,7 +2081,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     if (!trees.length) throw new Error('This run has no committed changes to merge.');
     const targets = await Promise.all(trees.map(async tree => ({ tree, into: (await git(['rev-parse', '--abbrev-ref', 'HEAD'], tree.repo)).trim() })));
     const multiple = trees.length > 1;
-    return {
+    return this.guarded(run, 'merge', {
       title: multiple ? `Merge ${trees[0].branch} in ${trees.length} repositories?` : `Merge ${trees[0].branch} into ${targets[0].into}?`,
       detail: `${targets.map(({ tree, into }) => `${multiple ? `${tree.target}: into ${into} · ` : ''}${tree.files ?? 0} changed files`).join('\n')}\nNothing is pushed. Commit or stash local changes first.${multiple ? '' : `\n\n${trees[0].stat ?? ''}`}`,
       label: 'Merge',
@@ -2100,7 +2101,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
         }
         return { summary: `Merged ${trees[0].branch}${multiple ? ` in ${merged.join(', ')}` : ` into ${merged[0]}`}. Remove the run when you no longer need its worktree.`, links: [] };
       }
-    };
+    });
   }
 
   /**
@@ -2155,7 +2156,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     const multiple = plans.length > 1;
     const ahead = await Promise.all(plans.map(plan => this.worktrees.ahead(plan.tree, plan.remote.name, plan.target)));
     const lines = plans.map((plan, index) => `${multiple ? `${plan.tree.target}: ` : ''}${plan.tree.branch} → ${plan.remote.name} (${plan.remote.url}) · into ${plan.target}${ahead[index] !== undefined ? ` · ${ahead[index]} commit${ahead[index] === 1 ? '' : 's'} not on ${plan.target}` : ''}`);
-    return {
+    return this.guarded(run, 'push', {
       title: `Push ${plans[0].tree.branch}${multiple ? ` in ${plans.length} repositories` : ''}?`,
       detail: `${lines.join('\n')}\nTitle: ${title}\n${mergeRequests ? `GitLab opens a merge request into ${differ ? 'each repository\'s target' : plans[0].target} (or updates the open one).` : 'The remote may print a link to open a pull request.'} Teammates can see the branch once it is pushed.`,
       label: mergeRequests ? 'Push and open merge request' : 'Push',
@@ -2167,7 +2168,16 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
         const links = this.teamChat.run(run.id)?.trees?.flatMap(tree => tree.pushed?.url ? [tree.pushed.url] : []) ?? [];
         return { summary: `Pushed ${plans[0].tree.branch}.`, links };
       }
-    };
+    });
+  }
+
+  /** Warns on a run that is not checked, and records the person's yes when they merge or push it anyway. */
+  private guarded(run: RunRecord, action: 'merge' | 'push', plan: DeliveryPlan): DeliveryPlan {
+    return guardDelivery(plan, checkOf(run), action, async check => {
+      await this.teamChat.recordOverride(run.id, action);
+      // The yes comes from the VS Code dialog or from an MCP client's xdev_confirm; either way a person gave it.
+      void this.audit?.record('user', action === 'merge' ? 'squad_merge_unchecked' : 'squad_push_unchecked', true, { runId: run.id, state: check.state, reasons: check.reasons });
+    });
   }
 
   /**
