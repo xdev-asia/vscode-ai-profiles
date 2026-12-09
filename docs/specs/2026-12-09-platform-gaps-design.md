@@ -1,6 +1,6 @@
 # Platform gaps design
 
-Status: draft for the reviewer. It changes no code. It says where xDev AI stands on 2026-12-09, what a complete platform of this kind has, and the order to close the gaps.
+Status: the reviewer answered the open questions on 2026-12-09 (see Decisions). It changes no code; each item gets its own plan. It says where xDev AI stands on 2026-12-09, what a complete platform of this kind has, and the order to close the gaps.
 
 How to read it:
 
@@ -100,9 +100,9 @@ One rule first: **`docs/sdlc-roadmap.md` is the list.** A request that is not on
 
 **S1. "Done" means checked.** A run gets a check state next to its status: `unchecked`, `passed`, `failed`, `overridden`.
 - A step report that says tests were not run (the `tests` field is empty or says so) leaves the run `unchecked`.
-- **Merge** and **Push** of an `unchecked` or `failed` run ask for an override with a reason, written to the audit log, as the workflow's Verify stage does today. `xdev_squad_merge` and `xdev_squad_push` return the same question.
+- **Merge** and **Push** of an `unchecked` or `failed` run show a warning that names what was not checked, and go on when the person confirms (decision 3: warn, do not block). The warning and the confirmation are written to the audit log. `xdev_squad_merge` and `xdev_squad_push` return the same warning in their confirmation.
 - The board, Overview, and operations web show the state. Files: `src/squad-chat.ts` (`RunRecord`, finish, merge), `src/sdlc-check.ts`, `src/kanban.ts`, `src/overview.ts`.
-- Done when: a run whose Tests step reports "not run" cannot be merged without an override, in a unit test and in the main e2e suite.
+- Done when: merging a run whose Tests step reports "not run" shows the warning and records it, in a unit test and in the main e2e suite.
 
 **S2. Workers get the services their tests need.** New setting `xdevAi.squad.services`, per repository: a start command, a ready check, a stop command, and the variables workers get (for example a database URL with the run id in the name).
 - Started before the first step of a run, stopped when the run finishes or is removed. Runs through the existing `check()` with the allowed-command rules. Nothing in an untrusted workspace.
@@ -124,6 +124,8 @@ One rule first: **`docs/sdlc-roadmap.md` is the list.** A request that is not on
 
 **S6. Find the two open defects:** the broken worker shell on Windows, and the `xdevAi.observe.url` error.
 
+**S7. The rest of several folders in one workspace:** **Set up for this folder** on the MCP tab asks for the folder, and CodeGraph is used per folder.
+
 ### Phase U: One place to look
 
 **U1. Overview becomes the home.** One list ordered by attention: needs an answer, needs review, failed, working, done. The Squad view's title shows the count as a badge. The board, the Squad tab, and the operations web link into it instead of repeating it.
@@ -134,30 +136,66 @@ One rule first: **`docs/sdlc-roadmap.md` is the list.** A request that is not on
 
 **U4. First run.** A walkthrough (`contributes.walkthroughs`) of four steps: add an account, check the setup (S3), set up the folder, run a sample task. Presets already exist for MCP; add one for Squad so a new project needs no setting by hand.
 
-**U5. One language per surface.** The extension is in English and the operations web in Vietnamese. Pick one per surface or add a language switch.
+**U5. English everywhere.** The extension is in English and the operations web in Vietnamese; the operations web moves to English (decision 8).
+
+**U6. A UI change is shown.** A worker that changes a screen adds a screenshot to its step, shown in the review [9][12][31].
+
+### Phase T: Team data and administration
+
+The rule stays as it is today: **each machine holds the working copy, the server keeps the team in step.** A machine works without the server; a server that lost its data is filled again from the machines.
+
+What exists (`server/`, grade B: unit tests, no deployment checked):
+
+| Data | Where the main copy is | How it reaches teammates |
+| --- | --- | --- |
+| Code, docs that change with the code, specs (`docs/specs/`) | The git repository | git |
+| Skills, Squad memory notes, shared artifacts | Each machine (VS Code storage) | Two ways through the server, about once a minute (`xdevAi.observe.library`) |
+| Conventions and references for several projects | The server, on the shelf of the workspace, with versions | Down to every machine of the workspace |
+| Approved result of each SDLC stage, the report | The machine that ran it | One way up, kept on the server (`xdevAi.observe.documents`) |
+| Runs, steps, cost, audit actions | The machine that ran them | One way up; 24 to 36 months on the server |
+| The Squad board shared with teammates | A branch of the repository | git |
+| Settings: allowed commands, verify commands, role models, approvals | Each machine's VS Code settings | Not shared, except what is in a committed `.vscode/settings.json` |
+
+The server is one Node.js process with its data in files, one replica, password sign-in, four roles per workspace (Admin, Lead, Member, Viewer). It runs with `node server/ops-server.cjs` or on Kubernetes with `kubectl apply -k server`. On 2026-12-09 this workspace was not connected to any server (`xdevAi.observe.enabled` is off).
+
+What is missing:
+
+- **T1. Every workspace folder is a project.** Only the first folder is sent today. Each folder with a repository connects as its own project, with one consent for the workspace.
+- **T2. No silent loss.** For a note or an artifact the machine that syncs later wins, and the earlier text is gone. The server keeps the earlier versions, and a change on both sides is kept as a copy, as skills already are.
+- **T3. Team settings from the server.** An Admin or a Lead sets, per project: allowed commands, verify commands, services (S2), models and efforts per role, and policies (reviewer is not the implementer, a cost cap per run). Machines receive them with the library sync. A machine may tighten them and may not loosen them. Today every member configures the same thing by hand, and two machines can run the same plan under different rules.
+- **T4. Specs and the roadmap on the site.** Read from the repository at each sync and shown next to the runs they belong to. They are edited only in git. Members, Leads, and Admins read them; a Viewer does not.
+- **T5. Sign-in with the company's identity provider (OIDC)**, and a record of who read a document. Built first in this phase (decision 10).
+- **T6. Backup and restore** as one command, and a check that warns when the data folder was not backed up.
+- Done when, for each: `test/ops-server.test.cjs` and `test/observe-command.test.cjs` cover it against a real server, and two machines in the test end with the same library and the same team settings.
 
 ### Then the roadmap as written
 
-- **Phase 3, CI and merge gates**, with one addition: on a CI failure, the failed job's log becomes an Implement step [3][14].
+- **Phase 3, CI and merge gates**, with two additions: on a CI failure, the failed job's log becomes an Implement step [3][14]; and a task can start on a schedule or from an issue label or a chat message [1][12][23].
 - **Phase 4, workflows and policy**, with two policies first: reviewer is not the implementer; a cost cap per run.
 - **Phase 5, metrics**: lead time, cost per merged run, first-pass check rate, override count; then DORA's five [57].
-
-### Later, only on request
-
-Screenshots of UI changes, schedules and chat triggers, SSO for the operations web, the rest of multi-root (MCP tab, operations web, CodeGraph per folder).
 
 ## Acceptance checks
 
 This spec is accepted when the reviewer has answered the open questions and `docs/sdlc-roadmap.md` holds Phase S and Phase U. Each item above then gets its own plan with the "Done when" line as its check; `npm test` and the six e2e suites stay green after every one.
 
+## Decisions (reviewer, 2026-12-09)
+
+1. Order: S, then T, then U, then Phase 3.
+2. The server is tried on the reviewer's machine first; a deployment for the team is planned after that.
+3. S1: an unchecked run is merged or pushed after a warning, not blocked.
+4. S2: services start with a command the project declares; xDev AI does not manage containers.
+5. T3: a machine may tighten the team's settings and may not loosen them.
+6. S5: the three large files are split in Phase S, not only when touched.
+7. T4: Members and above read specs on the site.
+8. U5: every surface is in English.
+9. Needed soon, so moved into the phases: screenshots of UI changes (U6), schedules and chat triggers (Phase 3), the rest of several folders (S7).
+10. Sign-in with the identity provider (T5) is built first in Phase T.
+11. Phase S is built through Squad, after the development build is installed and this repository has its own allowed commands.
+
 ## Open questions
 
-1. Is the order right: S (trust in "done") before U (one place to look) before Phase 3?
-2. S1: block the merge of an unchecked run, or only warn?
-3. S2: is a start command enough, or do you want xDev AI to manage containers itself?
-4. S5: split the large files now, or only when a file is touched?
-5. U5: which language for the operations web?
-6. Which of "Later" do you need soon?
+1. Who is the Admin of the team's server, and where does it run after the trial?
+2. S5: the order of the splits, and whether each waits for a quiet week on that file.
 
 ## Sources
 

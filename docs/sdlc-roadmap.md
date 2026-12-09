@@ -24,26 +24,39 @@ Tests: `test/sdlc-workflow.test.cjs`, `e2e/suite-sdlc.cjs` (`node e2e/run.cjs sd
 - Code: `src/sdlc-issues.ts`. Tests: `test/sdlc-issues.test.cjs`, and the fake `gh` in `e2e/suite-sdlc.cjs`.
 - Next: Jira (REST with an API token in SecretStorage, with transitions instead of closing references).
 
-## Phase S: Stabilize (proposed 2026-12-09, waits for the reviewer)
+## Phase S: Stabilize (approved 2026-12-09, next)
 
 Before anything new. Spec: `docs/specs/2026-12-09-platform-gaps-design.md`.
 
-- S1: a run has a check state; an unchecked or failed run is merged or pushed only with an override.
+- S1: a run has a check state; merging or pushing an unchecked or failed run warns first and records the confirmation.
 - S2: workers get the services their tests need (`xdevAi.squad.services`).
 - S3: the setup is checked before a plan is approved: dropped commands, a broken worker shell, no verify command, Review on Implement's account.
 - S4: verify and allowed commands per repository in a workspace with several folders.
 - S5: split `squad-chat.ts`, `squad-view.ts`, and `mcp.ts` with no behaviour change.
 - S6: find the broken worker shell on Windows and the `xdevAi.observe.url` error.
+- S7: the rest of several folders in one workspace: MCP setup per folder, CodeGraph per folder.
 
 Done on 2026-12-09, outside the roadmap: several folders in one workspace, and continuing a Remote SDLC Review after a restart (`docs/specs/2026-12-09-multi-root-design.md`).
 
-## Phase U: One place to look (proposed 2026-12-09)
+## Phase T: Team data and administration (approved 2026-12-09, after S)
+
+Each machine holds the working copy; the operations server (`server/`) keeps the team in step.
+
+- T1: every workspace folder is a project on the server.
+- T2: earlier versions of notes and artifacts are kept; a change on both sides is kept as a copy.
+- T3: team settings and policies set on the server and received by every machine, which may tighten and not loosen them.
+- T4: specs and the roadmap shown on the site, read from the repository.
+- T5: sign-in with the company's identity provider, and a record of reads. First in this phase.
+- T6: backup and restore.
+
+## Phase U: One place to look (approved 2026-12-09, after T)
 
 - U1: Overview is the home, ordered by attention, with a badge on the Squad view.
 - U2: comments on diff lines, sent to Implement as one batch.
 - U3: an OS notification when a step is blocked and VS Code is not focused.
 - U4: a first-run walkthrough and **xDev AI: Check Setup**.
-- U5: one language per surface.
+- U5: English on every surface, the operations web included.
+- U6: a worker that changes a screen adds a screenshot to its step.
 
 A request that is not on this page gets a line here, approved by the reviewer, before its spec.
 
@@ -52,6 +65,7 @@ A request that is not on this page gets a line here, approved by the reviewer, b
 - After Push & MR, follow the pipeline (`gh pr checks`, GitLab pipelines API). Show the status in Verify and Release.
 - A Release gate: block **Approve** until CI is green (`xdevAi.sdlc.requireCi`).
 - On a CI failure, feed the failed job log into **Request changes** as an Implement step.
+- Start a task on a schedule, or from an issue label or a chat message.
 - Bump the version at Release (`xdevAi.sdlc.versionFile`: `package.json`, `pyproject.toml`, `*.csproj`), then tag.
 
 ## Phase 4: Several workflows, templates, policy
