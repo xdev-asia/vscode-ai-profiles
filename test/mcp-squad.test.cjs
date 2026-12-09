@@ -143,6 +143,19 @@ test('an MCP client leads Squad: it hands tasks to accounts, runs the steps, and
   assert.equal(last.run.status, 'done');
   assert.equal(last.run.repositories[0].commit, 'c0ffee');
   assert.equal(worktrees.committed.length, 1);
+  // The fake worker reports tests: '', so nothing checked this run.
+  assert.equal(last.run.check.state, 'unchecked');
+  assert.ok(last.run.check.reasons.includes('Implement step 1 reported no tests.'));
+  assert.equal((await call('squad_status')).runs[0].check, undefined, 'the brief list leaves the check out');
+  // Merging past that is recorded once: the first call returns what was unchecked, the run then reads overridden.
+  const unchecked = await chat.recordOverride(run.id, 'merge');
+  assert.equal(unchecked.state, 'unchecked');
+  assert.deepEqual(unchecked.reasons, last.run.check.reasons);
+  const overridden = (await call('squad_run', { runId: run.id })).check;
+  assert.equal(overridden.state, 'overridden');
+  assert.deepEqual(overridden.reasons, unchecked.reasons);
+  assert.equal(await chat.recordOverride(run.id, 'push'), undefined);
+  assert.equal(await chat.recordOverride('missing', 'merge'), undefined);
 
   // Feedback goes back to the account that implemented the change, since Implement has no seat.
   const reopened = await call('squad_request_changes', { runId: run.id, text: 'Return 204 instead of 200' });

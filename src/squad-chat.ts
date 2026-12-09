@@ -9,6 +9,7 @@ import { isRole, roles, SquadStore, type Role } from './squad';
 import { SquadCustomizations, type Skill } from './squad-customizations';
 import { taskSkillRule, taskSkills } from './default-skills';
 import type { SquadArtifacts } from './squad-artifacts';
+import { runCheck, type RunCheck } from './run-check';
 import { SquadMemory } from './squad-memory';
 import { sessionFolder } from './squad-storage';
 import { readCodexTranscript, readTranscript, type TranscriptItem } from './squad-transcript';
@@ -167,6 +168,10 @@ export interface RunStep extends Job {
   resolves?: string;
   /** The commit message an Implement worker wrote for its change, without trailers. */
   commitMessage?: string;
+  /** What the worker reported about the tests it ran, as it wrote it; empty when it ran none. */
+  tests?: string;
+  /** When the step last became done, failed, or skipped, in milliseconds since the epoch. */
+  ended?: number;
 }
 
 /** One repository's worktree in a run. */
@@ -224,6 +229,8 @@ export interface RunRecord {
   sessions: RunSession[];
   /** The last time xdev_squad_verify ran the quality-gate commands in the run's worktrees. */
   verify?: { time: number; running?: boolean; checks: VerifyCheck[] };
+  /** The person merged or pushed the run while it was unchecked or failed; a verify that finishes later replaces this. */
+  override?: { time: number; action: 'merge' | 'push'; state: 'unchecked' | 'failed'; reasons: string[] };
 }
 
 /** A finished run, kept after the run itself is removed so the panel can show trends. */
@@ -1881,7 +1888,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
           if (!conflicts.length) {
             const whole = await this.wholeMerged(record, step.resolves);
             await this.updateRun(id, (saved, state) => {
-              Object.assign(saved.steps[index], { status: 'done', summary: 'Merged without conflicts; no worker was needed.', question: undefined, answer: undefined, ms: elapsed(saved.steps[index]) });
+              Object.assign(saved.steps[index], { status: 'done', summary: 'Merged without conflicts; no worker was needed.', question: undefined, answer: undefined, ms: elapsed(saved.steps[index]), ended: Date.now() });
               this.recordResolved(saved, state, index, [], whole);
               state.entries.push({ author: 'Squad', run: id, text: `Merged “${part.title}” without conflicts.` });
             }, run);
@@ -2043,6 +2050,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
           Object.assign(current, {
             question: result.question, answer: undefined,
             status: result.status, summary: result.summary, files: result.filesChanged, ms: elapsed(current),
+            tests: result.tests, ended: Date.now(),
             ...(step.role === 'Implement' && result.commitMessage ? { commitMessage: result.commitMessage } : {}),
             costUsd: (current.costUsd ?? 0) + result.costUsd, problems: (current.problems ?? 0) + problems,
             ...(tokens ? { tokens: (current.tokens ?? 0) + tokens } : {})
@@ -2072,7 +2080,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       ], { signal: run.signal });
       run.signal.throwIfAborted();
       await this.updateRun(id, (saved, state) => {
-        Object.assign(saved.steps[index], { status: 'done', summary: shorten(answer, 8_000), ms: elapsed(saved.steps[index]) });
+        Object.assign(saved.steps[index], { status: 'done', summary: shorten(answer, 8_000), ms: elapsed(saved.steps[index]), ended: Date.now() });
         state.entries.push({ ...this.reply(step.role, agent, answer), run: id });
       }, run);
       return 'done';
@@ -2084,7 +2092,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       const detail = `${run.signal.aborted ? 'Step stopped.' : error instanceof Error ? error.message : 'The step failed.'}${trouble}${back}`;
       // The reason replaces the summary of an earlier attempt, which no longer describes the step.
       await this.updateRun(id, saved => {
-        Object.assign(saved.steps[index], { status: 'failed', summary: shorten(detail, 600), ms: elapsed(saved.steps[index]) }, moved ? { ...planned, tookOver: undefined } : {});
+        Object.assign(saved.steps[index], { status: 'failed', summary: shorten(detail, 600), ms: elapsed(saved.steps[index]), ended: Date.now() }, moved ? { ...planned, tookOver: undefined } : {});
       }).catch(() => undefined);
       throw new Error(`${step.role}: ${detail}`, { cause: error });
     }
@@ -2190,7 +2198,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     if (step.status !== 'terminal') throw new Error('Mark a step done only after continuing it in a terminal.');
     const summary = typeof summaryInput === 'string' && summaryInput.trim() ? summaryInput.trim().slice(0, 2_000) : 'Done in the terminal.';
     await this.updateRun(record.id, (saved, state) => {
-      Object.assign(saved.steps[index], { status: 'done', summary });
+      Object.assign(saved.steps[index], { status: 'done', summary, ended: Date.now() });
       state.entries.push({ author: step.role, run: record.id, profile: `${step.profile} · terminal`, text: summary });
     });
     await this.afterStep(record.id);
@@ -2201,6 +2209,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     const { record, index, step } = this.activeRun(id);
     await this.updateRun(record.id, (saved, state) => {
       saved.steps[index].status = 'skipped';
+      saved.steps[index].ended = Date.now();
       state.entries.push({ author: 'Squad', run: record.id, text: `Skipped ${step.role}.` });
     });
     await this.afterStep(record.id);
@@ -2246,7 +2255,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     }
     await this.updateRun(id, (saved, state) => {
       const remaining = saved.steps.some(step => step.status !== 'done' && step.status !== 'skipped');
-      for (const step of saved.steps) if (step.status !== 'done') step.status = 'skipped';
+      for (const step of saved.steps) if (step.status !== 'done' && step.status !== 'skipped') Object.assign(step, { status: 'skipped', ended: Date.now() });
       for (const tree of saved.trees ?? []) {
         const changes = results.get(tree.target);
         if (changes) Object.assign(tree, { commit: changes.commit, stat: changes.stat, files: changes.files });
@@ -2406,6 +2415,18 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       tree.merged = Date.now();
       state.entries.push({ author: 'Squad', run: id, text: `Merged ${tree.branch}${(saved.trees?.length ?? 0) > 1 ? ` (${repoName(repo)})` : ''} into ${into} locally.` });
     });
+  }
+
+  /** Records that a merge or push goes ahead on a run that is unchecked or failed; returns the check from before, or undefined when nothing needed overriding. */
+  async recordOverride(id: unknown, action: 'merge' | 'push'): Promise<RunCheck | undefined> {
+    const record = this.run(id);
+    if (!record) return undefined;
+    const check = runCheck(record);
+    if (check.state !== 'unchecked' && check.state !== 'failed') return undefined;
+    await this.updateRun(record.id, saved => {
+      saved.override = { time: Date.now(), action, state: check.state as 'unchecked' | 'failed', reasons: check.reasons };
+    });
+    return check;
   }
 
   async removeRun(id: unknown): Promise<void> {
