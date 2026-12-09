@@ -479,6 +479,39 @@ test('a repository of another workspace folder gets its worktree from that folde
   assert.match(runs[1].system, /root of the repository "tools"/);
 });
 
+test('with a knowledge repository, Lead and each worker may read it and are told where to start; without one, neither', async t => {
+  const kb = await mkdtemp(join(tmpdir(), 'xdev-knowledge-folder-'));
+  t.after(() => rm(kb, { recursive: true, force: true }));
+  const context = `Team knowledge (read-only): ${kb}\nStart with AGENTS.md. It holds 3 documents.\nRead what the task needs. Change nothing there.`;
+  const answers = request => request.mode === 'plan'
+    ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Follow the commit convention' }] })
+    : report({ status: 'done', summary: 'ok', files_changed: [], tests: '', memory: [] });
+  let chosen = { root: kb, context };
+  const { open, runs } = await setup(t, answers, { knowledge: async () => chosen });
+  const chat = open();
+  await chat.send('Do it');
+  await settle(chat);
+  assert.ok(runs[0].readDirs.includes(kb), 'Lead may read the knowledge repository');
+  assert.ok(runs[0].system.endsWith(context), 'Lead is told where the knowledge is');
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  await (await chat.runStep(chat.snapshot().runs[0].id)).finished;
+  assert.equal(runs[1].role, 'Implement');
+  assert.ok(runs[1].readDirs.includes(kb), 'the worker may read it too');
+  assert.ok(runs[1].system.endsWith(context));
+  assert.ok(!runs[1].prompt.includes('Team knowledge'), 'the section is not repeated in the task');
+
+  // The repository is no longer chosen, or reading it failed: the worker runs without it.
+  for (const next of [undefined, 'fails']) {
+    chosen = next;
+    const plain = await setup(t, answers, { knowledge: async () => { if (chosen === 'fails') throw new Error('git is missing'); return chosen; } });
+    const other = plain.open();
+    await other.send('Do it');
+    await settle(other);
+    assert.ok(!(plain.runs[0].readDirs ?? []).includes(kb));
+    assert.ok(!plain.runs[0].system.includes('Team knowledge'));
+  }
+});
+
 test('a repository that left the workspace stops the approval before any worktree', async t => {
   const { open, worktrees } = await setup(t, request => request.mode === 'plan'
     ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do it', repo: 'tools' }] })

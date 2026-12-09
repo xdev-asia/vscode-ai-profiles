@@ -150,6 +150,15 @@ Where a document belongs:
 
 Skills and notes that come down are given to that member's agents as instructions. A machine with a token can read and change the library of every project of its workspace whose id it knows, and reads what the workspace shares, so give tokens only to people who may instruct the team's agents, and revoke the token of a machine you no longer trust. Do not put passwords or keys in the library.
 
+### The knowledge repository
+
+A workspace can have one knowledge repository: the git repository where the team keeps its shared documents. A machine whose user chose it (**xDev AI: Choose Knowledge Repository**) and that shares the library sends a list of its documents with each library sync: for each document its path, its first heading, its size, the id of its content in git, and the commit and date of its last change; and for the repository its `origin` address without sign-in data, the branch, the commit, and the ids of its newest 200 commits. No document content is sent, and the server never reads the repository itself.
+
+- The server keeps one list per workspace: the one of the newest commit. A list from a clone that is behind does not replace it; the page shows that machine as behind.
+- **Thư viện** shows the list by top folder, with a link to each file on GitHub or GitLab at that commit. Members, Leads and Admins see it; a Viewer does not.
+- An Admin or a Lead removes the list with **Bỏ danh mục**. The repository is not touched, and a machine that still has it chosen sends the list again.
+- A path that points outside the repository, and a remote address that carries a user name or a password, are dropped.
+
 ## What the server keeps
 
 Everything is in the data folder. Back it up as files; stop the server or copy `store.json` and `users.json` together.

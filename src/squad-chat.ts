@@ -413,6 +413,8 @@ export interface WorkerHost {
   repositoryPath?(repo: string): string | undefined;
   /** The workspace folders besides folder(). Lead reads them to write briefs for their repositories; workers do not. */
   otherFolders?(): readonly string[];
+  /** The team's knowledge repository, when one is chosen: its folder, which Lead and every worker may read, and the section that tells them so. */
+  knowledge?(): Promise<{ root: string; context: string } | undefined>;
   /** A CodeGraph excerpt relevant to the request, or undefined when unavailable. */
   codeContext?(request: string, signal: AbortSignal): Promise<string | undefined>;
   /** The folder holding a CodeGraph index workers may query, if enabled. */
@@ -802,6 +804,8 @@ export class SquadChat {
   teamRequests?: SquadTeamRequests;
   notion?: SquadNotion;
   observe?: SquadObserve;
+  /** The team's knowledge repository of this window: what is chosen, and whether its clone is behind. It reads no document. */
+  knowledge?: { status(): Promise<Record<string, unknown>> };
   specKit?: SquadSpecKit;
 
   constructor(
@@ -2988,9 +2992,12 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
     // Claude Code reads only its working directory. For Codex the list is what keeps it out of the other accounts.
     if (!listed && request.profile.provider === 'codex') throw new Error('The accounts could not be listed, so a Codex worker cannot be kept out of their folders. Try again.');
     const accounts = (listed ?? []).map(profile => profile.configDir).filter(Boolean);
-    const dirs = [...new Set([...readDirs, ...(this.artifacts ? [this.artifacts.dir] : [])])]
+    // The team's documents: every worker may read them, and is told where they are and where to start.
+    const knowledge = await this.host!.knowledge?.().catch(() => undefined);
+    const dirs = [...new Set([...readDirs, ...(knowledge ? [knowledge.root] : []), ...(this.artifacts ? [this.artifacts.dir] : [])])]
       .filter(dir => dir && dir !== request.cwd && existsSync(dir));
-    return this.host!.run({ ...request, ...(dirs.length ? { readDirs: dirs } : {}), ...(accounts.length ? { accounts } : {}) });
+    const system = knowledge && existsSync(knowledge.root) ? `${request.system}\n\n${knowledge.context}` : request.system;
+    return this.host!.run({ ...request, system, ...(dirs.length ? { readDirs: dirs } : {}), ...(accounts.length ? { accounts } : {}) });
   }
 
   private track(run: ActiveRun, role: Role, profile: string): (activity: WorkerActivity) => void {

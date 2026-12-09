@@ -394,6 +394,32 @@ const VIEWS = {
       el('button', { class: `btn small nw ${isCommon(item) ? 'danger' : ''}`, type: 'button', text: isCommon(item) ? 'Bỏ' : twin(item, kind) ? 'Cập nhật bản chung' : 'Dùng chung', title: isCommon(item) ? 'Bỏ khỏi thư viện dùng chung của workspace' : 'Đưa lên thư viện dùng chung của workspace',
         onclick: event => { event.stopPropagation(); void share(isCommon(item) ? { remove: { kind, key } } : { add: { project: item.p, kind, key } }, isCommon(item) && `Bỏ “${kind === 'note' ? item.text.slice(0, 60) : key}” khỏi thư viện dùng chung? Máy của mọi dự án sẽ thôi nhận mục này.`); } }));
     const more = LIB.canShare ? [['', true]] : [];
+    // Kho tri thức của workspace: danh mục đọc từ git, chỉ đường dẫn và tiêu đề. Tài liệu chỉ sửa trong git.
+    const know = LIB.knowledge, knowCard = [];
+    if (know) {
+      const host = know.remote ? new URL(know.remote).hostname : '', blob = /(^|\.)github\.com$/.test(host) ? 'blob' : /gitlab/.test(host) ? '-/blob' : '';
+      const link = path => blob ? `${know.remote}/${blob}/${know.head}/${path.split('/').map(encodeURIComponent).join('/')}` : undefined;
+      const folders = new Map();
+      for (const doc of know.entries) {
+        const top = doc.path.includes('/') ? doc.path.slice(0, doc.path.indexOf('/')) : '';
+        folders.set(top, [...(folders.get(top) ?? []), doc]);
+      }
+      const row = doc => ({ cells: [two(doc.title, doc.path), doc.date ? el('span', { class: 'nw', text: ago(mins(Date.parse(doc.date))) }) : '–', el('span', { class: 'nw', text: bytes(doc.size) }),
+        link(doc.path) ? el('a', { class: 'nw', href: link(doc.path), target: '_blank', rel: 'noopener noreferrer', text: 'Mở trên git' }) : el('code', { text: doc.commit ?? '' })] });
+      const current = know.machines.filter(machine => machine.state === 'current').length;
+      knowCard.push(card('', `Tri thức · ${know.total} tài liệu`,
+        el('span', { class: 'acts' }, el('span', { class: 'sub nw', text: `${know.branch ? know.branch + ' · ' : ''}${know.head.slice(0, 8)} · ${know.by} · ${ago(mins(know.updated))}` }),
+          know.remote && el('a', { class: 'btn small', href: know.remote, target: '_blank', rel: 'noopener noreferrer', text: 'Mở kho' }),
+          LIB.canShare && el('button', { class: 'btn small danger', type: 'button', id: 'knowledge-forget', text: 'Bỏ danh mục', title: 'Bỏ danh mục khỏi trang này. Kho git không đổi; máy nào còn chọn kho sẽ gửi lại.',
+            onclick: async () => { if (!confirm('Bỏ danh mục tri thức khỏi trang này? Kho git không đổi.')) return; try { await api('/api/library/knowledge/forget', {}); await loadLibrary(true); } catch (error) { alert(error.message); } } })),
+        el('p', { class: 'note', id: 'knowledge-note', text: `Lead và mọi worker đọc kho này khi làm task${know.entry ? `, bắt đầu từ ${know.entry}` : ''}. Trang này chỉ giữ đường dẫn và tiêu đề; nội dung nằm trong git và chỉ sửa ở đó.`
+          + (know.total > know.entries.length ? ` Đang hiện ${know.entries.length} trên ${know.total} tài liệu.` : '') }),
+        el('p', { class: 'sub', id: 'knowledge-machines', style: 'font-size:12px;margin:8px 0', text: `Máy: ${know.machines.map(machine => `${machine.label} ở ${machine.head.slice(0, 8)}${machine.state === 'current' ? '' : machine.state === 'behind' ? ' (cũ hơn)' : ' (nhánh khác)'}`).join(' · ')}`
+          + (current < know.machines.length ? `. ${know.machines.length - current} máy chưa ở commit mới nhất.` : '') }),
+        [...folders].sort((a, b) => b[1].length - a[1].length).map(([folder, docs]) => el('details', { class: 'fold' },
+          el('summary', {}, el('span', { class: 't', text: folder ? `${folder}/` : 'Thư mục gốc' }), el('span', { class: 'sub', text: ` ${docs.length} tài liệu` })),
+          table([['Tài liệu'], ['Sửa lần cuối', true], ['Cỡ', true], ['', true]], docs.map(row))))));
+    }
     return [
       el('p', { class: 'banner', text: `Máy nào bật xdevAi.observe.library sẽ gửi skills, bộ nhớ Squad và tài liệu dự án lên đây, và tự nhận phần của đồng đội về. Mục gắn “Cả workspace” là của chung ${common?.name ?? 'workspace'}: máy của mọi dự án đều nhận.${LIB.canShare ? '' : ' Admin và Lead quản lý phần dùng chung.'}` }),
       card('c7', `Skills · ${skills.length}`, el('span', { class: 'sub', text: 'Worker và Lead nhận khi skill đang bật' }), table([['Skill'], ['Thuộc'], ['Cỡ', true], ['Cập nhật', true], ...more],
@@ -405,7 +431,8 @@ const VIEWS = {
         table([['Tài liệu'], ['Thuộc'], ['Loại'], ['Bản', true], ['Cỡ', true], ['Cập nhật', true], ...more],
           docs.map(doc => ({ cells: [two(doc.name, doc.description || 'Chưa có mô tả'), from(doc), el('span', { class: 'tag', text: doc.kind }), `v${doc.version}`, `${compact(doc.size)} ký tự`, by(doc), ...(LIB.canShare ? [act(doc, 'artifact', doc.name)] : [])],
             open: S.me.details ? () => openRemote(doc.name, `Tài liệu · ${fromText(doc)} · ${by(doc)}`, `/api/artifact?project=${doc.p}&name=${encodeURIComponent(doc.name)}`, data => data.artifact.content) : undefined })),
-          'Chưa có tài liệu nào. Tài liệu phân tích, thiết kế, quy ước dùng cho mọi dự án thì thêm ở đây; tài liệu của một dự án thì lưu thành artifact trong VS Code.'))
+          'Chưa có tài liệu nào. Tài liệu phân tích, thiết kế, quy ước dùng cho mọi dự án thì thêm ở đây; tài liệu của một dự án thì lưu thành artifact trong VS Code.')),
+      ...knowCard
     ];
   }],
   archive: ['Lưu trữ', () => {

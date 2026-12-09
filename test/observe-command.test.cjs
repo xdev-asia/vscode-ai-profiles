@@ -136,7 +136,7 @@ async function site(t) {
       async () => ({
         accounts: [{ name: 'Max', provider: 'Claude Code', plan: 'max', state: 'ok', windows: [{ label: '5h', usedPercent: 10 }] }],
         runs: squad.runs.map(item => ({ id: item.id, title: item.prompt, state: squad.busyRuns.includes(item.id) ? 'working' : 'waiting' }))
-      }));
+      }), async () => self.knowledge);
     return self;
   };
   return { base, page, machine, ops };
@@ -423,4 +423,55 @@ test('what the workspace shares comes down on a machine of any project, and the 
   assert.equal((await page('/api/library/shared', { remove: { kind: 'artifact', key: 'Conventions' } })).ok, true);
   assert.equal((await sync()).removed, 1);
   assert.deepEqual((await a.squad.artifacts.list()).map(item => item.name), []);
+});
+
+test('the list of the knowledge repository goes up with the library; the newer commit is kept and an older clone is told', { timeout: 60_000 }, async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { page, machine } = await site(t);
+  const a = await machine('linh'), b = await machine('khoa');
+  const older = 'a'.repeat(40), newer = 'b'.repeat(40);
+  const index = (head, recent, titles) => ({ index: {
+    remote: 'https://gitlab.example.com/team/kb', branch: 'main', head, headDate: head === newer ? '2026-12-09T10:00:00+07:00' : '2026-12-01T10:00:00+07:00', recent, entry: 'AGENTS.md', total: titles.length,
+    entries: titles.map((title, at) => ({ path: at ? `handbook/doc-${at}.md` : 'AGENTS.md', title, size: 10 + at, hash: `${at}abcdef0`, commit: head.slice(0, 12), date: '2026-12-01T10:00:00+07:00' }))
+  } });
+  for (const each of [a, b]) await each.squad.memory.add([`Note of ${each.name}`], 'You');
+
+  // Without a knowledge repository nothing is sent and the status says nothing about one.
+  await a.connect();
+  assert.equal((await a.as(() => a.squad.observe.status())).knowledge, undefined);
+  assert.equal((await page('/api/library')).knowledge, undefined);
+
+  // Linh's clone is at the newer commit.
+  a.knowledge = index(newer, [newer, older], ['Rules', 'Git']);
+  const sync = who => who.as(() => who.squad.observe.syncLibrary());
+  await sync(a);
+  const first = (await a.as(() => a.squad.observe.status())).knowledge;
+  assert.deepEqual([first.head, first.documents, first.state], [newer, 2, 'The web shows this list.']);
+  let shown = (await page('/api/library')).knowledge;
+  assert.deepEqual([shown.head, shown.entries.map(item => item.title), shown.entry, shown.remote, shown.by], [newer, ['Rules', 'Git'], 'AGENTS.md', 'https://gitlab.example.com/team/kb', 'LINH']);
+  assert.deepEqual(shown.machines.map(item => [item.label, item.state]), [['linh-pc', 'current']]);
+  assert.equal(shown.recent, undefined, 'the page is not sent the list of commits');
+
+  // Khoa's clone is behind: his list does not turn the page back, and he is told.
+  b.knowledge = index(older, [older], ['Rules, as they were']);
+  await b.connect();
+  await sync(b);
+  const behind = (await b.as(() => b.squad.observe.status())).knowledge;
+  assert.deepEqual([behind.head, behind.state], [older, 'The web keeps the list of a newer commit; this clone is behind.']);
+  shown = (await page('/api/library')).knowledge;
+  assert.deepEqual([shown.head, shown.entries.map(item => item.title)], [newer, ['Rules', 'Git']]);
+  assert.deepEqual(shown.machines.map(item => [item.label, item.head, item.state]).sort(), [['khoa-pc', older, 'behind'], ['linh-pc', newer, 'current']]);
+
+  // An unchanged list is not sent again at once; a changed one is.
+  const sentAt = (await a.as(() => a.squad.observe.status())).knowledge.sentAt;
+  await sync(a);
+  assert.equal((await a.as(() => a.squad.observe.status())).knowledge.sentAt, sentAt);
+  a.knowledge = index(newer, [newer, older], ['Rules', 'Git conventions']);
+  await sync(a);
+  assert.deepEqual((await page('/api/library')).knowledge.entries.map(item => item.title), ['Rules', 'Git conventions']);
+
+  // Reading the repository fails: the library still syncs.
+  a.knowledge = undefined;
+  assert.equal(typeof (await sync(a)).summary, 'string');
+  assert.equal((await a.as(() => a.squad.observe.status())).knowledge, undefined);
 });

@@ -326,6 +326,31 @@ exports.run = async () => {
   const samePath = (a, b) => require('node:path').resolve(a).toLowerCase() === require('node:path').resolve(b).toLowerCase();
   let monorepoRun;
 
+  await commandsStep('a person chooses the knowledge repository; the setting is saved and MCP reads its state without a document', async () => {
+    const { showQuickPick, showWarningMessage, showInformationMessage } = vscode.window;
+    const said = [];
+    vscode.window.showQuickPick = async items => (await items)[0];
+    vscode.window.showWarningMessage = async (message, options, ...buttons) => { said.push(`${message}\n${options?.detail ?? ''}`); return buttons[0]; };
+    vscode.window.showInformationMessage = async message => { said.push(message); return undefined; };
+    try {
+      await vscode.commands.executeCommand('xdevAi.knowledge.choose');
+    } finally {
+      Object.assign(vscode.window, { showQuickPick, showWarningMessage, showInformationMessage });
+    }
+    const setting = vscode.workspace.getConfiguration('xdevAi.knowledge').get('repository');
+    if (!setting?.folder || setting.entry !== 'README.md' || setting.include?.[0] !== '**/*.md') throw new Error(`the setting is ${JSON.stringify(setting)}; said: ${said.join(' | ')}`);
+    if (!said.some(text => /paths and titles of its documents are sent there, not their content/.test(text))) throw new Error(`the dialog did not say what is sent: ${said.join(' | ')}`);
+    const { client: session, call } = await client();
+    try {
+      const status = await call('xdev_knowledge_status');
+      if (status.chosen !== true || !samePath(status.folder, folder) || status.entry !== 'README.md' || !(status.documents >= 1) || !/^[0-9a-f]{40}$/.test(status.head)) throw new Error(`the status is ${JSON.stringify(status)}`);
+      if (JSON.stringify(status).includes('# Trial')) throw new Error('the status carries document content');
+      return `${setting.folder}: ${status.documents} document(s), entry ${status.entry}`;
+    } finally {
+      await session.close();
+    }
+  });
+
   await commandsStep('folder commands reach the worker, dropped entries are named, the worktree is set up first, and the commit has the worker\'s message and the trailers', async () => {
     await squadSettings({
       workerAllowedCommands: [{ cwd: 'api', command: 'node check.cjs' }, 'cd api && node setup.cjs', 'npm test | tee log', 'C:\\tools\\python.exe -m pytest'],
@@ -374,6 +399,9 @@ exports.run = async () => {
       if (received.prompt.commit_convention !== 'Conventional Commits') throw new Error(`commit_convention is ${received.prompt.commit_convention}`);
       if (!samePath(received.cwd, tree.worktree)) throw new Error(`the worker ran in ${received.cwd}, not ${tree.worktree}`);
       if (!received.setupRan) throw new Error('the worker started before the worktree setup ran');
+      // The knowledge repository chosen in the step before: the worker may read it and is told where to start.
+      if (!/Team knowledge \(read-only\): .+\nStart with README\.md\. It holds \d+ document/.test(received.system)) throw new Error(`the worker's instructions do not name the knowledge repository: ${received.system.slice(-400)}`);
+      if (!received.argv.some((arg, at) => received.argv[at - 1] === '--add-dir' && samePath(arg, folder))) throw new Error(`the knowledge repository is not among --add-dir: ${received.argv.join(' ')}`);
 
       const setup = tree.setup;
       if (!setup?.done || setup.commands[0]?.exitCode !== 0 || !/set up in .*api/.test(setup.commands[0].output)) throw new Error(`setup is ${JSON.stringify(setup)}`);

@@ -106,7 +106,7 @@ async function site(t) {
     };
     return { window: dom.window, document, problems, until, signIn, go, text: () => document.getElementById('main').textContent };
   };
-  return { base, open };
+  return { base, open, send, ops };
 }
 
 test('the page shows every view, and text a machine sent is never read as markup', { timeout: 60_000 }, async t => {
@@ -283,4 +283,69 @@ test('a viewer gets no admin view, no logs, and nothing to open in the library',
   assert.doesNotMatch(page.text(), /Do <img/, 'what a skill says is not sent to a viewer');
   assert.equal(page.document.querySelector('#main .acts, #shared-add'), null, 'and nothing of the shared library is theirs to change');
   assert.deepEqual(page.problems, []);
+});
+
+test('the library lists the knowledge repository with links to git for a member, not for a viewer, and an admin removes the list', { timeout: 60_000 }, async t => {
+  const { open, send, ops } = await site(t);
+  await ops.createUser({ username: 'linh', name: 'Linh', role: 'Member', password });
+  const head = 'b'.repeat(40), date = new Date(Date.now() - 3 * 3_600_000).toISOString();
+  const knowledge = {
+    remote: 'https://gitlab.example.com/team/kb', branch: 'main', head, headDate: date, recent: [head, 'a'.repeat(40)], entry: 'AGENTS.md', total: 3,
+    entries: [
+      { path: 'AGENTS.md', title: `Rules ${hostile}`, size: 120, hash: 'abcdef01', commit: head.slice(0, 12), date },
+      { path: 'handbook/git flow.md', title: 'Git conventions', size: 2048, hash: 'abcdef02', commit: head.slice(0, 12), date },
+      { path: 'handbook/mr.md', title: 'Merge requests', size: 10, hash: 'abcdef03' },
+      { path: '../outside.md', title: 'Not in the repository', size: 1, hash: 'abcdef04' },
+      { path: 'C:/Users/x/secret.md', title: 'Not in the repository either', size: 1, hash: 'abcdef05' }
+    ]
+  };
+  const sent = await send('/api/machine/knowledge', { v: 1, project, knowledge });
+  assert.deepEqual([sent.status, await sent.json()], [200, { ok: true, kept: true, head }]);
+  // A list that names no commit, or a remote with sign-in data, is not taken as sent.
+  assert.equal((await send('/api/machine/knowledge', { v: 1, project, knowledge: { entries: [] } })).status, 400);
+  assert.equal((await send('/api/machine/knowledge', { v: 2, project, knowledge })).status, 400);
+
+  const page = await open();
+  await page.signIn('linh');
+  await page.go('Thư viện');
+  await page.until(() => /Tri thức · 3 tài liệu/.test(page.text()), 'the knowledge list');
+  assert.match(page.text(), /Rules <img/, 'a title is shown as text');
+  assert.equal(page.window.pwned, undefined);
+  assert.doesNotMatch(page.text(), /Not in the repository/);
+  assert.match(page.document.getElementById('knowledge-note').textContent, /bắt đầu từ AGENTS\.md/);
+  assert.match(page.document.getElementById('knowledge-machines').textContent, /PC <i>1<\/i> ở bbbbbbbb/);
+  const links = [...page.document.querySelectorAll('#main details.fold a')].map(link => [link.getAttribute('href'), link.getAttribute('rel')]);
+  assert.deepEqual(links.sort(), [
+    [`https://gitlab.example.com/team/kb/-/blob/${head}/AGENTS.md`, 'noopener noreferrer'],
+    [`https://gitlab.example.com/team/kb/-/blob/${head}/handbook/git%20flow.md`, 'noopener noreferrer'],
+    [`https://gitlab.example.com/team/kb/-/blob/${head}/handbook/mr.md`, 'noopener noreferrer']
+  ]);
+  assert.deepEqual([...page.document.querySelectorAll('#main details.fold > summary .t')].map(item => item.textContent), ['handbook/', 'Thư mục gốc']);
+  assert.equal(page.document.getElementById('knowledge-forget'), null, 'a member does not remove the list');
+  assert.deepEqual(page.problems, []);
+
+  const guest = await open();
+  await guest.signIn('guest');
+  await guest.go('Thư viện');
+  await guest.until(() => /Skill <img/.test(guest.text()), 'the library');
+  assert.doesNotMatch(guest.text(), /Tri thức|Git conventions/, 'a viewer gets no list of documents');
+  assert.deepEqual(guest.problems, []);
+
+  // A remote with sign-in data is dropped, so no link is made from it; a GitHub address gets GitHub's form.
+  await send('/api/machine/knowledge', { v: 1, project, knowledge: { ...knowledge, remote: 'https://linh:token@gitlab.example.com/team/kb' } });
+  const admin = await open();
+  admin.window.confirm = () => true;
+  await admin.signIn('admin');
+  await admin.go('Thư viện');
+  await admin.until(() => /Tri thức · 3 tài liệu/.test(admin.text()), 'the knowledge list');
+  assert.equal(admin.document.querySelectorAll('#main details.fold a').length, 0);
+  assert.doesNotMatch(admin.document.getElementById('main').innerHTML, /token/);
+  await send('/api/machine/knowledge', { v: 1, project, knowledge: { ...knowledge, remote: 'https://github.com/team/kb' } });
+  await admin.go('Run');
+  await admin.go('Thư viện');
+  await admin.until(() => admin.document.querySelector('#main details.fold a')?.getAttribute('href') === `https://github.com/team/kb/blob/${head}/handbook/git%20flow.md`, 'the GitHub links');
+
+  admin.document.getElementById('knowledge-forget').click();
+  await admin.until(() => !/Tri thức ·/.test(admin.text()), 'the list going away');
+  assert.deepEqual(admin.problems, []);
 });

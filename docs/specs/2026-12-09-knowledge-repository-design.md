@@ -1,0 +1,135 @@
+# Knowledge repository design (T7)
+
+Status: approved by the reviewer on 2026-12-09 and built on `feat/knowledge-repository` the same day, by Lead directly at the reviewer's word. The open questions were not answered; each was built as this spec proposed, and is marked below.
+
+| Part | State |
+| --- | --- |
+| 1. Naming the repository | Built: setting, **Choose Knowledge Repository**, and a consent kept per workspace. Naming it for the whole team from the operations web waits for T3. |
+| 2. What Lead and workers get | Built for every headless Claude Code and Codex call (Lead, steps, AI review of a step, workflow stages), in the system prompt. **Not built:** a step continued in a terminal. |
+| 3. What the operations web shows | Built: the list, links to GitHub and GitLab, the commit of each machine, **Bỏ danh mục** for Admin and Lead. |
+| 4. Keeping clones up to date | Built: a check every 15 minutes, a notification with **Update**, a line in the Overview, and **Update Knowledge Repository**. **Not built:** the line in the Squad view. |
+
+Checked: unit tests (`test/knowledge.test.cjs`, and new tests in `test/squad-claude-workers.test.cjs`, `test/observe-command.test.cjs`, `test/ops-web.test.cjs`), and the index of the reviewer's real repository read with the compiled code (468 documents in 0.4 s). Not checked: the commands in a real VS Code window, and a worker really reading the repository (acceptance check 6).
+
+## Goal
+
+A team keeps its shared documents in one git repository: process, conventions, specs, SRS, architecture. xDev AI uses that repository as the team's knowledge:
+
+1. Lead and every worker can read it while they work, without anyone copying files into each code repository.
+2. The operations web shows what the repository holds, next to the skills, the Squad memory, and the artifacts of the workspace library.
+3. Every machine of the team uses the same repository, at a commit the team can see.
+
+The repository stays the only place where a document is edited.
+
+## What happens today
+
+Checked in the code on `main` (f99adfd) and in the reviewer's workspace on 2026-12-09.
+
+| Part | Where | Behaviour |
+| --- | --- | --- |
+| The knowledge repository | `ai-sdlc-knowledge-base`, third folder of the workspace | 468 Markdown files and 981 images. `handbook/` (process, conventions, AI use), `specs/<NNN>-<name>/` (Spec Kit), `docs/` (SRS, architecture, ADR, guides, test cases), `AGENTS.md` as the entry for agents. |
+| How it reaches agents | `tools/install/install.ps1` in that repository | Copies `handbook/ai/team-claude.md` into the `CLAUDE.md` of each code repository. A change needs the script run again on every machine. |
+| Lead | `SquadChat.work(request, readDirs)`, `src/squad-chat.ts:2986`, with `host.otherFolders()` | Since 0.38.0 Lead may read the other workspace folders, so it can read the repository when it is one of them. Nothing tells Lead that it is the team's knowledge. |
+| Workers | same function | A worker reads its worktree, its repository, and the shared artifacts folder. It cannot read another workspace folder. |
+| Workspace library | `server/library.cjs`, `src/observe-library.ts` | Holds skills (40), notes (200, 300 characters each), and artifacts (100, 200,000 characters each) that were made in xDev AI. It reads no repository. |
+| Operations web | `server/public/app.js`, view `library` | Shows those three lists. No specs, no documents from git. |
+
+So the repository is in the workspace, and nothing connects it to Squad or to the operations web. The limits of the library also rule out copying it in: 468 files do not fit in 100 artifacts.
+
+## Non-goals
+
+- Editing a document on the operations web or through MCP. Documents change in git, through a normal Squad task or by hand.
+- Copying the content of the repository to the operations server.
+- Search by meaning (embeddings, a vector index).
+- Images and binary files. Only text documents are listed.
+- More than one knowledge repository per workspace.
+- Replacing `tools/install/install.ps1`. It keeps working; it is no longer needed for machines that use xDev AI.
+
+## Design
+
+### 1. Naming the repository
+
+A new setting `xdevAi.knowledge.repository`, kept in the workspace settings:
+
+```jsonc
+"xdevAi.knowledge.repository": {
+  "folder": "ai-sdlc-knowledge-base",   // a workspace folder by name, or an absolute path
+  "entry": "AGENTS.md",                  // the file an agent reads first
+  "include": ["handbook/**/*.md", "specs/**/*.md", "docs/**/*.md"]
+}
+```
+
+- The command **xDev AI: Choose Knowledge Repository** lists the workspace folders that are git repositories and writes the setting. `entry` defaults to the first of `AGENTS.md`, `CLAUDE.md`, `README.md` that exists. `include` defaults to `**/*.md`.
+- Nothing is detected silently. A repository becomes the team's knowledge only when a person chooses it.
+- With team settings (T3), an Admin sets the git address of the repository for the workspace on the operations web. A machine then matches it to a local clone by its remote address, and says so when no folder matches.
+
+### 2. What Lead and workers get
+
+- The repository's folder is added to `readDirs` of every worker and of Lead, read-only, as the shared artifacts folder is today (`SquadChat.work`).
+- The prompt of Lead and of each step gets one short section, built by a new `knowledgeContext()`:
+
+```
+Team knowledge (read-only): E:\...\ai-sdlc-knowledge-base
+Start with AGENTS.md. It holds 468 documents: handbook/ (process, conventions), specs/ (feature specs), docs/ (SRS, architecture).
+Read what the task needs. Change nothing there.
+```
+
+- The section names the path, the entry file, the count, and the top folders with the first heading of their `README.md`. It holds no document content, so its size does not grow with the repository (limit: 1,200 characters).
+- A task whose target repository is the knowledge repository itself works as any other task (several folders, 0.38.0): its worker writes in its own worktree of that repository.
+
+### 3. What the operations web shows
+
+- At each library sync a machine sends an **index** of the repository, not its content: for each included file its path, its first heading, its size, the hash of its content, and the commit and date of its last change; plus the repository's remote address, branch, and head commit. Limits: 2,000 entries, 200 characters a title.
+- The server keeps one index per workspace (`Library`, `server/library.cjs`), replaced by the newest head commit it is sent. An index from a commit that is an ancestor of the kept one is ignored, so an out-of-date machine does not turn the list back.
+- The **Thư viện** view gets a fourth list, **Knowledge**: folders that open, document titles, last change, and a link to the file on the git host (GitHub and GitLab address forms). Members and above see it; a Viewer does not (decision 7 of the platform gaps spec).
+- The view also shows, for each machine, the commit its clone is at, so the team sees who works from old documents.
+
+### 4. Keeping clones up to date
+
+- At each library sync the machine runs `git fetch` in the repository and compares its head with the remote branch.
+- Behind, with a clean working tree: the Squad view and the Overview show “Knowledge is N commits behind” with **Update**, which fast-forwards. xDev AI does not change a user's repository without that click.
+- Behind with local changes, or ahead: the same line says so, with no button.
+
+### Options turned down
+
+| Option | Why not |
+| --- | --- |
+| Copy every document into the library as an artifact | The library holds 100 artifacts; the repository has 468 documents and grows. It would also make a second copy that can be edited. |
+| The server clones the repository | The server would hold a credential for the git host, and needs network access to it from the cluster. A machine already has both. |
+| Put document content in every prompt | Cost grows with the repository; most tasks need a few files. An index and a path let the agent read what it needs. |
+| Detect the repository by its layout (`.specify/`, `handbook/`) | A wrong guess gives every worker read access to a folder nobody chose. |
+| Pull automatically | It changes a repository the user may be working in. |
+
+## Files and symbols to change
+
+| File | Change |
+| --- | --- |
+| `package.json` | Setting `xdevAi.knowledge.repository`; command `xdevAi.knowledge.choose`. |
+| `src/knowledge.ts` (new) | `knowledgeRoot(setting, roots)`, `knowledgeIndex(root, include)` (paths, titles, hashes, commits through `git log`), `knowledgeContext(index)`, `knowledgeState(root)` (behind, ahead, dirty). |
+| `src/squad-chat.ts` | `work()` adds the root to `readDirs`; Lead's prompt and `stepContext()` add `knowledgeContext()`. |
+| `src/squad-view.ts` | Host function `knowledge()`; the “behind” line and **Update**. |
+| `src/observe-library.ts`, `src/observe-command.ts` | Send the index with the library sync; `LibraryIndex` gains `knowledge`. |
+| `server/library.cjs`, `server/ops-server.cjs` | Keep one index per workspace; ancestor check by the list of recent commits the machine sends; `GET /api/library` returns it by role. |
+| `server/public/app.js`, `app.css` | The **Knowledge** list in the `library` view. |
+| `src/mcp.ts` | `xdev_knowledge_status` (read-only): repository, entry, count, head commit, behind or not. |
+| `README.md`, `server/README.md`, `CHANGELOG.md` | The setting, what is sent, and that content is not. |
+
+## Acceptance checks
+
+1. Unit, `test/knowledge.test.cjs`: `knowledgeIndex` on a temporary repository lists only included text files with their first heading and last commit; an image and a file outside `include` are left out.
+2. Unit, `test/squad-claude-workers.test.cjs`: with the setting, a worker's `readDirs` holds the repository's folder and its prompt holds the “Team knowledge” section; without the setting, neither.
+3. Unit, `test/observe-command.test.cjs`: two machines of one workspace; the index of the newer commit is kept, the older machine's index does not replace it, and the status names the commit of each machine.
+4. Unit, `test/ops-web.test.cjs`: a Member sees the **Knowledge** list with links to the git host; a Viewer gets none; a title with markup is shown as text.
+5. Unit: a clone that is behind and clean offers **Update** and fast-forwards; a dirty one does not change.
+6. By hand, in the reviewer's workspace: choose `ai-sdlc-knowledge-base`, run a Review task in `vscode-ai-sdlc` that asks for the team's commit convention, and the answer quotes `handbook/conventions/`.
+7. `npm test` and the e2e suites pass.
+
+## Open questions
+
+Not answered before the build. What was built for each is in brackets; say so if it must change.
+
+1. `include`: only Markdown, or also `.drawio` and `.json`? The repository has 2 and 8 of them. [Built: `**/*.md` by default; the setting takes other globs.]
+2. The index sends paths and titles of documents to the operations server. Is that acceptable for every document in `docs/`, or must some folders be left out by default? [Built: everything `include` matches is listed; the dialog of **Choose Knowledge Repository** says that paths and titles are sent.]
+3. **Update**: fast-forward on a click, as proposed, or only a warning? [Built: fast-forward on a click.]
+4. Does a worker get the whole repository to read, or only the folders in `include`? [Built: the whole repository; `include` only decides what is listed.]
+5. Should the repository's `handbook/ai/team-claude.md` still be copied into each `CLAUDE.md` by the install script once this is built, or is the “Team knowledge” section enough? [Nothing changed: the install script is untouched.]

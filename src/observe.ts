@@ -283,7 +283,8 @@ export function observeConsent(options: { activity: boolean; documents: boolean;
       + 'branch names and merge request links; the workflow’s title and stage; account names with their quota percentages; and the audit log’s actions without their details.',
     options.activity ? 'Also the live log of working steps: the files a worker reads and edits, its searches, and the commands it runs, with common secret shapes hidden.' : '',
     options.documents ? 'Also the approved result of each workflow stage and the SDLC report.' : '',
-    options.library ? 'Also this project’s skills, Squad memory, and shared artifacts. Teammates’ skills, notes, and artifacts come down to this machine, and your agents receive those skills and notes as instructions.' : '',
+    options.library ? 'Also this project’s skills, Squad memory, and shared artifacts. Teammates’ skills, notes, and artifacts come down to this machine, and your agents receive those skills and notes as instructions. '
+      + 'With a knowledge repository chosen here, also the paths and titles of its documents, not their content.' : '',
     'Never sent: API keys, sign-in data, source code, diffs, prompts, or chat text. Everyone who signs in to that web and may see this project sees the data.'
   ].filter(Boolean).join('\n\n');
 }

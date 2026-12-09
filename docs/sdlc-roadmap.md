@@ -48,7 +48,7 @@ Each machine holds the working copy; the operations server (`server/`) keeps the
 - T4: specs and the roadmap shown on the site, read from the repository.
 - T5: sign-in with the company's identity provider, and a record of reads. First in this phase.
 - T6: backup and restore.
-- T7 (proposed 2026-12-09, waits for the reviewer): a knowledge repository as a source of the workspace library.
+- T7: a knowledge repository that Lead and workers read and the operations web lists. Approved and built on 2026-12-09 (`docs/specs/2026-12-09-knowledge-repository-design.md`); a step continued in a terminal and the line in the Squad view are left.
 
 ## Phase U: One place to look (approved 2026-12-09, after T)
 
