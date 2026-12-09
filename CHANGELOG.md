@@ -1,19 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### Added
-
-- **Squad in a workspace with several folders.** A plan can name a repository of any workspace folder, not only of the first one. Repositories of the first folder keep their names; those of another folder are named after it (`tools`, `tools/api`), and Lead can read those folders to write its briefs. With several repositories in the workspace, a task that names none asks you to choose before the plan is approved.
-
-- **Continue a Remote SDLC Review after VS Code restarts.** A review that was open when VS Code closed is remembered. A notification offers **Continue** or **Forget**, and starting a review in the same folder offers **Continue It** or **Start New**. Continue runs every check again, shows the bypass warning again for a bypass session, and resumes the conversation with the lead. Nothing starts by itself.
-- **Remote SDLC Review across the workspace.** In a workspace with several folders, the session can work in the other folders too (`--add-dir`); the start dialog names them.
-
-### Fixed
-
-- **Remote SDLC Review in another folder.** The review adds the xDev AI server to the `.mcp.json` of the folder you chose for the session. It was written to the first workspace folder.
-- **Remote SDLC Review on Windows with a `claude.cmd` CLI.** The session did not start: PowerShell reads the typographic apostrophe in the reviewer instructions as a quote, so the command line was cut. Every such character is now escaped, also for the quota check.
-
 ## 0.38.0 - 2026-12-09
 
 ### Added
@@ -29,6 +15,16 @@
 - **Connect Operations Web.** **xDev AI: Connect Operations Web** asks for the address, the machine token (kept in VS Code secret storage, bound to that address), and your agreement for this project. Settings alone send nothing. Also **Disconnect Operations Web**, **Send to Operations Web Now**, **Sync Library with Operations Web**, and **Open Operations Web**; settings `xdevAi.observe.*`, which MCP clients can read but not change; and the MCP tools `xdev_observe_status`, `xdev_observe_push`, and `xdev_observe_sync_library`.
 - **Default skills for writing tasks.** Every workspace starts with **Tasks: Superpowers plan** (small test-first steps with exact files and commands) and **Tasks: Spec Kit** (steps by user story, tied to the spec's requirements). Lead receives the enabled skills whose name starts with `Tasks:`, picks the one that fits the request, and names it in its reply; add your own the same way. A default you delete stays deleted until **xDev AI: Add Default Skills** or `xdev_skills_add_defaults`. `xdev_skills_list` marks these skills with `taskSkill`.
 - **Spec first.** Both default task skills now plan the spec before the code when a request adds behaviour with no spec: **Tasks: Spec Kit** writes `specs/<NNN-feature>/spec.md`, **Tasks: Superpowers plan** writes `docs/specs/<YYYY-MM-DD>-<topic>-design.md`, and the code plan follows once the reviewer approves it. A bug fix or a clear refactor goes straight to steps. A workspace whose default skill text was never edited gets the new text when VS Code starts, and `xdev_skills_add_defaults` returns `updated`. The lead of **Start Remote SDLC Review** is told to route every task through the task skills and this order. See `docs/sdlc-standard.md`.
+- **Squad in a workspace with several folders.** A plan can name a repository of any workspace folder, not only of the first one. Repositories of the first folder keep their names; those of another folder are named after it (`tools`, `tools/api`), and Lead can read those folders to write its briefs. With several repositories in the workspace, a task that names none asks you to choose before the plan is approved.
+
+- **Continue a Remote SDLC Review after VS Code restarts.** A review that was open when VS Code closed is remembered. A notification offers **Continue** or **Forget**, and starting a review in the same folder offers **Continue It** or **Start New**. Continue runs every check again, shows the bypass warning again for a bypass session, and resumes the conversation with the lead. Nothing starts by itself.
+- **Remote SDLC Review across the workspace.** In a workspace with several folders, the session can work in the other folders too (`--add-dir`); the start dialog names them.
+
+### Fixed
+
+- **Remote SDLC Review in another folder.** The review adds the xDev AI server to the `.mcp.json` of the folder you chose for the session. It was written to the first workspace folder.
+- **Remote SDLC Review on Windows with a `claude.cmd` CLI.** The session did not start: PowerShell reads the typographic apostrophe in the reviewer instructions as a quote, so the command line was cut. Every such character is now escaped, also for the quota check.
+- **Connect Operations Web in a window that opened before an update.** Such a window runs the new xDev AI with the old list of settings, so VS Code refused to save the connection (“xdevAi.observe.url is not a registered configuration”) after the machine was already let in on the web, and nothing was sent. The command now asks to reload the window first, before the address and the token.
 
 ## 0.37.0 - 2026-12-08
 

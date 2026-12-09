@@ -31,6 +31,7 @@ const vscode = {
       const machine = current;
       return {
         get: (key, fallback) => machine.settings[`${section}.${key}`] ?? fallback,
+        inspect: key => ({ key: `${section}.${key}`, defaultValue: machine.staleSettings ? undefined : '' }),
         update: async (key, value) => { machine.settings[`${section}.${key}`] = value; }
       };
     }
@@ -237,6 +238,30 @@ test('connecting asks for the address, the token, and consent; then the project 
   await a.as(() => vscode.commands.executeCommand('xdevAi.observe.disconnect'));
   assert.equal(a.settings['xdevAi.observe.enabled'], false);
   assert.equal((await a.as(() => a.squad.observe.status())).connected, false);
+});
+
+test('a window that opened before an update is asked to reload, and nothing is saved or sent', { timeout: 60_000 }, async t => {
+  const { base, page, machine } = await site(t);
+  const a = await machine('linh');
+  a.squad.runs = [run('run-1', 'Add /healthz')];
+  a.staleSettings = true;
+  a.commands.set('workbench.action.reloadWindow', () => { a.reloaded = true; });
+
+  await a.connect();
+  assert.deepEqual(a.asked.map(item => item.kind), ['warning'], 'the address and the token are not asked for');
+  assert.match(a.asked[0].message, /Reload this window/);
+  assert.match(a.asked[0].detail, /updated after this window opened/);
+  assert.equal(a.reloaded, true);
+  assert.equal(a.secrets.size, 0);
+  assert.deepEqual(a.settings, {});
+  assert.equal(a.audited.length, 0);
+  assert.equal((await page('/api/state')).runs.length, 0);
+
+  // After the reload VS Code knows the settings, and connecting goes on as usual.
+  a.staleSettings = false;
+  await a.connect();
+  assert.equal(a.settings['xdevAi.observe.enabled'], true);
+  assert.equal((await page('/api/state')).runs.length, 1);
 });
 
 test('a machine signs in with the browser, without a token typed, and a change is sent on the next look', { timeout: 60_000 }, async t => {

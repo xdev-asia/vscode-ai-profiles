@@ -33,7 +33,7 @@ Before anything new. Spec: `docs/specs/2026-12-09-platform-gaps-design.md`.
 - S3: the setup is checked before a plan is approved: dropped commands, a broken worker shell, no verify command, Review on Implement's account.
 - S4: verify and allowed commands per repository in a workspace with several folders.
 - S5: split `squad-chat.ts`, `squad-view.ts`, and `mcp.ts` with no behaviour change.
-- S6: find the broken worker shell on Windows and the `xdevAi.observe.url` error.
+- S6: find the broken worker shell on Windows; tell the user when a window is older than the installed xDev AI.
 - S7: the rest of several folders in one workspace: MCP setup per folder, CodeGraph per folder.
 
 Done on 2026-12-09, outside the roadmap: several folders in one workspace, and continuing a Remote SDLC Review after a restart (`docs/specs/2026-12-09-multi-root-design.md`).
@@ -48,6 +48,7 @@ Each machine holds the working copy; the operations server (`server/`) keeps the
 - T4: specs and the roadmap shown on the site, read from the repository.
 - T5: sign-in with the company's identity provider, and a record of reads. First in this phase.
 - T6: backup and restore.
+- T7 (proposed 2026-12-09, waits for the reviewer): a knowledge repository as a source of the workspace library.
 
 ## Phase U: One place to look (approved 2026-12-09, after T)
 

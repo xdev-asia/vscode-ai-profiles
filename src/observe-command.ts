@@ -435,6 +435,16 @@ export function registerObserve(context: vscode.ExtensionContext, squad: SquadCh
   async function connect(): Promise<void> {
     if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace to send it to the operations web.');
     if (!workspaceFolder()) throw new Error('Open a folder first: the operations web is sent a project.');
+    // A window that opened before an update runs the new code with the old list of settings, and VS Code
+    // refuses to save a setting it does not know. Say so before a token is issued, not after.
+    if (settings().inspect<string>('url')?.defaultValue === undefined) {
+      const reload = 'Reload Window';
+      const choice = await vscode.window.showWarningMessage('Reload this window before connecting.', {
+        modal: true, detail: 'xDev AI was updated after this window opened, so VS Code does not know the operations web settings yet. It reads them when the window reloads.'
+      }, reload);
+      if (choice === reload) await vscode.commands.executeCommand('workbench.action.reloadWindow');
+      return;
+    }
     const typed = await vscode.window.showInputBox({
       title: 'Connect Operations Web (1/2): address',
       prompt: 'The address of your team’s operations web. You sign in there with your own account in the next step.',

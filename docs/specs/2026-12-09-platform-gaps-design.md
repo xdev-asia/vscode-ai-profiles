@@ -61,7 +61,7 @@ Run `d7727634` (22 files, $5.92) and this review session, 2026-12-09:
 6. **Squad worked in the wrong repository.** The session started in one folder of the workspace and Squad used the first one. Fixed today (`docs/specs/2026-12-09-multi-root-design.md`).
 7. **Remote SDLC Review did not start on Windows with `claude.cmd`**, since fc66807. Fixed today.
 8. **The remote review was started four times**, because nothing continued a session after VS Code closed. Built today.
-9. **“xdevAi.observe.url is not a registered configuration”** when connecting the operations web. Not reproduced; cause not found.
+9. **“xdevAi.observe.url is not a registered configuration”** when connecting the operations web. Cause found on 2026-12-09: the window had opened before the update, so it ran the new code with the old list of settings (`xdev_settings_get` listed no `xdevAi.observe.*` key in that window). The machine was let in on the web, the settings were not saved, and nothing was sent. **Connect Operations Web** now asks to reload first. The same can happen to any setting a later update adds.
 10. **Work does not follow the roadmap.** Five releases in three days (0.34 to 0.38) added the operations web, the team library, remote review, and spec-first tasks. None is in `docs/sdlc-roadmap.md`; its Phases 3 to 5 are untouched.
 
 Items 1 to 5 are one problem: xDev AI trusts a worker's own report. That is the first thing to fix.
@@ -122,7 +122,7 @@ One rule first: **`docs/sdlc-roadmap.md` is the list.** A request that is not on
 
 **S5. Split the three large files** by responsibility (plan, run, merge, workflow in `squad-chat.ts`; host and messages in `squad-view.ts`; tools by group in `mcp.ts`), with no behaviour change, each split one pull request with the suites green.
 
-**S6. Find the two open defects:** the broken worker shell on Windows, and the `xdevAi.observe.url` error.
+**S6. Find the open defects:** the broken worker shell on Windows. (The `xdevAi.observe.url` error is found and fixed, finding 9.) At activation, tell the user when the window is older than the installed xDev AI, for every setting and not only the operations web.
 
 **S7. The rest of several folders in one workspace:** **Set up for this folder** on the MCP tab asks for the folder, and CodeGraph is used per folder.
 
@@ -166,6 +166,7 @@ What is missing:
 - **T4. Specs and the roadmap on the site.** Read from the repository at each sync and shown next to the runs they belong to. They are edited only in git. Members, Leads, and Admins read them; a Viewer does not.
 - **T5. Sign-in with the company's identity provider (OIDC)**, and a record of who read a document. Built first in this phase (decision 10).
 - **T6. Backup and restore** as one command, and a check that warns when the data folder was not backed up.
+- **T7. A knowledge repository as a source of the library (proposed 2026-12-09, waits for the reviewer).** The team keeps its shared documents in a git repository (here `ai-sdlc-knowledge-base`, a folder of the workspace). Today nothing reads it: a machine connected to the operations web shares only the skills, memory, and artifacts made in xDev AI. Proposed: a workspace names one repository and the folders in it; its documents show in the workspace library, read from git at each sync and edited only in git, and workers get them with their task. Needs its own spec: which folders, how much reaches a worker, and who may name the repository.
 - Done when, for each: `test/ops-server.test.cjs` and `test/observe-command.test.cjs` cover it against a real server, and two machines in the test end with the same library and the same team settings.
 
 ### Then the roadmap as written
