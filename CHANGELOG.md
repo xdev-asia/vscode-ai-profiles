@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Squad in a workspace with several folders.** A plan can name a repository of any workspace folder, not only of the first one. Repositories of the first folder keep their names; those of another folder are named after it (`tools`, `tools/api`), and Lead can read those folders to write its briefs. With several repositories in the workspace, a task that names none asks you to choose before the plan is approved.
+
+### Fixed
+
+- **Remote SDLC Review in another folder.** The review adds the xDev AI server to the `.mcp.json` of the folder you chose for the session. It was written to the first workspace folder.
+
 ## 0.38.0 - 2026-12-09
 
 ### Added

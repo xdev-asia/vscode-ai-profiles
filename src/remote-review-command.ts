@@ -206,7 +206,7 @@ export function registerRemoteReview(
     try {
       const values: Record<string, unknown> = {};
       for (const change of changes) values[change.key] = mcpChangeValue(change, 0);
-      const port = await control.configureFolder(values, 'Remote SDLC review');
+      const port = await control.configureFolder(values, 'Remote SDLC review', folder.uri.fsPath);
       const terminal = await terminals.launch(id, {
         args: launchArguments(name, mode, folder.name, bypass),
         name: `Claude Code · ${name}${bypass ? ' · Bypass' : ''}`,

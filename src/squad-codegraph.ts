@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { access, readdir } from 'node:fs/promises';
-import { join, relative, sep } from 'node:path';
+import { isAbsolute, join, relative, sep } from 'node:path';
 
 export const codeContextLimit = 6_000;
 const exploreTimeoutMs = 20_000;
@@ -70,6 +70,60 @@ export async function findRepositories(folder: string, isRepository: (path: stri
     if (entry.isDirectory() && !entry.name.startsWith('.') && !skipped.has(entry.name)) await walk(join(folder, entry.name), 1);
   }
   return found.sort();
+}
+
+/** A folder of the VS Code workspace: its name as the workspace shows it, and its path on disk. */
+export interface WorkspaceRoot {
+  name: string;
+  path: string;
+}
+
+/** A workspace folder with the first part of its repositories' names; '' for the first folder. */
+export interface LabeledRoot extends WorkspaceRoot {
+  label: string;
+}
+
+/**
+ * Gives every workspace folder after the first a label that names its repositories. The first folder keeps the
+ * names of a one-folder workspace ('.' and paths below it), so its settings and kept runs stay valid. A label that
+ * another folder has, or that is an entry of the first folder (`taken`), gets "~2", "~3": no name means two places.
+ */
+export function labelRoots(roots: readonly WorkspaceRoot[], taken: (name: string) => boolean = () => false): LabeledRoot[] {
+  const used = new Set<string>();
+  return roots.map((root, index) => {
+    if (!index) return { ...root, label: '' };
+    const clean = root.name.replace(/[\\/\u0000-\u001f]+/g, '-').trim().slice(0, 80).trim();
+    const base = !clean || /^\.+$/.test(clean) ? 'folder' : clean;
+    let label = base;
+    for (let count = 2; used.has(label) || taken(label); count++) label = `${base}~${count}`;
+    used.add(label);
+    return { ...root, label };
+  });
+}
+
+/**
+ * Git repositories a run can target in a workspace: those of the first folder by their names of today, then those
+ * of every other folder as "<label>" (the folder is the repository) or "<label>/<path below it>".
+ */
+export async function workspaceRepositories(
+  roots: readonly LabeledRoot[], isRepository: (path: string) => Promise<boolean>, depth = 4, limit = 100
+): Promise<string[]> {
+  const names: string[] = [];
+  for (const root of roots) {
+    if (names.length >= limit) break;
+    const found = await findRepositories(root.path, isRepository, depth, limit - names.length);
+    names.push(...found.map(name => !root.label ? name : name === '.' ? root.label : `${root.label}/${name}`));
+  }
+  return names;
+}
+
+/** The folder on disk of a repository name from workspaceRepositories(); undefined for a name that leaves its folder. */
+export function resolveRepository(roots: readonly LabeledRoot[], name: string): string | undefined {
+  const first = roots[0];
+  const parts = name.replace(/\\/g, '/').split('/').filter(part => part && part !== '.');
+  if (!first || isAbsolute(name) || /^[A-Za-z]:/.test(name) || parts.includes('..')) return undefined;
+  const other = roots.slice(1).find(root => root.label === parts[0]);
+  return other ? join(other.path, ...parts.slice(1)) : join(first.path, ...parts);
 }
 
 /** Picks the repository a plan most likely targets from the paths its text mentions. */

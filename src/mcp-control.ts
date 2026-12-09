@@ -3,6 +3,8 @@
  * MCP tab and the AI terminals. It has no VS Code imports, so the terminals and tests can load it alone.
  */
 
+import { join, relative } from 'node:path';
+
 export const mcpServerName = 'xdev_ai';
 export const mcpUrlVariable = 'XDEV_AI_MCP_URL';
 export const mcpTokenVariable = 'XDEV_AI_MCP_TOKEN';
@@ -42,8 +44,9 @@ export interface McpControl {
   /**
    * Writes the given xDev AI MCP settings without asking, fixes the port, turns on automatic start, restarts the
    * server, and adds it to the folder's .mcp.json. Resolves the port. For callers that asked the user already.
+   * `folder` is the workspace folder the session starts in; without it, the first folder.
    */
-  configureFolder(values: Record<string, unknown>, label: string): Promise<number>;
+  configureFolder(values: Record<string, unknown>, label: string, folder?: string): Promise<number>;
   /** Variables for an AI terminal, so the folder's .mcp.json reaches the server without holding the token. */
   environment(): Promise<Record<string, string>>;
 }
@@ -67,6 +70,15 @@ export function notifyMcpChanged(): void {
 export function onMcpChanged(listener: () => void): { dispose(): void } {
   listeners.add(listener);
   return { dispose: () => listeners.delete(listener) };
+}
+
+/**
+ * The `.mcp.json` a session finds: in `chosen` when that is a folder of the workspace, in the first folder when
+ * no folder is chosen. Undefined for any other path, so nothing is written outside the workspace's folders.
+ */
+export function mcpFileFor(folders: readonly string[], chosen?: string): string | undefined {
+  const folder = chosen === undefined ? folders[0] : folders.find(candidate => relative(candidate, chosen) === '');
+  return folder === undefined ? undefined : join(folder, '.mcp.json');
 }
 
 /**

@@ -33,6 +33,17 @@ test('.env files are parsed, kept inside the repository, and never change the wo
   assert.match(allEnvFiles(setting, folder).find(file => file.repo === 'web').problem, /not found/);
   assert.deepEqual(envDenyRules(['/home/u/app/.env']), ['Read(//home/u/app/.env)']);
 
+  // A repository of another workspace folder is read from that folder, not from the first one.
+  const other = await mkdtemp(join(tmpdir(), 'squad-env-other-'));
+  t.after(() => rm(other, { recursive: true, force: true }));
+  await writeFile(join(other, '.env'), 'TOOL=1\n');
+  const rootOf = repo => repo === 'tools' ? other : repo === 'gone' ? undefined : join(folder, repo);
+  assert.deepEqual(loadEnv(envFilesFor({ tools: ['.env'] }, folder, 'tools', rootOf)), { TOOL: '1' });
+  assert.equal(envFilesFor({ tools: ['.env'] }, folder, 'tools', rootOf)[0].path, join(other, '.env'));
+  assert.match(envFilesFor({ gone: ['.env'] }, folder, 'gone', rootOf)[0].problem, /not in this workspace/);
+  assert.deepEqual(allEnvFiles({ tools: ['.env'], 'services/api': ['.env'] }, folder, rootOf).map(file => file.path),
+    [join(other, '.env'), join(folder, 'services', 'api', '.env')]);
+
   const base = { role: 'Tests', mode: 'work', prompt: 'p', system: 's' };
   const args = workerArguments({ ...base, settings: { budgetUsd: 1, allowedCommands: [], timeoutMs: 1, env: { DB_URL: 'postgres://x' }, denyRead: ['/home/u/app/.env'] } }, { system: '/tmp/x/system.md' });
   assert.equal(args[args.indexOf('--disallowedTools') + 1], 'Read(//home/u/app/.env)');

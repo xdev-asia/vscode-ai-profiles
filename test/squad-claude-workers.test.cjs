@@ -455,6 +455,45 @@ test('approving needs a repository when the workspace has several and the plan n
   assert.equal(worktrees.created[0].repo, join('/repo', 'b'));
 });
 
+test('a repository of another workspace folder gets its worktree from that folder, and Lead may read the folder', async t => {
+  const other = await mkdtemp(join(tmpdir(), 'xdev-other-folder-'));
+  t.after(() => rm(other, { recursive: true, force: true }));
+  const { open, runs, worktrees } = await setup(t, request => request.mode === 'plan'
+    ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Change src/a.ts', repo: 'tools' }] })
+    : report({ status: 'done', summary: 'ok', files_changed: [], tests: '', memory: [] }), {
+    repositories: async () => ['.', 'tools'],
+    repositoryPath: repo => repo === '.' ? '/repo' : repo === 'tools' ? other : undefined,
+    otherFolders: () => [other]
+  });
+  const chat = open();
+  await chat.send('Change the tools');
+  await settle(chat);
+  assert.deepEqual(runs[0].readDirs.filter(dir => dir === other), [other], 'Lead reads the other workspace folders to write briefs');
+  const { plan } = chat.snapshot();
+  assert.equal(plan.jobs[0].repo, 'tools');
+  await (await chat.approve(plan.id)).finished;
+  assert.equal(worktrees.created[0].repo, other, 'not a path below the first folder');
+  const run = chat.snapshot().runs[0];
+  assert.equal(run.trees[0].target, 'tools');
+  await (await chat.runStep(run.id)).finished;
+  assert.match(runs[1].system, /root of the repository "tools"/);
+});
+
+test('a repository that left the workspace stops the approval before any worktree', async t => {
+  const { open, worktrees } = await setup(t, request => request.mode === 'plan'
+    ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do it', repo: 'tools' }] })
+    : report({ status: 'done', summary: 'ok', files_changed: [], tests: '', memory: [] }), {
+    repositories: async () => ['.', 'tools'], repositoryPath: () => undefined
+  });
+  const chat = open();
+  await chat.send('Do it');
+  await settle(chat);
+  const started = await chat.approve(chat.snapshot().plan.id);
+  await started.finished.catch(() => undefined);
+  assert.equal(worktrees.created.length, 0);
+  assert.match(chat.snapshot().entries.map(entry => entry.text).join('\n'), /tools is no longer in this workspace/);
+});
+
 test('worktree changes list staged and new files, and discard restores or deletes them', async t => {
   const root = await mkdtemp(join(tmpdir(), 'xdev-changes-'));
   t.after(() => rm(root, { recursive: true, force: true }));
