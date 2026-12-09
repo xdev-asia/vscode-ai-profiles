@@ -201,6 +201,11 @@ exports.run = async () => {
       if (after?.state !== 'overridden') throw new Error(`the check is ${JSON.stringify(after)}`);
       const logged = (await call('xdev_audit_log', { last: 50 })).entries.find(entry => entry.action === 'squad_merge_unchecked');
       if (!logged) throw new Error('the audit log has no squad_merge_unchecked entry');
+      // Squad keeps a fixed number of runs per project, and the steps after this one need the room.
+      const removal = await within(call('xdev_squad_remove_run', { runId: run.id }), 30_000, 'xdev_squad_remove_run');
+      if (removal.needsConfirmation !== true) throw new Error(`removing the run did not ask: ${JSON.stringify(removal)}`);
+      const removed = await within(call('xdev_confirm', { confirmId: removal.confirmId, approve: true }), 60_000, 'Removing the run');
+      if (removed.done === false) throw new Error(`the run was not removed: ${JSON.stringify(removed)}`);
       return `${asked.title.slice(0, 60)}; ${merged.summary}; ${before.reasons.length} reason${before.reasons.length === 1 ? '' : 's'}`;
     } finally {
       await session.close();
