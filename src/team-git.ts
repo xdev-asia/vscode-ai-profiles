@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { rm } from 'node:fs/promises';
+import { gitProgram } from './git-program';
 
 /** Runs git with arguments; `input` goes to stdin. Rejects with git's message on a non-zero exit. */
 export type Git = (args: string[], options?: { input?: string; env?: NodeJS.ProcessEnv }) => Promise<string>;
@@ -26,9 +27,19 @@ export async function retryShell<T>(run: () => Promise<T>, attempts = 4, delayMs
   }
 }
 
+/** `gitProgram()` for a runner that rejects with `gitError`: a machine without git fails as a git that did not start does, with nothing on standard error. */
+export function gitToStart(): string {
+  try {
+    return gitProgram();
+  } catch (error) {
+    throw gitError(error instanceof Error ? error.message : String(error), '');
+  }
+}
+
 export function gitIn(cwd: string, timeoutMs = 60_000): Git {
   return (args, options = {}) => retryShell(() => new Promise((resolve, reject) => {
-    const child = execFile('git', args, {
+    // Thrown inside the promise, a missing git rejects it.
+    const child = execFile(gitToStart(), args, {
       cwd, timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024, encoding: 'utf8',
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...options.env }
     }, (error, stdout, stderr) => {

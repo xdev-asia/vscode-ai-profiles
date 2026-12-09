@@ -69,6 +69,8 @@ function adopt(state) {
 /* ---------- Trạng thái và định dạng ---------- */
 const F = { range: 7, project: 'all', member: 'all' }, SCOPE = { overview: 'hero', monitor: 'no-range', library: 'project', archive: 'no-range', admin: 'none' };
 let user, view = 'overview', runFilter = 'all', auditFilter = 'all', tableView = false, todoAll = false;
+/* Thư mục của kho tri thức đang mở: trang vẽ lại sau mỗi thay đổi, thư mục đã mở phải vẫn mở. */
+const openFolders = new Set();
 const pass = (p, m) => (F.project === 'all' || F.project === p) && (F.member === 'all' || F.member === m);
 const usd = v => '$' + (v >= 100 ? Math.round(v).toLocaleString('en-US') : v.toFixed(2));
 const compact = v => v >= 1e9 ? (v / 1e9).toFixed(1) + 'B' : v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(1) + 'K' : String(Math.round(v));
@@ -397,7 +399,10 @@ const VIEWS = {
     // Kho tri thức của workspace: danh mục đọc từ git, chỉ đường dẫn và tiêu đề. Tài liệu chỉ sửa trong git.
     const know = LIB.knowledge, knowCard = [];
     if (know) {
-      const host = know.remote ? new URL(know.remote).hostname : '', blob = /(^|\.)github\.com$/.test(host) ? 'blob' : /gitlab/.test(host) ? '-/blob' : '';
+      // Địa chỉ kho chỉ thành liên kết khi là https: máy chủ đã lọc, trang kiểm lại. Tên máy chủ git quyết định dạng liên kết tới từng tệp.
+      let repo = null;
+      try { const url = new URL(know.remote ?? ''); if (url.protocol === 'https:') repo = url; } catch { /* Không phải địa chỉ: danh mục hiện không có liên kết. */ }
+      const host = repo ? repo.hostname : '', blob = /(^|\.)github\.com$/.test(host) ? 'blob' : /(^|\.)gitlab\./.test(host) ? '-/blob' : '';
       const link = path => blob ? `${know.remote}/${blob}/${know.head}/${path.split('/').map(encodeURIComponent).join('/')}` : undefined;
       const folders = new Map();
       for (const doc of know.entries) {
@@ -409,14 +414,15 @@ const VIEWS = {
       const current = know.machines.filter(machine => machine.state === 'current').length;
       knowCard.push(card('', `Tri thức · ${know.total} tài liệu`,
         el('span', { class: 'acts' }, el('span', { class: 'sub nw', text: `${know.branch ? know.branch + ' · ' : ''}${know.head.slice(0, 8)} · ${know.by} · ${ago(mins(know.updated))}` }),
-          know.remote && el('a', { class: 'btn small', href: know.remote, target: '_blank', rel: 'noopener noreferrer', text: 'Mở kho' }),
+          repo && el('a', { class: 'btn small nw', href: know.remote, target: '_blank', rel: 'noopener noreferrer', title: know.remote, text: `Mở kho · ${repo.host}` }),
           LIB.canShare && el('button', { class: 'btn small danger', type: 'button', id: 'knowledge-forget', text: 'Bỏ danh mục', title: 'Bỏ danh mục khỏi trang này. Kho git không đổi; máy nào còn chọn kho sẽ gửi lại.',
             onclick: async () => { if (!confirm('Bỏ danh mục tri thức khỏi trang này? Kho git không đổi.')) return; try { await api('/api/library/knowledge/forget', {}); await loadLibrary(true); } catch (error) { alert(error.message); } } })),
         el('p', { class: 'note', id: 'knowledge-note', text: `Lead và mọi worker đọc kho này khi làm task${know.entry ? `, bắt đầu từ ${know.entry}` : ''}. Trang này chỉ giữ đường dẫn và tiêu đề; nội dung nằm trong git và chỉ sửa ở đó.`
           + (know.total > know.entries.length ? ` Đang hiện ${know.entries.length} trên ${know.total} tài liệu.` : '') }),
-        el('p', { class: 'sub', id: 'knowledge-machines', style: 'font-size:12px;margin:8px 0', text: `Máy: ${know.machines.map(machine => `${machine.label} ở ${machine.head.slice(0, 8)}${machine.state === 'current' ? '' : machine.state === 'behind' ? ' (cũ hơn)' : ' (nhánh khác)'}`).join(' · ')}`
+        know.machines.length > 0 && el('p', { class: 'sub', id: 'knowledge-machines', style: 'font-size:12px;margin:8px 0', text: `Máy: ${know.machines.map(machine => `${machine.label} ở ${machine.head.slice(0, 8)}${machine.state === 'current' ? '' : machine.state === 'behind' ? ' (cũ hơn)' : ' (nhánh khác)'}`).join(' · ')}`
           + (current < know.machines.length ? `. ${know.machines.length - current} máy chưa ở commit mới nhất.` : '') }),
-        [...folders].sort((a, b) => b[1].length - a[1].length).map(([folder, docs]) => el('details', { class: 'fold' },
+        [...folders].sort((a, b) => b[1].length - a[1].length).map(([folder, docs]) => el('details', { class: 'fold', open: openFolders.has(folder),
+          ontoggle: event => { if (event.currentTarget.open) openFolders.add(folder); else openFolders.delete(folder); } },
           el('summary', {}, el('span', { class: 't', text: folder ? `${folder}/` : 'Thư mục gốc' }), el('span', { class: 'sub', text: ` ${docs.length} tài liệu` })),
           table([['Tài liệu'], ['Sửa lần cuối', true], ['Cỡ', true], ['', true]], docs.map(row))))));
     }

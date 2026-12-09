@@ -154,10 +154,11 @@ Skills and notes that come down are given to that member's agents as instruction
 
 A workspace can have one knowledge repository: the git repository where the team keeps its shared documents. A machine whose user chose it (**xDev AI: Choose Knowledge Repository**) and that shares the library sends a list of its documents with each library sync: for each document its path, its first heading, its size, the id of its content in git, and the commit and date of its last change; and for the repository its `origin` address without sign-in data, the branch, the commit, and the ids of its newest 200 commits. No document content is sent, and the server never reads the repository itself.
 
-- The server keeps one list per workspace: the one of the newest commit. A list from a clone that is behind does not replace it; the page shows that machine as behind.
-- **Thư viện** shows the list by top folder, with a link to each file on GitHub or GitLab at that commit. Members, Leads and Admins see it; a Viewer does not.
+- The server keeps one list per workspace: the one of the newest commit. A list from a clone that is behind does not replace it; the page shows that machine as behind. Of two clones on different lines of commits, the one whose head commit was made later is kept.
+- **Thư viện** shows the list by top folder, with a link to each file at that commit when the host is `github.com` or is named `gitlab.…`. **Mở kho** names the host it opens. Members, Leads and Admins see the list; a Viewer does not.
 - An Admin or a Lead removes the list with **Bỏ danh mục**. The repository is not touched, and a machine that still has it chosen sends the list again.
-- A path that points outside the repository, and a remote address that carries a user name or a password, are dropped.
+- A machine that is removed in **Quản trị** is no longer named with the list.
+- A path that points outside the repository, and a remote address that is not `https` or carries a user name or a password, are dropped. So is a date that is no date or lies more than a day ahead.
 
 ## What the server keeps
 

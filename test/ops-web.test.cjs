@@ -349,3 +349,116 @@ test('the library lists the knowledge repository with links to git for a member,
   await admin.until(() => !/Tri thức ·/.test(admin.text()), 'the list going away');
   assert.deepEqual(admin.problems, []);
 });
+
+/** A list of documents as a machine sends it: two in `handbook/`, one at the top. `before` are the commits under its head. */
+const knowledgeList = (remote, head = 'b'.repeat(40), before = []) => ({
+  remote, branch: 'main', head, headDate: new Date(Date.now() - 3_600_000).toISOString(), recent: [head, ...before], total: 3,
+  entries: [{ path: 'AGENTS.md', title: 'Rules', size: 120 }, { path: 'handbook/git flow.md', title: 'Git conventions', size: 2048 }, { path: 'handbook/mr.md', title: 'Merge requests', size: 10 }]
+});
+
+test('a folder of the knowledge list that someone opened stays open when the page is drawn again', { timeout: 60_000 }, async t => {
+  const { open, send } = await site(t);
+  assert.equal((await send('/api/machine/knowledge', { v: 1, project, knowledge: knowledgeList('https://gitlab.example.com/team/kb') })).status, 200);
+  const page = await open();
+  await page.signIn('admin');
+  await page.go('Thư viện');
+  await page.until(() => /Tri thức · 3 tài liệu/.test(page.text()), 'the knowledge list');
+  const fold = name => [...page.document.querySelectorAll('#main details.fold')].find(item => item.querySelector('summary .t').textContent === name);
+  assert.deepEqual([fold('handbook/').open, fold('Thư mục gốc').open], [false, false], 'folders start closed');
+
+  const opened = fold('handbook/');
+  opened.querySelector('summary').click();
+  await page.until(() => opened.open, 'the folder opening');
+  await wait(60);
+  // Another view and back draws the library again, as every change of a run does.
+  await page.go('Run');
+  await page.go('Thư viện');
+  await page.until(() => fold('handbook/') && fold('handbook/') !== opened, 'the list being drawn again');
+  assert.deepEqual([fold('handbook/').open, fold('Thư mục gốc').open], [true, false], 'the opened folder is still open, the other still closed');
+
+  // The list itself changing (another commit) draws it again too.
+  assert.equal((await send('/api/machine/knowledge', { v: 1, project, knowledge: knowledgeList('https://gitlab.example.com/team/kb', 'c'.repeat(40), ['b'.repeat(40)]) })).status, 200);
+  await page.go('Run');
+  await page.go('Thư viện');
+  await page.until(() => /cccccccc/.test(page.text()), 'the new commit');
+  assert.equal(fold('handbook/').open, true);
+
+  // A folder someone closed stays closed.
+  const shut = fold('handbook/');
+  shut.querySelector('summary').click();
+  await page.until(() => !shut.open, 'the folder closing');
+  await wait(60);
+  await page.go('Run');
+  await page.go('Thư viện');
+  await page.until(() => fold('handbook/') && fold('handbook/') !== shut, 'the list being drawn again');
+  assert.equal(fold('handbook/').open, false);
+  assert.deepEqual(page.problems, []);
+});
+
+test('the knowledge card names no machine once the machine that sent the list was removed', { timeout: 60_000 }, async t => {
+  const { open, send } = await site(t);
+  assert.equal((await send('/api/machine/knowledge', { v: 1, project, knowledge: knowledgeList('https://gitlab.example.com/team/kb') })).status, 200);
+  const page = await open();
+  await page.signIn('admin');
+  await page.go('Thư viện');
+  await page.until(() => /Tri thức · 3 tài liệu/.test(page.text()), 'the knowledge list');
+  assert.match(page.document.getElementById('knowledge-machines').textContent, /^Máy: PC <i>1<\/i> ở bbbbbbbb$/);
+
+  const call = async (path, method) => (await page.window.fetch(path, { method, headers: { 'X-Requested-With': 'xdev-ops' } })).json();
+  const { machines } = await call('/api/admin');
+  assert.deepEqual(await call(`/api/admin/machines/${machines[0].id}`, 'DELETE'), { ok: true });
+  await page.go('Run');
+  await page.go('Thư viện');
+  await page.until(() => !page.document.getElementById('knowledge-machines'), 'the line of machines going away');
+  assert.match(page.text(), /Tri thức · 3 tài liệu/, 'the documents stay');
+  assert.equal(page.document.querySelectorAll('#main details.fold').length, 2);
+  assert.deepEqual(page.problems, []);
+});
+
+test('the knowledge card says which host its button opens, and links files only on a GitHub or a GitLab host', { timeout: 60_000 }, async t => {
+  const { open, send } = await site(t);
+  const page = await open();
+  await page.signIn('admin');
+  const heads = [];
+  /** The card after a machine sent the list of a next commit with this remote: the button and the links of the files. */
+  const shown = async remote => {
+    const head = (heads.length + 1).toString(16).repeat(40);
+    assert.equal((await send('/api/machine/knowledge', { v: 1, project, knowledge: knowledgeList(remote, head, heads) })).status, 200);
+    heads.unshift(head);
+    await page.go('Run');
+    await page.go('Thư viện');
+    const card = () => [...page.document.querySelectorAll('#main section.card')].find(item => /^Tri thức/.test(item.querySelector('h2').textContent));
+    await page.until(() => card()?.querySelector('header').textContent.includes(head.slice(0, 8)), `the list of commit ${head.slice(0, 8)}`);
+    const button = card().querySelector('header a');
+    return { button: button && [button.textContent, button.getAttribute('href'), button.getAttribute('rel')], files: [...card().querySelectorAll('details.fold a')].map(link => link.getAttribute('href')).sort() };
+  };
+
+  // A host that only has "gitlab" somewhere in its name is not GitLab: no address is made up for its files.
+  assert.deepEqual(await shown('https://notgitlab-phish.example/a/b'), { button: ['Mở kho · notgitlab-phish.example', 'https://notgitlab-phish.example/a/b', 'noopener noreferrer'], files: [] });
+  // The address a clone has ends in `.git`; the links do not.
+  assert.deepEqual(await shown('https://gitlab.example.com/team/kb.git'), {
+    button: ['Mở kho · gitlab.example.com', 'https://gitlab.example.com/team/kb', 'noopener noreferrer'],
+    files: [`https://gitlab.example.com/team/kb/-/blob/${heads[0]}/AGENTS.md`, `https://gitlab.example.com/team/kb/-/blob/${heads[0]}/handbook/git%20flow.md`, `https://gitlab.example.com/team/kb/-/blob/${heads[0]}/handbook/mr.md`]
+  });
+  assert.deepEqual((await shown('https://github.com/team/kb.git/')).button, ['Mở kho · github.com', 'https://github.com/team/kb', 'noopener noreferrer']);
+  assert.equal((await shown('https://github.com/team/kb')).files[0], `https://github.com/team/kb/blob/${heads[0]}/AGENTS.md`);
+  assert.deepEqual((await shown('https://code.gitlab.company.example:8443/team/kb')).button.slice(0, 2), ['Mở kho · code.gitlab.company.example:8443', 'https://code.gitlab.company.example:8443/team/kb']);
+  // An address the server did not take leaves the list without a button and without links.
+  assert.deepEqual(await shown('http://gitlab.example.com/team/kb'), { button: null, files: [] });
+
+  // The page checks the address itself: whatever a server answers, only an https address becomes a link.
+  const answer = page.window.fetch;
+  let planted;
+  page.window.fetch = async (path, init) => {
+    const response = await answer(path, init);
+    if (!String(path).startsWith('/api/library')) return response;
+    const data = await response.json();
+    return new Response(JSON.stringify({ ...data, knowledge: { ...data.knowledge, remote: planted } }), { status: response.status });
+  };
+  for (planted of ['javascript:alert(1)', 'http://gitlab.example.com/team/kb', 'gitlab.example.com/team/kb', 'https://gitlab.example.com/team/kb']) {
+    assert.deepEqual(await shown('https://github.com/team/kb'), planted.startsWith('https:')
+      ? { button: ['Mở kho · gitlab.example.com', planted, 'noopener noreferrer'], files: ['AGENTS.md', 'handbook/git%20flow.md', 'handbook/mr.md'].map(file => `${planted}/-/blob/${heads[0]}/${file}`) }
+      : { button: null, files: [] }, planted);
+  }
+  assert.deepEqual(page.problems, []);
+});

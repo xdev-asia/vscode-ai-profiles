@@ -271,14 +271,22 @@ export function registerObserve(
     return { skills: squad.customizations.read().skills, memory: squad.memory.read(), artifacts };
   }
 
+  /** `head` is empty when the repository could not be read, so nothing was sent. */
   let knowledgeSent: { at: number; head: string; documents: number; kept?: boolean; error?: string } | undefined;
 
   /**
    * Sends the list of documents of the knowledge repository: paths and titles, no content. The server keeps the
-   * list of the newest commit. A server that does not take it is not a failed sync.
+   * list of the newest commit. A server that does not take it is not a failed sync, and neither is a repository
+   * that could not be read: the status says so.
    */
   async function sendKnowledge(link: Link): Promise<void> {
-    const found = await knowledge?.().catch(() => undefined);
+    let found: { index: KnowledgeIndex } | undefined;
+    try {
+      found = await knowledge?.();
+    } catch (error) {
+      knowledgeSent = { at: Date.now(), head: '', documents: 0, error: `The knowledge repository could not be read: ${error instanceof Error ? error.message : String(error)}`.slice(0, 500) };
+      return;
+    }
     if (!found) {
       knowledgeSent = undefined;
       return;
@@ -455,7 +463,7 @@ export function registerObserve(
       library: flag('library') ? { lastSyncAt: library ? new Date(library.time).toISOString() : undefined, summary: library?.summary || undefined, error: library?.error } : undefined,
       // The knowledge repository: the commit this machine's list was read at, and whether the web keeps that list or a newer one.
       knowledge: flag('library') && knowledgeSent ? {
-        sentAt: new Date(knowledgeSent.at).toISOString(), head: knowledgeSent.head, documents: knowledgeSent.documents,
+        ...(knowledgeSent.head ? { sentAt: new Date(knowledgeSent.at).toISOString(), head: knowledgeSent.head, documents: knowledgeSent.documents } : {}),
         ...(knowledgeSent.error ? { error: knowledgeSent.error } : { state: knowledgeSent.kept ? 'The web shows this list.' : 'The web keeps the list of a newer commit; this clone is behind.' })
       } : undefined
     };

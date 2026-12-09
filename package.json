@@ -1430,7 +1430,7 @@
           "properties": {
             "folder": {
               "type": "string",
-              "description": "A folder of this workspace by name, or an absolute path."
+              "description": "A folder of this workspace, by name. The setting alone opens nothing: choose the folder with “xDev AI: Choose Knowledge Repository”, which also covers include and entry."
             },
             "entry": {
               "type": "string",

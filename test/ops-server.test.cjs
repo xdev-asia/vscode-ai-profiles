@@ -5,6 +5,7 @@ const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { test } = require('node:test');
 const { setTimeout: wait } = require('node:timers/promises');
+const { Library } = require('../server/library.cjs');
 const { createOps } = require('../server/ops-server.cjs');
 const { readPayload, PayloadError } = require('../server/store.cjs');
 
@@ -689,4 +690,246 @@ test('a payload is read field by field: unknown and oversized values never reach
   assert.deepEqual(read.documents.map(item => item.name), ['Design']);
   assert.ok(read.live[0].items[0].x.length <= 300);
   assert.equal(read.live[0].items[0].k, 'tool', 'an unknown kind of line becomes a plain tool call');
+});
+
+/* ---------- The knowledge repository ---------- */
+const commit = letter => letter.repeat(40);
+/** The list of documents of a knowledge repository as a machine sends it. */
+const knowledge = (head, extra = {}) => ({
+  head, recent: [head], remote: 'https://github.com/team/kb', branch: 'main', headDate: '2026-12-09T10:00:00+07:00', total: 1,
+  entries: [{ path: 'A.md', title: `Doc of ${head.slice(0, 4)}`, size: 1 }], ...extra
+});
+const listOf = async (page, w = '') => (await page(`/api/library${w && `?w=${w}`}`)).data.knowledge;
+/** A library of its own, with a clock that stands still on 2026-12-11. */
+function shelfOnly(t, now = Date.parse('2026-12-11T00:00:00Z')) {
+  const dir = mkdtempSync(join(tmpdir(), 'xdev-lib-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return { dir, library: new Library(dir, () => now) };
+}
+const pc = name => ({ id: name, label: name });
+
+test('the knowledge list is removed by a lead, not by a member or a viewer', async t => {
+  const site = await withAdmin(t);
+  const lead = await site.addUser('lan', 'Lead'), member = await site.addUser('linh', 'Member'), viewer = await site.addUser('khach', 'Viewer');
+  const linhPc = await site.addMachine('linh');
+  const sent = await linhPc.send('/api/machine/knowledge', { v: 1, project: { id: projectA, name: 'shop-api' }, knowledge: knowledge(commit('a')) });
+  assert.deepEqual([sent.status, sent.data], [200, { ok: true, kept: true, head: commit('a') }]);
+  assert.equal((await listOf(member)).head, commit('a'));
+
+  const forget = page => page('/api/library/knowledge/forget', {});
+  assert.equal((await forget(member)).status, 403);
+  assert.equal((await forget(viewer)).status, 403);
+  assert.equal((await forget(site.browser())).status, 401, 'and not without a session');
+  assert.equal((await listOf(lead)).head, commit('a'), 'a refused request removes nothing');
+  assert.deepEqual([(await forget(lead)).status, await listOf(lead), await listOf(site.admin)], [200, undefined, undefined]);
+});
+
+test('each workspace has a knowledge list of its own, and a viewer gets none', async t => {
+  const site = await withAdmin(t), { admin, clock } = site;
+  const first = (await admin('/api/session')).data.workspaces[0].id, second = (await admin('/api/admin/workspaces', { name: 'Team B' })).data.workspace.id;
+  const linh = await site.addUser('linh', 'Member'), viewer = await site.addUser('khach', 'Viewer'), linhPc = await site.addMachine('linh');
+  const signIn = async (username, role) => {
+    assert.equal((await admin(`/api/admin/users?w=${second}`, { username, name: username, role, password })).status, 200);
+    const page = site.browser();
+    assert.equal((await page('/api/login', { username, password })).status, 200);
+    return page;
+  };
+  const bao = await signIn('bao', 'Member'), binh = await signIn('binh', 'Lead'), bich = await signIn('bich', 'Viewer');
+  const baoPc = site.machine((await admin(`/api/admin/machines?w=${second}`, { label: 'BAO-PC', owner: 'bao' })).data.token);
+
+  assert.equal((await linhPc.send('/api/ingest', picture(clock.now, projectA))).status, 200);
+  assert.equal((await linhPc.send('/api/machine/knowledge', { v: 1, project: { id: projectA }, knowledge: knowledge(commit('a')) })).status, 200);
+  assert.equal(await listOf(bao, first), undefined, 'a member of another workspace does not get the list by naming the workspace');
+  assert.equal(await listOf(bao), undefined);
+
+  // A machine sends into its own workspace, whatever project it names.
+  assert.equal((await baoPc('/api/machine/knowledge', { v: 1, project: { id: projectA }, knowledge: knowledge(commit('c'), { headDate: '2026-12-09T14:00:00+07:00' }) })).status, 409, 'a project of another workspace is refused');
+  const sent = await baoPc('/api/machine/knowledge', { v: 1, project: { id: projectB }, knowledge: knowledge(commit('b'), { headDate: '2026-12-09T14:00:00+07:00' }) });
+  assert.deepEqual([sent.status, sent.data], [200, { ok: true, kept: true, head: commit('b') }]);
+  const seen = list => list && [list.head, list.entries.map(entry => entry.title), list.machines.map(machine => machine.label)];
+  assert.deepEqual(seen(await listOf(linh)), [commit('a'), ['Doc of aaaa'], ['linh-pc']], 'the list of the first workspace is as it was');
+  assert.deepEqual(seen(await listOf(admin, first)), [commit('a'), ['Doc of aaaa'], ['linh-pc']]);
+  assert.deepEqual(seen(await listOf(admin, second)), [commit('b'), ['Doc of bbbb'], ['BAO-PC']]);
+  assert.deepEqual(seen(await listOf(bao, first)), [commit('b'), ['Doc of bbbb'], ['BAO-PC']], 'a member is served the workspace they are in');
+
+  // A viewer gets no list, in the workspace they are in or by naming another.
+  for (const [page, w] of [[viewer, ''], [viewer, second], [bich, ''], [bich, first]]) {
+    const { status, data } = await page(`/api/library${w && `?w=${w}`}`);
+    assert.deepEqual([status, 'knowledge' in data], [200, false]);
+  }
+
+  // A lead removes the list of the workspace they lead, not that of another.
+  assert.equal((await binh(`/api/library/knowledge/forget?w=${first}`, {})).status, 200);
+  assert.deepEqual([(await listOf(admin, first))?.head, await listOf(admin, second)], [commit('a'), undefined]);
+});
+
+test('a knowledge list is kept without an address that is not plain https, and within its limits', async t => {
+  const site = await withAdmin(t), linhPc = (await site.addUser('linh', 'Member'), await site.addMachine('linh'));
+  const send = list => linhPc.send('/api/machine/knowledge', { v: 1, project: { id: projectA }, knowledge: list });
+  for (const remote of ['javascript:alert(1)', 'http://github.com/team/kb', 'https://linh:token@github.com/team/kb', 'https://linh@github.com/team/kb', 'https://github.com/team/kb?private_token=x']) {
+    assert.equal((await site.admin('/api/library/knowledge/forget', {})).status, 200);
+    assert.equal((await send(knowledge(commit('a'), { remote }))).status, 200, remote);
+    const list = await listOf(site.admin);
+    assert.deepEqual([list.head, 'remote' in list, list.entries.length], [commit('a'), false, 1], remote);
+    assert.doesNotMatch(readFileSync(join(site.dataDir, 'library.json'), 'utf8'), /alert|token|linh@/, remote);
+  }
+  assert.equal((await send(knowledge(commit('a'), { remote: 'https://github.com/team/kb' }))).status, 200);
+  assert.equal((await listOf(site.admin)).remote, 'https://github.com/team/kb');
+
+  // 2,000 entries and 200 characters a title.
+  const entries = Array.from({ length: 2_001 }, (_, index) => ({ path: `docs/${index}.md`, title: index === 0 ? 'T'.repeat(201) : `Doc ${index}`, size: 1 }));
+  assert.equal((await send(knowledge(commit('a'), { entries, total: 2_001 }))).status, 200);
+  const list = await listOf(site.admin);
+  assert.deepEqual([list.entries.length, list.total, list.entries[0].title, list.entries.at(-1).path], [2_000, 2_001, 'T'.repeat(200), 'docs/1999.md']);
+});
+
+test('of two clones on different commits the list of the later commit is kept, by time and not by how the date is written', t => {
+  const { library } = shelfOnly(t), at = date => ({ headDate: date });
+  const head = () => library.knowledgeOf('w-1').head;
+  // 09:00 at +07:00 is 02:00 UTC: a commit of 03:00 UTC is an hour later.
+  assert.equal(library.setKnowledge('w-1', pc('m1'), 'Linh', knowledge(commit('a'), at('2026-12-09T09:00:00+07:00'))).kept, true);
+  assert.equal(library.setKnowledge('w-1', pc('m2'), 'Bảo', knowledge(commit('b'), at('2026-12-09T03:00:00Z'))).kept, true);
+  assert.equal(head(), commit('b'));
+
+  // 23:30 at -08:00 is 07:30 UTC of the next day: a commit of 01:00 at +07:00 on that next day is 18:00 UTC of the day before.
+  library.forgetKnowledge('w-1');
+  assert.equal(library.setKnowledge('w-1', pc('m1'), 'Linh', knowledge(commit('a'), at('2026-12-09T23:30:00-08:00'))).kept, true);
+  assert.equal(library.setKnowledge('w-1', pc('m2'), 'Bảo', knowledge(commit('b'), at('2026-12-10T01:00:00+07:00'))).kept, false);
+  assert.equal(head(), commit('a'));
+
+  // A commit the kept list has under its head never replaces it, whatever its date says.
+  library.forgetKnowledge('w-1');
+  library.setKnowledge('w-1', pc('m1'), 'Linh', knowledge(commit('a'), at('2026-12-01T10:00:00+07:00')));
+  assert.equal(library.setKnowledge('w-1', pc('m2'), 'Bảo', knowledge(commit('b'), { recent: [commit('b'), commit('a')], headDate: '2026-12-02T10:00:00+07:00' })).kept, true);
+  assert.equal(library.setKnowledge('w-1', pc('m1'), 'Linh', knowledge(commit('a'), at('2026-12-10T10:00:00+07:00'))).kept, false);
+  assert.equal(head(), commit('b'));
+  assert.deepEqual(library.knowledgeOf('w-1').machines.map(machine => [machine.label, machine.state]).sort(), [['m1', 'behind'], ['m2', 'current']]);
+  // A list without a date does not replace one of another line of commits; one with a date replaces one without.
+  assert.equal(library.setKnowledge('w-1', pc('m3'), 'Chi', knowledge(commit('c'), { headDate: undefined })).kept, false);
+  library.forgetKnowledge('w-1');
+  library.setKnowledge('w-1', pc('m3'), 'Chi', knowledge(commit('c'), { headDate: undefined }));
+  assert.equal(library.setKnowledge('w-1', pc('m1'), 'Linh', knowledge(commit('a'), at('2026-12-01T10:00:00+07:00'))).kept, true);
+});
+
+test('a date that is no date, or lies in the future, is not kept and does not hold the list', t => {
+  const { dir, library } = shelfOnly(t);
+  const real = '2026-12-10T10:00:00+07:00';
+  for (const wrong of ['9999-99-99T99:99', '2036-12-09T10:00:00+07:00', '2026-12-12T00:00:01Z']) {
+    library.forgetKnowledge('w-1');
+    // The list is taken, without the date.
+    const first = library.setKnowledge('w-1', pc('m1'), 'Linh', knowledge(commit('f'), { headDate: wrong, entries: [{ path: 'A.md', title: 'A', date: wrong }, { path: 'B.md', title: 'B', date: real }] }));
+    assert.deepEqual([first.kept, first.head], [true, commit('f')], wrong);
+    const kept = library.knowledgeOf('w-1');
+    assert.deepEqual(['headDate' in kept, kept.entries.map(entry => entry.date)], [false, [undefined, real]], wrong);
+    // A real commit of the repository replaces it.
+    assert.equal(library.setKnowledge('w-1', pc('m2'), 'Bảo', knowledge(commit('b'), { headDate: real })).kept, true, wrong);
+    assert.equal(library.knowledgeOf('w-1').headDate, real);
+    // And such a date does not win over a real one.
+    assert.equal(library.setKnowledge('w-1', pc('m1'), 'Linh', knowledge(commit('f'), { headDate: wrong })).kept, false, wrong);
+    assert.equal(library.knowledgeOf('w-1').head, commit('b'));
+  }
+  // A day ahead is a clock that is off, not a wrong date.
+  library.forgetKnowledge('w-1');
+  library.setKnowledge('w-1', pc('m1'), 'Linh', knowledge(commit('a'), { headDate: '2026-12-11T20:00:00Z' }));
+  assert.equal(library.knowledgeOf('w-1').headDate, '2026-12-11T20:00:00Z');
+
+  // A list that was kept with such a date before this rule gives way to a real commit too.
+  for (const wrong of ['9999-99-99T99:99', '2036-12-09T10:00:00+07:00']) {
+    writeFileSync(join(dir, 'library.json'), JSON.stringify({ v: 1, projects: [], knowledge: [['w-1', { ...knowledge(commit('f'), { headDate: wrong }), by: 'Linh', updated: 1, machines: {} }]] }));
+    const loaded = new Library(dir, () => Date.parse('2026-12-11T00:00:00Z'));
+    assert.equal(loaded.setKnowledge('w-1', pc('m2'), 'Bảo', knowledge(commit('b'), { headDate: real })).kept, true, wrong);
+  }
+});
+
+test('a machine that was removed is no longer named with the knowledge list', async t => {
+  const site = await withAdmin(t), { admin } = site;
+  await site.addUser('linh', 'Member');
+  const one = await site.addMachine('linh', 'PC-1'), two = await site.addMachine('linh', 'PC-2');
+  for (const machine of [one, two]) assert.equal((await machine.send('/api/machine/knowledge', { v: 1, project: { id: projectA }, knowledge: knowledge(commit('a')) })).status, 200);
+  const machines = async () => (await listOf(admin))?.machines.map(machine => machine.label).sort();
+  assert.deepEqual(await machines(), ['PC-1', 'PC-2']);
+
+  assert.equal((await admin(`/api/admin/machines/${one.id}`, undefined, 'DELETE')).status, 200);
+  assert.deepEqual(await machines(), ['PC-2']);
+  assert.ok(!readFileSync(join(site.dataDir, 'library.json'), 'utf8').includes(one.id), 'and it is gone from what is kept');
+  assert.equal((await one.send('/api/machine/knowledge', { v: 1, project: { id: projectA }, knowledge: knowledge(commit('a')) })).status, 401);
+  assert.deepEqual(await machines(), ['PC-2']);
+
+  // Removing a person removes their machines; the list of documents stays.
+  assert.equal((await admin('/api/admin/users/linh', undefined, 'DELETE')).status, 200);
+  assert.deepEqual([await machines(), (await listOf(admin)).head], [[], commit('a')]);
+});
+
+test('a project is named by a string: a list of ids is refused', async t => {
+  const site = await withAdmin(t), { admin, clock } = site;
+  const first = (await admin('/api/session')).data.workspaces[0].id, second = (await admin('/api/admin/workspaces', { name: 'Team B' })).data.workspace.id;
+  const mine = await site.addMachine('admin', 'PC-A');
+  const other = site.machine((await admin(`/api/admin/machines?w=${second}`, { label: 'PC-B', owner: 'admin' })).data.token);
+  assert.equal((await mine.send('/api/ingest', picture(clock.now, projectA))).status, 200);
+  assert.equal((await mine.send('/api/machine/library', { v: 1, project: { id: projectA, name: 'shop-api' }, memory: { upsert: [{ id: 'n-1', text: 'Note of A.' }] } })).status, 200);
+
+  // The project is of the first workspace: a machine of the second may not name it, as a string or wrapped in a list.
+  assert.equal((await other('/api/machine/knowledge', { v: 1, project: { id: projectA }, knowledge: knowledge(commit('b')) })).status, 409);
+  assert.equal((await other('/api/machine/knowledge', { v: 1, project: { id: [projectA] }, knowledge: knowledge(commit('b')) })).status, 400);
+  assert.equal((await other('/api/machine/library', { v: 1, project: { id: [projectA], name: 'x' }, memory: { upsert: [{ id: 'n-2', text: 'Note of B.' }] } })).status, 400);
+  assert.equal((await mine.send('/api/machine/knowledge', { v: 1, project: { id: [projectA] }, knowledge: knowledge(commit('a')) })).status, 400);
+  assert.deepEqual([await listOf(admin, first), await listOf(admin, second)], [undefined, undefined]);
+  const notes = async w => (await admin(`/api/library?w=${w}`)).data.projects.map(project => [project.id, project.memory.map(note => note.text)]);
+  assert.deepEqual([await notes(first), await notes(second)], [[[projectA, ['Note of A.']]], []]);
+});
+
+test('a document is listed once however its path is written, and the count of documents stays a sane number', t => {
+  const { library } = shelfOnly(t);
+  const sent = (extra = {}) => (library.setKnowledge('w-1', pc('m1'), 'Linh', knowledge(commit('a'), extra)), library.knowledgeOf('w-1'));
+  const twice = sent({ entries: [{ path: 'a/b.md', title: 'One' }, { path: 'a\\b.md', title: 'Two' }, { path: 'a\\c.md', title: 'Three' }, { path: 'a/c.md', title: 'Four' }] });
+  assert.deepEqual(twice.entries.map(entry => [entry.path, entry.title]), [['a/b.md', 'One'], ['a/c.md', 'Three']]);
+
+  const two = [{ path: 'a.md' }, { path: 'b.md' }];
+  assert.equal(sent({ entries: two, total: 468 }).total, 468);
+  assert.equal(sent({ entries: two, total: Number.MAX_SAFE_INTEGER }).total, 1_000_000);
+  assert.equal(sent({ entries: two, total: 1 }).total, 2, 'never less than the documents listed');
+  for (const total of [-5, 1.5, '468', null, undefined, Infinity]) assert.equal(sent({ entries: two, total }).total, 2, String(total));
+});
+
+test('a picture names its project by a string: a list of ids is refused, and the workspace that has the project keeps its runs', async t => {
+  const site = await withAdmin(t), { admin, clock } = site;
+  const first = (await admin('/api/session')).data.workspaces[0].id, second = (await admin('/api/admin/workspaces', { name: 'Team B' })).data.workspace.id;
+  // One person with a machine in each workspace: what the two machines send is kept under the same owner.
+  const mine = await site.addMachine('admin', 'PC-A');
+  const other = site.machine((await admin(`/api/admin/machines?w=${second}`, { label: 'PC-B', owner: 'admin' })).data.token);
+  assert.equal((await mine.send('/api/ingest', picture(clock.now, projectA, { live: live(clock.now, 2) }))).status, 200);
+  const stateOf = async w => (await admin(`/api/state?w=${w}`)).data;
+  const before = { first: await stateOf(first), second: await stateOf(second) };
+  assert.deepEqual([before.first.projects.map(project => project.id), before.first.runs.map(run => [run.id, run.p, run.title]), before.second.runs], [[projectA], [['run-1', projectA, 'Add /healthz']], []]);
+
+  const taken = { ...picture(clock.now, projectA), project: { id: [projectA], name: 'taken' } };
+  taken.runs[0].title = 'Not of this workspace';
+  const malformed = await other('/api/ingest', { ...taken, project: { id: 'not-a-project', name: 'taken' } });
+  assert.equal(malformed.status, 400);
+  assert.equal((await other('/api/ingest', { ...taken, project: { id: projectA, name: 'taken' } })).status, 409, 'named as it is, the project of another workspace is refused');
+  const refused = await other('/api/ingest', taken);
+  assert.deepEqual([refused.status, refused.data], [malformed.status, malformed.data], 'wrapped in a list, it is no project at all');
+  assert.equal((await mine.send('/api/ingest', { ...taken, project: { id: [projectA, projectA], name: 'taken' } })).status, 400);
+  assert.deepEqual({ first: await stateOf(first), second: await stateOf(second) }, before);
+  assert.equal((await admin(`/api/log?run=${encodeURIComponent(before.first.runs[0].key)}&w=${first}`)).status, 200, 'and the log of its run is still read');
+});
+
+test('every id of a picture is a string: a run, a workflow, a log or a document named otherwise is left out', () => {
+  const now = Date.parse('2026-12-09T08:00:00Z'), base = picture(now, projectA);
+  for (const id of [[projectA], [[projectA]], { toString: 1 }, 5, null, undefined]) assert.throws(() => readPayload({ ...base, project: { id, name: 'x' } }, now), PayloadError, JSON.stringify(id));
+
+  const run = id => ({ ...base.runs[0], id }), stages = base.workflow.stages;
+  const read = readPayload({
+    ...base,
+    runs: [run(['run-2']), run(5), run(null), run(undefined), run(true), run({ id: 'run-3' }), run('run-1')],
+    workflow: { ...base.workflow, runs: [['run-2'], 5, null, undefined, 'run-1'] },
+    live: [{ ...live(now, 1)[0], run: ['run-1'] }, { ...live(now, 1)[0], run: 5 }, { ...live(now, 1)[0], run: undefined }, live(now, 1)[0]],
+    documents: [{ workflow: ['wf-1'], name: 'Design', text: 'a' }, { workflow: 7, name: 'Design', text: 'b' }, { name: 'Design', text: 'c' }, { workflow: 'wf-1', name: 'Design', text: 'ok' }]
+  }, now);
+  assert.deepEqual(read.runs.map(item => item.id), ['run-1']);
+  assert.deepEqual([read.workflow.id, read.workflow.runs], ['wf-1', ['run-1']]);
+  assert.deepEqual(read.live.map(item => item.run), ['run-1']);
+  assert.deepEqual(read.documents.map(item => [item.workflow, item.text]), [['wf-1', 'ok']]);
+  for (const id of [['wf-1'], 5, null, undefined]) assert.equal(readPayload({ ...base, workflow: { id, title: 'x', stages, stage: 1 } }, now).workflow, undefined, JSON.stringify(id));
+  assert.equal(readPayload({ ...base, workflow: [{ id: 'wf-1', stages }] }, now).workflow, undefined);
 });
