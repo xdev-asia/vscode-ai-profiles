@@ -1,0 +1,316 @@
+const assert = require('node:assert/strict');
+const { mkdirSync, mkdtempSync, rmSync } = require('node:fs');
+const http = require('node:http');
+const Module = require('node:module');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { setTimeout: wait } = require('node:timers/promises');
+const { test } = require('node:test');
+const { createOps } = require('../server/ops-server.cjs');
+const { defaultSkills } = require('../dist/default-skills.js');
+const { SquadArtifacts } = require('../dist/squad-artifacts.js');
+const { SquadCustomizations } = require('../dist/squad-customizations.js');
+const { SquadMemory } = require('../dist/squad-memory.js');
+
+const password = 'correct horse 1';
+
+/**
+ * One VS Code for every machine of a test: `current` is the machine whose window is in front, and each machine has
+ * its own settings, folder, commands, and answers to the questions VS Code would ask.
+ */
+let current;
+const vscode = {
+  ConfigurationTarget: { Global: 1, Workspace: 2 },
+  ProgressLocation: { Notification: 15 },
+  Uri: { parse: value => ({ toString: () => value }) },
+  env: { openExternal: async uri => { current.opened.push(uri.toString()); return true; } },
+  workspace: {
+    get isTrusted() { return current.trusted; },
+    get workspaceFolders() { return [{ uri: { scheme: 'file', fsPath: current.folder } }]; },
+    getConfiguration: section => {
+      const machine = current;
+      return {
+        get: (key, fallback) => machine.settings[`${section}.${key}`] ?? fallback,
+        update: async (key, value) => { machine.settings[`${section}.${key}`] = value; }
+      };
+    }
+  },
+  window: {
+    showInputBox: async options => current.ask('input', options),
+    showQuickPick: async (items, options) => current.ask('pick', options, items),
+    showWarningMessage: async (message, ...rest) => current.ask('warning', { message, detail: rest[0]?.detail }, rest.filter(item => typeof item === 'string')),
+    showInformationMessage: async (message, ...rest) => current.ask('information', { message }, rest),
+    showErrorMessage: async message => current.ask('error', { message }),
+    withProgress: async (_options, task) => task()
+  },
+  commands: {
+    registerCommand: (name, run) => { current.commands.set(name, run); return { dispose() {} }; },
+    executeCommand: async (name, ...args) => current.commands.get(name)?.(...args)
+  }
+};
+const originalLoad = Module._load;
+Module._load = function (name, ...args) {
+  return name === 'vscode' ? vscode : originalLoad.call(this, name, ...args);
+};
+const { registerObserve } = require('../dist/observe-command.js');
+
+function memento() {
+  const values = new Map();
+  return { values, get: key => values.get(key), update: async (key, value) => { value === undefined ? values.delete(key) : values.set(key, value); } };
+}
+
+async function site(t) {
+  const root = mkdtempSync(join(tmpdir(), 'xdev-observe-'));
+  const ops = createOps({ dataDir: join(root, 'server'), scryptN: 1024, log: () => {} });
+  const server = http.createServer(ops.handle);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const machines = [];
+  t.after(async () => {
+    for (const machine of machines) for (const item of machine.context.subscriptions) item.dispose();
+    ops.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    rmSync(root, { recursive: true, force: true });
+  });
+  await ops.createUser({ username: 'admin', name: 'Admin', role: 'Admin', password });
+  let cookie = '';
+  const page = async (path, body, method) => {
+    const response = await fetch(base + path, {
+      method: method ?? (body ? 'POST' : 'GET'), headers: { 'X-Requested-With': 'xdev-ops', ...(body ? { 'Content-Type': 'application/json' } : {}), ...(cookie ? { Cookie: cookie } : {}) },
+      body: body ? JSON.stringify(body) : undefined
+    });
+    cookie = response.headers.get('set-cookie')?.split(';')[0] ?? cookie;
+    return response.json();
+  };
+  await page('/api/login', { username: 'admin', password });
+
+  /** A member's machine: its own account on the web, token, clone of the project, and xDev AI window. */
+  const machine = async name => {
+    await page('/api/admin/users', { username: name, name: name.toUpperCase(), role: 'Member', password });
+    const made = await page('/api/admin/machines', { label: `${name}-pc`, owner: name });
+    // Clones of one repository share its name; without a remote, the name is what makes them one project.
+    const folder = join(root, name, 'shop-api');
+    mkdirSync(folder, { recursive: true });
+    const storage = memento(), secrets = new Map(), asked = [], audited = [];
+    const squad = {
+      runs: [], busyRuns: [], activity: undefined, refreshed: [],
+      snapshot() { return { runs: this.runs, busyRuns: this.busyRuns, workflow: undefined, plan: undefined }; },
+      currentStep: () => 0,
+      stepActivity: async () => squad.activity,
+      workflowReport: () => '# Report',
+      customizations: new SquadCustomizations(storage), memory: new SquadMemory(storage), artifacts: new SquadArtifacts(join(root, name, 'artifacts'))
+    };
+    squad.delivery = { skillsChanged: async () => { squad.refreshed.push('skills'); }, refresh: async () => { squad.refreshed.push('view'); } };
+    const self = {
+      name, id: made.machine.id, token: made.token, folder, trusted: true, settings: {}, commands: new Map(), opened: [], asked, audited, squad, answers: {},
+      ask(kind, options, items) {
+        asked.push({ kind, ...options });
+        const answer = self.answers[kind];
+        return typeof answer === 'function' ? answer(options, items) : answer;
+      },
+      context: {
+        subscriptions: [], extension: { packageJSON: { version: '0.38.0' } }, workspaceState: memento(),
+        secrets: { get: async key => secrets.get(key), store: async (key, value) => { secrets.set(key, value); }, delete: async key => { secrets.delete(key); } }
+      },
+      secrets,
+      /** Runs something as this machine's window. */
+      async as(task) {
+        current = self;
+        return task();
+      },
+      connect(extras = ['activity', 'documents', 'library']) {
+        self.answers = {
+          input: options => /address/.test(options.title) ? base : self.token,
+          pick: (_options, items) => items.filter(item => extras.includes(item.key)),
+          warning: (_options, buttons) => buttons[0]
+        };
+        return self.as(() => vscode.commands.executeCommand('xdevAi.observe.connect'));
+      }
+    };
+    machines.push(self);
+    current = self;
+    registerObserve(self.context, squad, { read: async () => [{ at: new Date().toISOString(), source: 'user', action: 'squad_send', ok: true, details: { prompt: 'private' } }], record: async (...entry) => { audited.push(entry); } },
+      async () => ({
+        accounts: [{ name: 'Max', provider: 'Claude Code', plan: 'max', state: 'ok', windows: [{ label: '5h', usedPercent: 10 }] }],
+        runs: squad.runs.map(item => ({ id: item.id, title: item.prompt, state: squad.busyRuns.includes(item.id) ? 'working' : 'waiting' }))
+      }));
+    return self;
+  };
+  return { base, page, machine, ops };
+}
+
+const run = (id, title, extra = {}) => ({
+  id, request: 'r', prompt: title, time: Date.now() - 60_000, status: 'active', sessions: [],
+  steps: [{ role: 'Implement', profile: 'a', brief: 'private brief', status: 'running', model: 'opus', effort: 'high', costUsd: 0.5, tokens: 100, ms: 1000 }], ...extra
+});
+
+test('connecting asks for the address, the token, and consent; then the project is sent, and stops when asked', { timeout: 60_000 }, async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { base, page, machine } = await site(t);
+  const a = await machine('linh');
+  a.squad.runs = [run('run-1', 'Add /healthz')];
+
+  // Settings alone send nothing: a repository could carry them in .vscode/settings.json.
+  Object.assign(a.settings, { 'xdevAi.observe.enabled': true, 'xdevAi.observe.url': base });
+  const before = await a.as(() => a.squad.observe.status());
+  assert.equal(before.connected, false);
+  assert.match(before.reason, /No token is saved/);
+  await assert.rejects(a.as(() => a.squad.observe.push()), /No token is saved/);
+  assert.equal((await page('/api/state')).runs.length, 0);
+
+  // Declining the consent question saves nothing.
+  a.answers = { input: options => /address/.test(options.title) ? base : a.token, pick: (_options, items) => items, warning: () => undefined };
+  await a.as(() => vscode.commands.executeCommand('xdevAi.observe.connect'));
+  assert.equal(a.secrets.size, 0);
+  assert.equal((await a.as(() => a.squad.observe.status())).connected, false);
+
+  // A token the server does not know is reported, not saved.
+  a.answers = { input: options => /address/.test(options.title) ? base : `xdo_${'x'.repeat(43)}`, error: () => undefined };
+  await a.as(() => vscode.commands.executeCommand('xdevAi.observe.connect'));
+  assert.match(a.asked.at(-1).message, /did not accept this token/);
+  assert.equal(a.secrets.size, 0);
+
+  a.asked.length = 0;
+  await a.connect(['activity']);
+  const consent = a.asked.find(item => item.kind === 'warning');
+  assert.match(consent.message, /^Send this project to http:\/\/127\.0\.0\.1/);
+  assert.match(consent.detail, /signs this machine in as LINH, machine “linh-pc”/);
+  assert.match(consent.detail, /live log of working steps/);
+  assert.doesNotMatch(consent.detail, /Squad memory/);
+  assert.match(consent.detail, /Never sent: API keys/);
+  assert.ok(a.asked.find(item => item.kind === 'input' && /token/.test(item.title)).password, 'the token is typed into a password box');
+  assert.deepEqual([a.settings['xdevAi.observe.enabled'], a.settings['xdevAi.observe.activity'], a.settings['xdevAi.observe.documents'], a.settings['xdevAi.observe.library']], [true, true, false, false]);
+  assert.deepEqual(a.audited.map(entry => entry[1]), ['observe_connect']);
+
+  const state = await page('/api/state');
+  assert.deepEqual(state.runs.map(item => [item.title, item.machine, item.cost]), [['Add /healthz', 'linh-pc', 0.5]]);
+  assert.deepEqual(state.projects.map(item => item.name), ['shop-api']);
+  assert.ok(!JSON.stringify(state).includes('private'), 'briefs and audit details stay on the machine');
+
+  const status = await a.as(() => a.squad.observe.status());
+  assert.equal(status.connected, true);
+  assert.deepEqual(status.sends, { liveLog: true, stageDocuments: false, library: false });
+  assert.equal(status.lastResult, 'sent');
+  assert.ok(!JSON.stringify(status).includes(a.token), 'the status never shows the token');
+  await assert.rejects(a.as(() => a.squad.observe.syncLibrary()), /library is not shared/);
+
+  // A teammate commits the setting that shares the library: on this computer, where it was not agreed to, nothing changes.
+  a.settings['xdevAi.observe.library'] = true;
+  a.settings['xdevAi.observe.documents'] = true;
+  const widened = await a.as(() => a.squad.observe.status());
+  assert.deepEqual(widened.sends, { liveLog: true, stageDocuments: false, library: false });
+  assert.deepEqual(widened.notAgreed, ['xdevAi.observe.documents', 'xdevAi.observe.library']);
+  await assert.rejects(a.as(() => a.squad.observe.syncLibrary()), /library is not shared/);
+  // And a setting that points somewhere else sends nothing there: the token belongs to the address it was typed for.
+  a.settings['xdevAi.observe.url'] = 'https://elsewhere.example';
+  assert.match((await a.as(() => a.squad.observe.status())).reason, /No token is saved for this address/);
+  Object.assign(a.settings, { 'xdevAi.observe.url': base, 'xdevAi.observe.library': false, 'xdevAi.observe.documents': false });
+
+  // While a step works and its log is shared, each look sends the new lines; a quiet window waits for its interval.
+  a.squad.busyRuns = ['run-1'];
+  a.squad.activity = { source: 'live', since: Date.now() - 30_000, step: 0, role: 'Implement', counts: { reads: 1, edits: 0, commands: 1, problems: 0 }, total: 2, items: [
+    { n: 1, kind: 'read', text: 'src/app.ts', time: Date.now() - 20_000 }, { n: 2, kind: 'run', text: 'curl -H "Authorization: Bearer abcdef0123456789" https://x', time: Date.now() - 10_000 }
+  ] };
+  current = a;
+  t.mock.timers.tick(5_000);
+  let live;
+  for (let attempt = 0; attempt < 100 && !live; attempt++) {
+    await wait(20);
+    live = (await page('/api/state')).runs[0].live;
+  }
+  const lines = live.tail.filter(item => item.k !== 'step').map(item => [item.k, item.x]);
+  assert.deepEqual(lines[0], ['read', 'src/app.ts']);
+  assert.match(lines[1][1], /^curl -H "Authorization: \*\*\*.*https:\/\/x$/);
+  assert.ok(!lines[1][1].includes('abcdef0123456789'), 'a token in a command is hidden before it leaves the machine');
+
+  // The token of a machine the admin revoked is refused: the user is told once, and nothing more is sent.
+  await page(`/api/admin/machines/${a.id}`, undefined, 'DELETE');
+  a.asked.length = 0;
+  a.answers = {};
+  await assert.rejects(a.as(() => a.squad.observe.push()), /did not accept the token/);
+  await assert.rejects(a.as(() => a.squad.observe.push()), /did not accept the token/);
+  assert.equal(a.asked.filter(item => item.kind === 'warning' && /no longer accepts/.test(item.message)).length, 1);
+
+  await a.as(() => vscode.commands.executeCommand('xdevAi.observe.disconnect'));
+  assert.equal(a.settings['xdevAi.observe.enabled'], false);
+  assert.equal((await a.as(() => a.squad.observe.status())).connected, false);
+});
+
+test('the library goes up from one machine and comes down on another, with removals and conflicts', { timeout: 60_000 }, async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { page, machine } = await site(t);
+  const a = await machine('linh'), b = await machine('khoa');
+  for (const one of [a, b]) await one.squad.customizations.addDefaults(defaultSkills);
+  await a.squad.customizations.saveSkill({ name: 'API rules', description: 'Always', instructions: 'Use problem+json.', enabled: true });
+  await a.squad.memory.add(['Use pnpm, not npm.'], 'You');
+  await a.squad.artifacts.save({ name: 'Design', kind: 'markdown', description: 'The design', content: '# Design v1' }, 'Linh');
+  await b.squad.customizations.saveSkill({ name: 'Khoa style', instructions: 'Tabs.', enabled: true });
+  await b.squad.memory.add(['use  PNPM, not npm.', 'Node 24 only.'], 'You');
+
+  await a.connect();
+  const shelf = async () => (await page('/api/library')).projects[0];
+  assert.deepEqual((await shelf()).skills.map(item => item.name).sort(), ['API rules', 'Tasks: Spec Kit', 'Tasks: Superpowers plan']);
+  assert.deepEqual((await shelf()).memory.map(item => item.text), ['Use pnpm, not npm.']);
+  assert.deepEqual((await shelf()).artifacts.map(item => [item.name, item.by]), [['Design', 'LINH']]);
+
+  await b.connect();
+  const names = one => one.squad.customizations.read().skills.map(item => item.name).sort();
+  assert.deepEqual(names(b), ['API rules', 'Khoa style', 'Tasks: Spec Kit', 'Tasks: Superpowers plan']);
+  assert.equal(b.squad.customizations.read().skills.find(item => item.name === 'API rules').enabled, true);
+  assert.deepEqual(b.squad.memory.read().map(item => item.text).sort(), ['Node 24 only.', 'use PNPM, not npm.'], 'a note both wrote is not doubled');
+  const copy = await b.squad.artifacts.read('Design');
+  assert.deepEqual([copy.content, copy.kind, copy.description, copy.author], ['# Design v1', 'markdown', 'The design', 'LINH']);
+  assert.ok(b.squad.refreshed.includes('skills'), 'the accounts get the new skills');
+  assert.deepEqual(b.audited.at(-1).slice(0, 3), ['team', 'observe_library_sync', true]);
+
+  const sync = one => one.as(() => one.squad.observe.syncLibrary());
+  assert.deepEqual(await sync(b), { sent: 0, received: 0, removed: 0, conflicts: 0, summary: 'In step with the operations web' });
+  const first = await sync(a);
+  assert.deepEqual([first.sent, first.received, first.removed], [0, 2, 0]);
+  assert.deepEqual(names(a), ['API rules', 'Khoa style', 'Tasks: Spec Kit', 'Tasks: Superpowers plan']);
+  assert.deepEqual(a.squad.memory.read().map(item => item.text).sort(), ['Node 24 only.', 'Use pnpm, not npm.']);
+  assert.equal((await sync(a)).summary, 'In step with the operations web');
+
+  // Linh changes the document and a skill; Khoa deletes a skill and a note. Each change reaches the other machine.
+  await a.squad.artifacts.save({ name: 'Design', kind: 'markdown', description: 'The design', content: '# Design v2' }, 'Linh');
+  const rules = a.squad.customizations.read().skills.find(item => item.name === 'API rules');
+  await a.squad.customizations.saveSkill({ ...rules, instructions: 'Use problem+json. Paginate with cursors.' });
+  await sync(a);
+  await b.squad.customizations.removeSkill(b.squad.customizations.read().skills.find(item => item.name === 'Khoa style').id);
+  await b.squad.memory.remove(b.squad.memory.read().find(item => item.text === 'Node 24 only.').id);
+  const second = await sync(b);
+  assert.deepEqual([second.sent, second.received, second.removed], [0, 2, 2]);
+  assert.equal((await b.squad.artifacts.read('Design')).content, '# Design v2');
+  assert.match(b.squad.customizations.read().skills.find(item => item.name === 'API rules').instructions, /cursors/);
+  const third = await sync(a);
+  assert.deepEqual([third.sent, third.received, third.removed], [0, 0, 2]);
+  assert.deepEqual(names(a), ['API rules', 'Tasks: Spec Kit', 'Tasks: Superpowers plan']);
+  assert.deepEqual(a.squad.memory.read().map(item => item.text), ['Use pnpm, not npm.']);
+
+  // Both change the same skill: each keeps their own, and the one who syncs second also gets the other's as a copy that is off.
+  const edit = async (one, text) => one.squad.customizations.saveSkill({ ...one.squad.customizations.read().skills.find(item => item.name === 'API rules'), instructions: text });
+  await edit(a, 'Linh says.');
+  await edit(b, 'Khoa says.');
+  await sync(a);
+  const clash = await sync(b);
+  assert.equal(clash.conflicts, 1);
+  assert.match(clash.summary, /1 skill conflict kept as “\(sync copy\)”/);
+  assert.deepEqual(b.squad.customizations.read().skills.filter(item => /API rules/.test(item.name)).map(item => [item.name, item.instructions, item.enabled]),
+    [['API rules', 'Khoa says.', true], ['API rules (sync copy)', 'Linh says.', false]]);
+  assert.ok(!(await shelf()).skills.some(item => /sync copy/.test(item.name)), 'the copy stays on that machine');
+  await sync(a);
+  assert.equal(a.squad.customizations.read().skills.find(item => item.name === 'API rules').instructions, 'Khoa says.');
+
+  // A server that lost its library is filled again from the machines; nothing is deleted on them.
+  const count = names(a).length;
+  const send = body => fetch(`${a.settings['xdevAi.observe.url']}/api/machine/library`, { method: 'POST', headers: { Authorization: `Bearer ${a.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const all = await shelf();
+  await send({ v: 1, project: { id: all.id, name: all.name }, skills: { remove: all.skills.map(item => item.name) }, memory: { remove: all.memory.map(item => item.id) }, artifacts: { remove: all.artifacts.map(item => item.name) } });
+  assert.equal((await shelf()).skills.length, 0);
+  const refill = await sync(a);
+  assert.equal(refill.removed, 0);
+  assert.equal(names(a).length, count);
+  assert.equal((await shelf()).skills.length, count);
+  assert.equal((await shelf()).artifacts.length, 1);
+});

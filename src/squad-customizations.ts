@@ -23,6 +23,8 @@ interface Customizations {
   /** Content hash of each skill (by name) at the last folder sync, for three-way merges. */
   syncBase?: Record<string, string>;
   lastSync?: { time: number; folder: string; summary: string };
+  /** Names of the default skills this workspace was given, so one the user deleted is not added again. */
+  seeded?: string[];
 }
 
 const storageKey = 'squadCustomizations.v1';
@@ -100,6 +102,30 @@ export class SquadCustomizations {
       state.syncBase = syncBase;
       state.lastSync = lastSync;
     });
+  }
+
+  /**
+   * Adds the default skills this workspace has not been given yet, and returns how many. With `again`, also
+   * those the user deleted. A skill of the same name is left as it is.
+   */
+  addDefaults(defaults: readonly Pick<Skill, 'name' | 'description' | 'instructions'>[], again = false): Promise<number> {
+    let added = 0;
+    return this.update(state => {
+      const seeded = new Set(state.seeded ?? []);
+      for (const skill of defaults) {
+        const given = seeded.has(skill.name);
+        seeded.add(skill.name);
+        if ((given && !again) || state.skills.length >= skillLimit || state.skills.some(candidate => candidate.name.toLowerCase() === skill.name.toLowerCase())) continue;
+        state.skills.push({ id: randomUUID(), ...skill, enabled: true });
+        added++;
+      }
+      state.seeded = [...seeded];
+    }).then(() => added);
+  }
+
+  /** Replaces the skill list after a sync with the operations web. The folder sync keeps its own base. */
+  replaceSkills(skills: Skill[]): Promise<void> {
+    return this.update(state => { state.skills = skills.slice(0, skillLimit); });
   }
 
   removeSkill(id: unknown): Promise<void> {

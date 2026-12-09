@@ -306,6 +306,39 @@
         "enablement": "isWorkspaceTrusted"
       },
       {
+        "command": "xdevAi.observe.connect",
+        "title": "Connect Operations Web",
+        "category": "xDev AI",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "xdevAi.observe.disconnect",
+        "title": "Disconnect Operations Web",
+        "category": "xDev AI"
+      },
+      {
+        "command": "xdevAi.observe.push",
+        "title": "Send to Operations Web Now",
+        "category": "xDev AI",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "xdevAi.observe.syncLibrary",
+        "title": "Sync Library with Operations Web",
+        "category": "xDev AI",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "xdevAi.observe.open",
+        "title": "Open Operations Web",
+        "category": "xDev AI"
+      },
+      {
+        "command": "xdevAi.squad.addDefaultSkills",
+        "title": "Add Default Skills",
+        "category": "xDev AI"
+      },
+      {
         "command": "xdevAi.squad.mcp",
         "title": "Open MCP Settings",
         "category": "xDev AI",
@@ -1347,6 +1380,38 @@
           "type": "boolean",
           "default": false,
           "markdownDescription": "Publish the SDLC report to the Notion documents page when you approve the Release stage. Needs a trusted workspace and **Connect Notion**."
+        },
+        "xdevAi.observe.enabled": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Send this project to your team's operations web (see `server/` in the xDev AI repository): run titles; each step's role, model, effort, state, tokens, cost and time; the workflow's stage; account names with quota percentages; and the audit log's actions. Never API keys, sign-in data, source code, diffs, prompts, or chat text. Nothing is sent until you run **xDev AI: Connect Operations Web**, which saves the machine token and asks you to agree for this project."
+        },
+        "xdevAi.observe.url": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Address of the operations web, set by **xDev AI: Connect Operations Web**. The machine token is saved for one address and is sent nowhere else: after changing this, connect again."
+        },
+        "xdevAi.observe.intervalSeconds": {
+          "type": "integer",
+          "default": 60,
+          "minimum": 15,
+          "maximum": 3600,
+          "markdownDescription": "Seconds between two sends to the operations web. A picture that did not change is sent again only every five minutes. While a step works and `xdevAi.observe.activity` is on, its log is sent every few seconds."
+        },
+        "xdevAi.observe.activity": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Also send the live log of working steps, so teammates can watch a task on the operations web: the files a worker reads and edits, its searches, and the commands it runs. File contents are never sent, and common secret shapes in a command are hidden."
+        },
+        "xdevAi.observe.documents": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Also send the approved result of each workflow stage and the SDLC report, which the operations web keeps after this machine cleans up."
+        },
+        "xdevAi.observe.library": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Keep this project's skills, Squad memory, and shared artifacts in step with the operations web: what changes here goes up, and teammates' changes come down to this machine about once a minute. Skills and notes that come down are given to your agents as instructions, so turn this on only for a server and a team you trust. When you and a teammate both changed a skill, yours is kept and theirs is added as a disabled “(sync copy)”."
         }
       }
     }

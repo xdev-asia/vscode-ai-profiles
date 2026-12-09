@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="vi" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xDev AI · Trung tâm điều hành</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+
+<section id="login" aria-label="Đăng nhập" hidden>
+  <div class="pitch night">
+    <div class="mark" id="login-mark">xDev AI</div>
+    <div>
+      <h1>Trung tâm <span class="grad">điều hành</span></h1>
+      <p>Một nơi để cả nhóm xem mọi run, mọi workflow và chi phí AI, theo dõi task đang chạy, và giữ lại lịch sử sau khi máy của từng người đã dọn.</p>
+    </div>
+    <ul>
+      <li>Run của cả nhóm, đang chạy và đang chờ người</li>
+      <li>Log trực tiếp của từng task đang chạy</li>
+      <li>Chi phí theo role, model, effort, người và dự án</li>
+      <li>Skills, bộ nhớ và tài liệu dự án dùng chung, tự đồng bộ về từng máy</li>
+      <li>Chỉ xem: duyệt, merge, deploy vẫn ở VS Code và MCP</li>
+    </ul>
+  </div>
+  <div class="signin">
+    <form id="login-form" hidden>
+      <h2>Đăng nhập</h2>
+      <label class="field"><span>Tên đăng nhập</span><input id="user" name="username" required autocomplete="username" autocapitalize="none" spellcheck="false"></label>
+      <label class="field"><span>Mật khẩu</span><input id="pass" name="password" type="password" required autocomplete="current-password"></label>
+      <button class="btn primary" type="submit">Đăng nhập</button>
+      <p class="msg" id="login-msg" role="alert"></p>
+      <p class="hint">Tài khoản do Admin của máy chủ này cấp. Quên mật khẩu thì nhờ Admin đặt lại.</p>
+    </form>
+    <form id="setup-form" hidden>
+      <h2>Tạo tài khoản quản trị đầu tiên</h2>
+      <p class="setup-note">Máy chủ này chưa có tài khoản nào. Mã thiết lập được in ra ở cửa sổ đang chạy máy chủ.</p>
+      <label class="field"><span>Mã thiết lập</span><input name="code" required autocomplete="off" spellcheck="false"></label>
+      <label class="field"><span>Tên đăng nhập</span><input name="username" required autocomplete="username" autocapitalize="none" spellcheck="false" value="admin"></label>
+      <label class="field"><span>Tên hiển thị</span><input name="name" required autocomplete="name"></label>
+      <label class="field"><span>Mật khẩu (từ 10 ký tự)</span><input name="password" type="password" required minlength="10" autocomplete="new-password"></label>
+      <button class="btn primary" type="submit">Tạo tài khoản</button>
+      <p class="msg" id="setup-msg" role="alert"></p>
+    </form>
+  </div>
+</section>
+
+<div id="app" hidden>
+  <aside class="side">
+    <div class="mark" id="side-mark"><span>xDev AI<small>Điều hành</small></span></div>
+    <nav id="nav" aria-label="Màn hình"></nav>
+    <div class="foot">
+      <button class="btn" id="password" type="button">Đổi mật khẩu</button>
+      <button class="btn" id="theme" type="button">Giao diện: tối</button>
+    </div>
+  </aside>
+  <div>
+    <header class="top">
+      <h1 id="title">Điều hành</h1>
+      <div class="filters" role="group" aria-label="Bộ lọc cho mọi số liệu bên dưới">
+        <span class="seg" id="range"></span>
+        <select id="f-project" aria-label="Dự án"></select>
+        <select id="f-member" aria-label="Thành viên"></select>
+      </div>
+      <span class="live" id="live"><span class="pulse"></span><span id="clock"></span></span>
+      <span class="who"><span class="avatar" id="avatar"></span><span><b id="who-name"></b> · <span class="sub" id="who-role"></span></span>
+        <button class="btn" id="logout" type="button">Đăng xuất</button></span>
+    </header>
+    <main id="main"></main>
+  </div>
+</div>
+<aside id="drawer" hidden aria-label="Chi tiết"></aside>
+<div id="tip" hidden role="status"></div>
+<noscript>Trang này cần JavaScript.</noscript>
+<script src="/app.js"></script>
+</body>
+</html>

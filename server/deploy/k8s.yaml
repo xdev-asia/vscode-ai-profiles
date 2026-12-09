@@ -1,0 +1,134 @@
+# The operations web on Kubernetes: one pod, its data on a volume, reached through Traefik.
+# Applied with the kustomization in the folder above, which also puts the server's files in two ConfigMaps:
+#
+#   kubectl apply -k server
+#
+# Before applying, set the host name in the IngressRoute below. TLS comes from Traefik's default certificate.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: xdev-ops
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: xdev-ops-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: xdev-ops
+  labels:
+    app: xdev-ops
+spec:
+  # The server keeps its data in files and its sessions in memory: one pod, stopped before the next one starts.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: xdev-ops
+  template:
+    metadata:
+      labels:
+        app: xdev-ops
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: xdev-ops
+          image: node:22-alpine
+          # A ConfigMap is mounted as links, so the files are copied to one plain folder that Node runs from.
+          # --trust-proxy: Traefik adds HTTPS and the X-Forwarded-* headers.
+          command:
+            - sh
+            - -c
+            - >-
+              cp -L /src/server/* /app/ && mkdir -p /app/public && cp -L /src/public/* /app/public/ &&
+              exec node /app/ops-server.cjs --host 0.0.0.0 --port 8787 --data /data --trust-proxy
+          ports:
+            - name: http
+              containerPort: 8787
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 50m
+              memory: 96Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: server
+              mountPath: /src/server
+              readOnly: true
+            - name: public
+              mountPath: /src/public
+              readOnly: true
+            - name: app
+              mountPath: /app
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: server
+          configMap:
+            name: xdev-ops-server
+        - name: public
+          configMap:
+            name: xdev-ops-public
+        - name: app
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        - name: data
+          persistentVolumeClaim:
+            claimName: xdev-ops-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: xdev-ops
+spec:
+  selector:
+    app: xdev-ops
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: xdev-ops
+spec:
+  entryPoints: [websecure]
+  routes:
+    - kind: Rule
+      match: Host(`ops.example.com`)
+      services:
+        - name: xdev-ops
+          port: 80
+  tls: {}

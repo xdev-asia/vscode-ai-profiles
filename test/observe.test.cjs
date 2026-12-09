@@ -1,0 +1,304 @@
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const { observeAddress, observeConsent, observeDocuments, observePayload, observeProject, ObserveSender, observeTokenPattern, redactSecrets } = require('../dist/observe.js');
+const { artifactHash, emptyLibraryBase, libraryBase, noteHash, planCounts, planLibrarySync, syncAction } = require('../dist/observe-library.js');
+const { defaultSkills, taskSkills } = require('../dist/default-skills.js');
+const { skillHash } = require('../dist/skill-sync.js');
+const { SquadCustomizations } = require('../dist/squad-customizations.js');
+const serverLibrary = require('../server/library.cjs');
+
+const now = Date.parse('2026-12-09T08:00:00Z');
+
+test('every clone of a repository is one project, and credentials in a remote never name it', () => {
+  const https = observeProject('https://user:secret@GitLab.example.com/Team/Shop-API.git', 'folder');
+  assert.equal(https.id, observeProject('git@gitlab.example.com:team/shop-api.git', 'other').id);
+  assert.equal(https.id, observeProject('ssh://git@gitlab.example.com/team/shop-api', 'other').id);
+  assert.match(https.id, /^[0-9a-f]{16}$/);
+  assert.equal(https.name, 'Shop-API');
+  assert.notEqual(observeProject('https://gitlab.example.com/team/other.git', 'x').id, https.id);
+  const local = observeProject(undefined, 'Sandbox');
+  assert.equal(local.name, 'Sandbox');
+  assert.equal(local.id, observeProject('not a remote', 'sandbox').id);
+  assert.notEqual(local.id, https.id);
+});
+
+test('the address is http or https without credentials, and plain http off this machine is marked', () => {
+  assert.deepEqual(observeAddress(' https://ops.example.com/ '), { base: 'https://ops.example.com', insecure: false });
+  assert.deepEqual(observeAddress('http://ops.lan:8787/team/'), { base: 'http://ops.lan:8787/team', insecure: true });
+  assert.equal(observeAddress('http://127.0.0.1:8787').insecure, false);
+  for (const bad of ['', 'ops', 'ftp://ops.example.com', 'https://me:pw@ops.example.com', 'https://ops.example.com/?a=1', 'https://ops.example.com/#x', 5]) {
+    assert.throws(() => observeAddress(bad), /address/, String(bad));
+  }
+  assert.ok(observeTokenPattern.test(`xdo_${'a'.repeat(43)}`));
+  assert.ok(!observeTokenPattern.test('xdo_short'));
+});
+
+test('common secret shapes are hidden in a line that leaves the machine', () => {
+  const cases = {
+    'git clone https://bot:hunter2@gitlab.example.com/a/b.git': 'git clone https://***@gitlab.example.com/a/b.git',
+    'curl -H "Authorization: Bearer abcdef0123456789" https://x': /Authorization: \*\*\*|Bearer \*\*\*/,
+    'API_KEY=sk-abcdefghijklmnopqrstuv npm test': 'API_KEY=*** npm test',
+    'deploy --password "p w" --token=abc': /--password \*\*\* --token=\*\*\*/,
+    'echo ghp_abcdefghijklmnopqrstuvwxyz0123': 'echo ***',
+    'npm test': 'npm test'
+  };
+  for (const [input, expected] of Object.entries(cases)) {
+    const output = redactSecrets(input);
+    if (typeof expected === 'string') assert.equal(output, expected);
+    else assert.match(output, expected);
+    assert.doesNotMatch(output, /hunter2|abcdef0123456789|sk-abc|p w|ghp_/);
+  }
+});
+
+function source(extra = {}) {
+  const runs = [
+    {
+      id: 'r1', prompt: 'Add /healthz with token=abc123', time: now - 600_000, status: 'active', trees: [{ branch: 'xdev/squad/r1', pushed: { url: 'https://git.example.com/mr/7' } }],
+      steps: [
+        { role: 'Implement', status: 'done', model: 'opus', effort: 'high', attempts: 2, costUsd: 1.23456, tokens: 9000, ms: 120_000, brief: 'secret brief', summary: 'Done' },
+        { role: 'Review', status: 'blocked', question: 'Which file?', brief: 'secret brief' }
+      ],
+      verify: { time: now - 1000, checks: [{ ok: true }, { ok: false }] }
+    },
+    { id: 'r2', prompt: 'Old', title: 'Shipped', time: now - 9_000_000, finished: now - 8_000_000, status: 'done', steps: [{ role: 'Implement', status: 'done', costUsd: 0.5 }] }
+  ];
+  return {
+    now, extension: '0.38.0', project: { id: 'a'.repeat(16), name: 'shop' }, runs, currentStep: () => 1, planTasks: 2,
+    overview: {
+      accounts: [{ name: 'Max (jane.doe@example.com)', provider: 'Claude Code', plan: 'max', state: 'ok', windows: [{ label: '5h', usedPercent: 42.5, resetsAt: 'x' }] }],
+      runs: [{ id: 'r1', title: 'Add /healthz', state: 'blocked', question: 'Which file?' }]
+    },
+    workflow: { id: 'w1', brief: 'Readiness probe', approved: ['REQ-1: health', 'Design text'], version: 2, draft: 'draft', runs: ['r1'], time: now - 10_000_000, issue: { number: 12, title: 'Probe' } },
+    roleModels: { Review: 'sonnet' }, roleEfforts: {},
+    audit: [{ at: '2026-12-09T07:00:00Z', source: 'mcp', action: 'squad_send', ok: false, error: 'Bearer abcdef0123456789 refused', details: { prompt: 'private text' } }],
+    ...extra
+  };
+}
+
+test('the payload carries runs, steps, the workflow, quotas, and audit actions, and nothing a worker was told', () => {
+  const payload = observePayload(source());
+  assert.equal(payload.v, 1);
+  assert.equal(payload.sentAt, '2026-12-09T08:00:00.000Z');
+  assert.deepEqual(payload.runs[0], {
+    id: 'r1', title: 'Add /healthz', status: 'active', state: 'blocked', step: 1, startedAt: new Date(now - 600_000).toISOString(), finishedAt: undefined,
+    branch: 'xdev/squad/r1', note: 'Which file?', mergeRequest: 'https://git.example.com/mr/7', verify: { at: new Date(now - 1000).toISOString(), passed: 1, failed: 1 },
+    steps: [
+      { role: 'Implement', model: 'opus', effort: 'high', status: 'done', attempts: 2, costUsd: 1.2346, tokens: 9000, ms: 120_000 },
+      { role: 'Review', model: 'sonnet', effort: 'default', status: 'blocked', attempts: 0, costUsd: 0, tokens: 0, ms: 0 }
+    ]
+  });
+  assert.equal(payload.runs[1].title, 'Shipped');
+  assert.equal(payload.runs[1].steps[0].attempts, 1, 'a step that cost something ran once');
+  assert.deepEqual(payload.workflow, {
+    id: 'w1', title: 'Probe', stages: payload.workflow.stages, stage: 2, draft: true, planWaiting: false, startedAt: new Date(now - 10_000_000).toISOString(), issue: '#12', runs: ['r1']
+  });
+  assert.ok(payload.workflow.stages.length >= 4);
+  assert.deepEqual(payload.accounts, [{ name: 'Max (j…@example.com)', provider: 'Claude Code', plan: 'max', state: 'ok', windows: [{ label: '5h', usedPercent: 42.5 }] }]);
+  assert.deepEqual(payload.audit, [{ at: '2026-12-09T07:00:00Z', source: 'mcp', action: 'squad_send', ok: false, error: 'Bearer *** refused' }]);
+  assert.equal(payload.live, undefined);
+  assert.equal(payload.documents, undefined);
+  const text = JSON.stringify(payload);
+  for (const secret of ['secret brief', 'private text', 'jane.doe', 'abcdef0123456789', 'abc123']) assert.ok(!text.includes(secret), secret);
+});
+
+test('the live log and stage documents go only when given, with secrets hidden in log lines', () => {
+  const workflow = source().workflow;
+  const documents = observeDocuments(workflow, '# Report');
+  assert.deepEqual(documents.map(item => item.name), [...observePayload(source()).workflow.stages.slice(0, 2), 'Report']);
+  assert.deepEqual(observeDocuments(undefined, 'x'), []);
+  const payload = observePayload(source({
+    documents,
+    live: [{ run: 'r1', step: 0, role: 'Implement', since: now - 5000, counts: { reads: 1, edits: 0, commands: 1, problems: 0 }, items: [
+      { n: 1, kind: 'read', text: 'src/a.ts', time: now - 4000 }, { n: 2, kind: 'run', text: `curl -H "X: 1" https://bot:pw@host/x ${'y'.repeat(400)}`, time: now - 3000 }
+    ] }]
+  }));
+  assert.equal(payload.documents.length, 3);
+  assert.equal(payload.live[0].items[0].text, 'src/a.ts');
+  assert.match(payload.live[0].items[1].text, /https:\/\/\*\*\*@host/);
+  assert.ok(payload.live[0].items[1].text.length <= 240);
+});
+
+test('the sender skips an unchanged picture, sends only new log lines and documents, and waits longer after each failure', async () => {
+  let time = now;
+  const posts = [];
+  let answer = { status: 200 };
+  const sender = new ObserveSender(async body => { posts.push(body); return answer; }, () => time);
+  const live = n => [{ run: 'r1', step: 0, role: 'Implement', since: now - 5000, counts: { reads: n, edits: 0, commands: 0, problems: 0 }, items: Array.from({ length: n }, (_, index) => ({ n: index + 1, kind: 'read', text: `f${index}`, time: now })) }];
+  const documents = [{ workflow: 'w1', name: 'Requirements', text: 'REQ-1' }];
+  const picture = n => observePayload(source({ now: time, live: live(n), documents }));
+
+  assert.equal(await sender.send(picture(2)), 'sent');
+  assert.equal(posts[0].live[0].items.length, 2);
+  assert.equal(posts[0].documents.length, 1);
+  time += 5000;
+  assert.equal(await sender.send(picture(2)), 'unchanged', 'only the time of sending changed');
+  time += 5000;
+  assert.equal(await sender.send(picture(3)), 'sent');
+  assert.deepEqual(posts[1].live[0].items.map(item => item.n), [3], 'lines the server has are left out');
+  assert.equal(posts[1].documents, undefined, 'a document the server has is not sent again');
+  time += 6 * 60_000;
+  assert.equal(await sender.send(picture(3)), 'sent', 'a heartbeat after five minutes');
+  assert.deepEqual(posts[2].live[0].items, []);
+
+  // A step that starts again counts from 1: all of its lines are new.
+  const restarted = picture(3);
+  restarted.live[0].since = now;
+  time += 1000;
+  assert.equal(await sender.send(restarted), 'sent');
+  assert.equal(posts[3].live[0].items.length, 3);
+
+  answer = { status: 500, error: 'boom' };
+  time += 1000;
+  assert.equal(await sender.send(picture(4)), 'failed');
+  assert.match(sender.lastError, /500: boom/);
+  time += 10_000;
+  assert.equal(await sender.send(picture(4)), 'waiting');
+  time += 25_000;
+  assert.equal(await sender.send(picture(4)), 'failed');
+  time += 45_000;
+  assert.equal(await sender.send(picture(4)), 'waiting', 'the wait doubled');
+  answer = { status: 200 };
+  assert.equal(await sender.send(picture(4), true), 'sent', 'a forced send does not wait');
+  assert.equal(posts.at(-1).live[0].items.at(-1).n, 4);
+  assert.equal(sender.lastError, undefined);
+
+  answer = { status: 401, error: 'Unknown token' };
+  time += 6 * 60_000;
+  assert.equal(await sender.send(picture(4)), 'rejected');
+  const count = posts.length;
+  assert.equal(await sender.send(picture(5), true), 'rejected');
+  assert.equal(posts.length, count, 'a refused token is not sent again');
+
+  const offline = new ObserveSender(async () => { throw new Error('ECONNREFUSED'); }, () => time);
+  assert.equal(await offline.send(picture(1)), 'failed');
+  assert.match(offline.lastError, /could not be reached: ECONNREFUSED/);
+});
+
+test('the consent text says what goes and what never goes', () => {
+  const plain = observeConsent({ activity: false, documents: false, library: false });
+  assert.match(plain, /Never sent: API keys, sign-in data, source code, diffs, prompts, or chat text/);
+  assert.doesNotMatch(plain, /live log|Squad memory/);
+  const all = observeConsent({ activity: true, documents: true, library: true });
+  assert.match(all, /live log of working steps/);
+  assert.match(all, /SDLC report/);
+  assert.match(all, /your agents receive those skills and notes as instructions/);
+});
+
+test('one item syncs by what changed since both sides agreed', () => {
+  assert.equal(syncAction('a', 'a', undefined), 'same');
+  assert.equal(syncAction(undefined, undefined, 'a'), 'same');
+  assert.equal(syncAction('a', undefined, undefined), 'push');
+  assert.equal(syncAction(undefined, 'a', undefined), 'pull');
+  assert.equal(syncAction('b', 'a', 'a'), 'push');
+  assert.equal(syncAction('a', 'b', 'a'), 'pull');
+  assert.equal(syncAction('b', 'c', 'a'), 'push', 'both changed: this machine wins');
+  assert.equal(syncAction(undefined, 'a', 'a'), 'removeRemote', 'deleted here');
+  assert.equal(syncAction('a', undefined, 'a'), 'removeLocal', 'deleted by a teammate');
+  assert.equal(syncAction(undefined, 'b', 'a'), 'pull', 'deleted here but changed there: it comes back');
+  assert.equal(syncAction('b', undefined, 'a'), 'push', 'deleted there but changed here: it goes back');
+});
+
+const skill = (name, instructions, extra = {}) => ({ id: name, name, description: '', instructions, enabled: true, ...extra });
+const note = (id, text, pinned = false) => ({ id, text, source: 'You', pinned, time: now });
+const remoteOf = (skills = [], memory = [], artifacts = []) => ({ rev: 1, skills: skills.map(({ name, description, instructions }) => ({ name, description, instructions })), memory, artifacts });
+
+test('a library sync sends, takes, and removes skills, notes, and artifacts, and keeps both sides of a conflict', () => {
+  const local = {
+    skills: [skill('Mine', 'new here'), skill('Shared', 'same'), skill('Edited here', 'v2'), skill('Edited there', 'v1'), skill('Both', 'mine'), skill('Gone there', 'old')],
+    memory: [note('n-local', 'Use pnpm'), note('n-same', 'Node 24'), note('n-pin', 'Pinned there'), note('n-gone', 'Removed there'), note('n-dup', 'Said twice')],
+    artifacts: [{ name: 'Design', hash: 'h-local-2' }, { name: 'Plan', hash: 'h-plan' }, { name: 'Dropped', hash: 'h-drop' }]
+  };
+  const remote = remoteOf(
+    [skill('Shared', 'same'), skill('Edited here', 'v1'), skill('Edited there', 'v2'), skill('Both', 'theirs'), skill('Theirs', 'new there'), skill('Gone here', 'old')],
+    [note('n-same', 'Node 24'), note('n-pin', 'Pinned there', true), note('n-new', 'From a teammate'), note('n-dup-2', 'said  TWICE'), note('n-deleted-here', 'Deleted here')],
+    [{ name: 'design', kind: 'markdown', description: '', hash: 'h-old' }, { name: 'Spec', kind: 'markdown', description: 'd', hash: 'h-spec' }, { name: 'Removed here', kind: 'text', description: '', hash: 'h-rm' }]
+  );
+  const base = {
+    skills: { 'Edited here': skillHash(skill('Edited here', 'v1')), 'Edited there': skillHash(skill('Edited there', 'v1')), Both: skillHash(skill('Both', 'base')), 'Gone there': skillHash(skill('Gone there', 'old')), 'Gone here': skillHash(skill('Gone here', 'old')), Shared: skillHash(skill('Shared', 'same')) },
+    memory: { 'n-same': noteHash(note('n-same', 'Node 24')), 'n-pin': noteHash(note('n-pin', 'Pinned there')), 'n-gone': noteHash(note('n-gone', 'Removed there')), 'n-deleted-here': noteHash(note('n-deleted-here', 'Deleted here')) },
+    artifacts: { design: 'h-old', dropped: 'h-drop', 'removed here': 'h-rm' }
+  };
+  const plan = planLibrarySync(local, remote, base);
+
+  assert.deepEqual(plan.skills.upsert.map(item => item.name).sort(), ['Both', 'Edited here', 'Mine']);
+  assert.deepEqual(plan.skills.remove, ['Gone here']);
+  assert.deepEqual(plan.skills.merged.map(item => [item.name, item.instructions, item.enabled]), [
+    ['Mine', 'new here', true], ['Shared', 'same', true], ['Edited here', 'v2', true], ['Edited there', 'v2', true], ['Both', 'mine', true], ['Both (sync copy)', 'theirs', false], ['Theirs', 'new there', true]
+  ]);
+  assert.equal(plan.skills.changed, true);
+  assert.deepEqual([plan.skills.pulled, plan.skills.conflicts], [2, 1]);
+  assert.ok(!plan.skills.upsert.some(item => 'id' in item || 'enabled' in item), 'only the name, description, and instructions go');
+
+  assert.deepEqual(plan.memory.upsert.map(item => item.id), ['n-local'], 'a note a teammate wrote by themselves is not sent twice');
+  assert.deepEqual(plan.memory.pull.map(item => [item.id, item.pinned]), [['n-pin', true], ['n-new', false]]);
+  assert.deepEqual(plan.memory.removeLocal, ['n-gone']);
+  assert.deepEqual(plan.memory.remove, ['n-deleted-here']);
+
+  assert.deepEqual(plan.artifacts.upsert, ['Design', 'Plan']);
+  assert.deepEqual(plan.artifacts.pull.map(item => item.name), ['Spec']);
+  assert.deepEqual(plan.artifacts.removeLocal, ['Dropped']);
+  assert.deepEqual(plan.artifacts.remove, ['Removed here']);
+  assert.deepEqual(planCounts(plan), { sent: 6, received: 6, removed: 6 });
+});
+
+test('with nothing agreed before, nothing is removed on either side, and a second sync is quiet', () => {
+  const local = { skills: [skill('A', 'a')], memory: [note('n1', 'One')], artifacts: [{ name: 'Doc', hash: 'h1' }] };
+  const remote = remoteOf([skill('B', 'b')], [note('n2', 'Two')], [{ name: 'Other', kind: 'text', description: '', hash: 'h2' }]);
+  const plan = planLibrarySync(local, remote, emptyLibraryBase());
+  assert.deepEqual(planCounts(plan), { sent: 3, received: 3, removed: 0 });
+
+  const after = {
+    skills: plan.skills.merged, memory: [...local.memory, ...plan.memory.pull],
+    artifacts: [...local.artifacts, ...plan.artifacts.pull.map(({ name, hash }) => ({ name, hash }))]
+  };
+  const server = remoteOf(after.skills, after.memory, [...remote.artifacts, { name: 'Doc', kind: 'text', description: '', hash: 'h1' }]);
+  const base = libraryBase(after, server);
+  assert.deepEqual(Object.keys(base.skills).sort(), ['A', 'B']);
+  assert.deepEqual(Object.keys(base.memory).sort(), ['n1', 'n2']);
+  assert.deepEqual(Object.keys(base.artifacts).sort(), ['doc', 'other']);
+  assert.deepEqual(planCounts(planLibrarySync(after, server, base)), { sent: 0, received: 0, removed: 0 });
+
+  // An item the server did not take is not in the base, so it is sent again instead of being read as deleted.
+  const partial = libraryBase(after, remoteOf(after.skills, [note('n2', 'Two')], server.artifacts));
+  assert.deepEqual(Object.keys(partial.memory), ['n2']);
+  assert.deepEqual(planLibrarySync(after, remoteOf(after.skills, [note('n2', 'Two')], server.artifacts), partial).memory.upsert.map(item => item.id), ['n1']);
+});
+
+test('this machine and the server give a document the same hash', () => {
+  assert.equal(artifactHash('markdown', 'Design', '# D'), serverLibrary.artifactHash('markdown', 'Design', '# D'));
+  assert.notEqual(artifactHash('markdown', 'Design', '# D'), artifactHash('text', 'Design', '# D'));
+});
+
+function memento() {
+  const values = new Map();
+  return { get: key => values.get(key), update: async (key, value) => { values.set(key, value); } };
+}
+
+test('a workspace gets the default task skills once, and one the user deleted stays deleted', async () => {
+  assert.deepEqual(defaultSkills.map(item => item.name), ['Tasks: Superpowers plan', 'Tasks: Spec Kit']);
+  const storage = memento();
+  const customizations = new SquadCustomizations(storage);
+  assert.equal(customizations.read().skills.length, 0, 'nothing is added until the extension asks');
+  assert.equal(await customizations.addDefaults(defaultSkills), 2);
+  assert.equal(await customizations.addDefaults(defaultSkills), 0);
+  const [superpowers, specKit] = customizations.read().skills;
+  assert.equal(superpowers.enabled, true);
+  assert.match(superpowers.instructions, /failing test/);
+  assert.match(specKit.instructions, /T001/);
+
+  await customizations.removeSkill(specKit.id);
+  assert.equal(await new SquadCustomizations(storage).addDefaults(defaultSkills), 0, 'a reload does not bring it back');
+  await customizations.saveSkill({ id: superpowers.id, name: superpowers.name, instructions: 'Our own way', enabled: true });
+  assert.equal(await customizations.addDefaults(defaultSkills, true), 1, 'asked for again, the missing one returns');
+  assert.deepEqual(customizations.read().skills.map(item => [item.name, item.instructions.slice(0, 11)]), [['Tasks: Superpowers plan', 'Our own way'], ['Tasks: Spec Kit', 'The spec is']]);
+});
+
+test('Lead is given the enabled task skills, within a budget', () => {
+  const skills = [
+    skill('Tasks: A', 'How A', { description: 'When A' }), skill('Review checklist', 'Not for planning'), skill('Tasks: Off', 'x', { enabled: false }),
+    skill('Tasks: Huge', 'x'.repeat(6_000)), skill('Tasks: B', 'How B')
+  ];
+  assert.deepEqual(taskSkills(skills), [{ name: 'Tasks: A', when: 'When A', how: 'How A' }, { name: 'Tasks: B', when: 'When it fits the request.', how: 'How B' }]);
+  assert.deepEqual(taskSkills([]), []);
+  assert.equal(taskSkills(defaultSkills.map(item => ({ ...item, id: item.name, enabled: true }))).length, 2, 'both defaults fit the budget');
+});

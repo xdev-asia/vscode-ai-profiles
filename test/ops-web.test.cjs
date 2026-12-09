@@ -1,0 +1,191 @@
+const assert = require('node:assert/strict');
+const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
+const http = require('node:http');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { setTimeout: wait } = require('node:timers/promises');
+const { test } = require('node:test');
+const { JSDOM, VirtualConsole } = require('jsdom');
+const { createOps } = require('../server/ops-server.cjs');
+
+const publicDir = join(__dirname, '..', 'server', 'public');
+const password = 'correct horse 1';
+const project = { id: 'c'.repeat(16), name: 'shop <b>api</b>' };
+/** Text a machine could send to try to run a script in a teammate's browser. */
+const hostile = '<img src=x onerror="window.pwned=1"><script>window.pwned=2</script>';
+
+/** The real server with an admin, a viewer, and one machine that sent a picture full of markup. */
+async function site(t) {
+  const dataDir = mkdtempSync(join(tmpdir(), 'xdev-ops-web-'));
+  const ops = createOps({ dataDir, scryptN: 1024, log: () => {} });
+  const server = http.createServer(ops.handle);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const windows = [];
+  t.after(async () => {
+    for (const window of windows) window.close();
+    ops.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  await ops.createUser({ username: 'admin', name: `Admin ${hostile}`, role: 'Admin', password });
+  await ops.createUser({ username: 'guest', name: 'Guest', role: 'Viewer', password });
+
+  const login = await fetch(`${base}/api/login`, { method: 'POST', headers: { 'X-Requested-With': 'xdev-ops', 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'admin', password }) });
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+  const made = await (await fetch(`${base}/api/admin/machines`, {
+    method: 'POST', headers: { 'X-Requested-With': 'xdev-ops', 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify({ label: 'PC <i>1</i>', owner: 'admin' })
+  })).json();
+  const send = (path, body) => fetch(base + path, { method: 'POST', headers: { Authorization: `Bearer ${made.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const now = Date.now();
+  assert.equal((await send('/api/ingest', {
+    v: 1, extension: '0.38.0', project, planTasks: 1,
+    runs: [
+      { id: 'run-1', title: `Working ${hostile}`, status: 'active', state: 'working', step: 0, startedAt: new Date(now - 600_000).toISOString(), branch: `b${hostile}`, mergeRequest: 'javascript:window.pwned=3',
+        steps: [{ role: 'Implement', model: `m${hostile}`, effort: 'high', status: 'running', attempts: 1, costUsd: 1.5, tokens: 1000, ms: 60_000 }, { role: 'Review', status: 'pending' }] },
+      { id: 'run-2', title: 'Asks', status: 'active', state: 'blocked', step: 0, startedAt: new Date(now - 900_000).toISOString(), note: `Which? ${hostile}`,
+        steps: [{ role: 'Review', model: 'opus', effort: 'high', status: 'blocked', attempts: 1, costUsd: 0.5, tokens: 500, ms: 30_000 }] }
+    ],
+    workflow: { id: 'wf-1', title: `Flow ${hostile}`, stages: ['Requirements', 'Design', 'Plan', 'Build', 'Verify', 'Release'], stage: 2, runs: ['run-1'], startedAt: new Date(now - 3_600_000).toISOString() },
+    accounts: [{ name: `Acc ${hostile}`, provider: 'Claude Code', plan: 'max', state: 'nearLimit', windows: [{ label: '5h', usedPercent: 95 }] }],
+    audit: [{ at: new Date(now - 5000).toISOString(), source: 'mcp', action: 'squad_run_step', ok: false, error: `No ${hostile}` }],
+    live: [{ run: 'run-1', step: 0, role: 'Implement', since: now - 60_000, counts: { reads: 1, edits: 0, commands: 1, problems: 0 }, items: [
+      { n: 1, kind: 'read', text: `src/${hostile}.ts`, time: now - 5000 }, { n: 2, kind: 'run', text: 'npm test', time: now - 1000 }
+    ] }],
+    documents: [{ workflow: 'wf-1', name: 'Requirements', text: `# Req ${hostile}` }]
+  })).status, 200);
+  assert.equal((await send('/api/machine/library', {
+    v: 1, project, skills: { upsert: [{ name: `Skill ${hostile}`, description: `When ${hostile}`, instructions: `Do ${hostile}` }] },
+    memory: { upsert: [{ id: 'n-1', text: `Note ${hostile}`, source: 'You', pinned: true }] },
+    artifacts: { upsert: [{ name: 'Design doc', kind: 'html', description: `About ${hostile}`, content: hostile }] }
+  })).status, 200);
+
+  /** One browser window on the site. Scripts run as in a browser; requests go to the real server with the window's cookie. */
+  const open = async (query = '') => {
+    const problems = [];
+    const virtualConsole = new VirtualConsole();
+    virtualConsole.on('jsdomError', error => problems.push(error.detail?.stack ?? error.message));
+    virtualConsole.on('error', (...args) => problems.push(args.join(' ')));
+    let jar = '';
+    const dom = new JSDOM(readFileSync(join(publicDir, 'index.html'), 'utf8').replace('<script src="/app.js"></script>', ''), {
+      url: `${base}/${query}`, runScripts: 'outside-only', pretendToBeVisual: true, virtualConsole,
+      beforeParse(window) {
+        // jsdom lays nothing out, so it has nowhere to scroll to.
+        window.scrollTo = () => {};
+        window.fetch = async (path, init = {}) => {
+          const response = await fetch(new URL(path, base), { ...init, headers: { ...init.headers, ...(jar ? { Cookie: jar } : {}) } });
+          jar = response.headers.get('set-cookie')?.split(';')[0] ?? jar;
+          return response;
+        };
+      }
+    });
+    windows.push(dom.window);
+    dom.window.eval(readFileSync(join(publicDir, 'app.js'), 'utf8'));
+    const { document } = dom.window;
+    const until = async (check, what) => {
+      for (let attempt = 0; attempt < 200; attempt++) {
+        if (check()) return;
+        await wait(20);
+      }
+      assert.fail(`${what} did not happen. Page errors: ${problems.join(' | ') || 'none'}`);
+    };
+    const signIn = async username => {
+      await until(() => !document.getElementById('login').hidden, 'the sign-in form');
+      document.getElementById('user').value = username;
+      document.getElementById('pass').value = password;
+      document.getElementById('login-form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+      await until(() => !document.getElementById('app').hidden, 'signing in');
+    };
+    const go = async label => {
+      const button = [...document.querySelectorAll('#nav button')].find(item => item.firstChild.textContent === label);
+      assert.ok(button, `no view named ${label}`);
+      button.click();
+      await until(() => document.getElementById('title').textContent === label, `opening ${label}`);
+      await wait(60);
+    };
+    return { window: dom.window, document, problems, until, signIn, go, text: () => document.getElementById('main').textContent };
+  };
+  return { base, open };
+}
+
+test('the page shows every view, and text a machine sent is never read as markup', { timeout: 60_000 }, async t => {
+  const { open } = await site(t);
+  const page = await open();
+  await page.until(() => !page.document.getElementById('login').hidden, 'the sign-in form');
+  assert.equal(page.document.getElementById('login-form').hidden, false);
+  assert.equal(page.document.getElementById('setup-form').hidden, true, 'a server with an admin offers no setup');
+
+  // A wrong password says so and stays on the form.
+  page.document.getElementById('user').value = 'admin';
+  page.document.getElementById('pass').value = 'not the password';
+  page.document.getElementById('login-form').dispatchEvent(new page.window.Event('submit', { bubbles: true, cancelable: true }));
+  await page.until(() => page.document.getElementById('login-msg').textContent, 'the sign-in error');
+  assert.equal(page.document.getElementById('app').hidden, true);
+
+  await page.signIn('admin');
+  assert.equal(page.document.getElementById('title').textContent, 'Điều hành');
+  assert.match(page.document.getElementById('who-name').textContent, /^Admin <img/, 'the name is shown as it was typed');
+  const labels = [...page.document.querySelectorAll('#nav button')].map(item => item.firstChild.textContent);
+  assert.deepEqual(labels, ['Điều hành', 'Giám sát', 'Run', 'Chi phí', 'Thư viện', 'Lưu trữ', 'Audit', 'Quản trị']);
+  assert.match(page.text(), /2 run đang mở/);
+  assert.match(page.text(), /Which\? <img/);
+
+  const seen = {};
+  for (const label of labels) {
+    await page.go(label);
+    if (label === 'Thư viện') await page.until(() => /Skill <img/.test(page.text()), 'the library');
+    if (label === 'Quản trị') await page.until(() => /PC <i>1<\/i>/.test(page.text()), 'the admin lists');
+    seen[label] = page.text();
+    assert.ok(seen[label].length > 40, `${label} is empty`);
+  }
+  assert.match(seen['Giám sát'], /Working <img/);
+  assert.match(seen['Giám sát'], /src\/<img.*\.ts/, 'the live log of the working step');
+  assert.match(seen['Giám sát'], /npm test/);
+  assert.match(seen.Run, /Asks/);
+  assert.match(seen['Chi phí'], /\$2\.00/);
+  assert.match(seen['Thư viện'], /Note <img/);
+  assert.match(seen['Thư viện'], /Design doc/);
+  assert.match(seen['Lưu trữ'], /Flow <img/);
+  assert.match(seen.Audit, /squad_run_step/);
+  assert.match(seen['Quản trị'], /guest/);
+
+  // The log of a run, a kept stage document, and an artifact of kind html open as text.
+  await page.go('Giám sát');
+  [...page.document.querySelectorAll('.watch .btn')].at(-1).click();
+  const drawer = page.document.getElementById('drawer');
+  await page.until(() => !drawer.hidden && drawer.querySelectorAll('.log li').length >= 3, 'the run log');
+  assert.match(drawer.textContent, /src\/<img/);
+  assert.equal(drawer.querySelector('a[href^="javascript"]'), null, 'a link that is not http is not a link');
+  await page.go('Thư viện');
+  [...page.document.querySelectorAll('#main tr')].find(row => /Design doc/.test(row.textContent)).click();
+  await page.until(() => !drawer.hidden && /<script>window\.pwned=2/.test(drawer.textContent), 'the artifact');
+
+  for (const selector of ['img', 'script:not([src])', 'i', 'b:not(#who-name)']) {
+    const planted = [...page.document.querySelectorAll(`#main ${selector}, #drawer ${selector}, header ${selector}`)].filter(node => /pwned|^1$|^api$/.test(node.outerHTML + node.textContent) && node.tagName !== 'B');
+    assert.deepEqual(planted.map(node => node.outerHTML), [], selector);
+  }
+  assert.equal(page.document.querySelector('[onerror]'), null);
+  assert.equal(page.window.pwned, undefined);
+  assert.deepEqual(page.problems, []);
+
+  // Signing out goes back to the form and forgets what was shown.
+  page.document.getElementById('logout').click();
+  await page.until(() => !page.document.getElementById('login').hidden && page.document.getElementById('app').hidden, 'signing out');
+});
+
+test('a viewer gets no admin view, no logs, and nothing to open in the library', { timeout: 60_000 }, async t => {
+  const { open } = await site(t);
+  const page = await open('?view=admin&theme=light');
+  await page.signIn('guest');
+  assert.equal(page.document.documentElement.dataset.theme, 'light');
+  assert.equal(page.document.getElementById('title').textContent, 'Điều hành', 'the admin view is not opened by its address');
+  assert.ok(![...page.document.querySelectorAll('#nav button')].some(item => /Quản trị/.test(item.textContent)));
+  await page.go('Giám sát');
+  assert.match(page.text(), /Vai trò Viewer không xem log/);
+  assert.equal(page.document.querySelectorAll('.log.act li').length, 0);
+  await page.go('Thư viện');
+  await page.until(() => /Skill <img/.test(page.text()), 'the library');
+  assert.doesNotMatch(page.text(), /Do <img/, 'what a skill says is not sent to a viewer');
+  assert.deepEqual(page.problems, []);
+});

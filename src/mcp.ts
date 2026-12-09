@@ -27,6 +27,7 @@ import { roles, type Role } from './squad';
 import { memoryTextLimit } from './squad-memory';
 import { showSetupValue } from './project-setup';
 import { skillDescriptionLimit, skillInstructionsLimit, skillNameLimit } from './squad-customizations';
+import { defaultSkills, taskSkillPrefix } from './default-skills';
 import type { TranscriptItem } from './squad-transcript';
 import { highestUse } from './usage-status';
 import { stagesOf, workflowStage, workflowBriefLimit, workflowMaxStages, workflowOutputLimit } from './workflow';
@@ -1029,7 +1030,7 @@ ${item.entry}`, item);
       note: sharedTextNote,
       notes: squad.memory.read().map(({ id, text, source, pinned, time }) => ({ id, text, by: source, pinned, at: iso(time) }))
     })),
-    squadReadTool('skills_list', 'List the workspace skills workers and stages receive: name, description, and whether each is enabled. Give id for one skill with its instructions.', {
+    squadReadTool('skills_list', 'List the workspace skills workers and stages receive: name, description, and whether each is enabled. Give id for one skill with its instructions. A skill with "taskSkill" says how to write tasks: before xdev_squad_submit_plan, read the enabled one whose description fits the request and write the tasks its way.', {
       id: { type: 'string', maxLength: 64 }
     }, ({ id }) => {
       const { skills } = squad.customizations.read();
@@ -1038,7 +1039,9 @@ ${item.entry}`, item);
         if (!skill) throw new Error('Unknown skill id. Call xdev_skills_list.');
         return { note: sharedTextNote, skill };
       }
-      return { skills: skills.map(({ id: skillId, name, description, enabled, instructions }) => ({ id: skillId, name, description: description || undefined, enabled, characters: instructions.length })) };
+      return { skills: skills.map(({ id: skillId, name, description, enabled, instructions }) => ({
+        id: skillId, name, description: description || undefined, enabled, characters: instructions.length, ...(name.startsWith(taskSkillPrefix) ? { taskSkill: true } : {})
+      })) };
     }, []),
     squadReadTool('project_preset', 'See the recommended project settings for this workspace and what they would change: the checks and worker commands its manifests declare, merge requests for its git host, approvals by a person, and the shared team board. Returns each setting that differs (key, from, to). Nothing is changed; xdev_project_apply_preset saves them.', {}, async () => {
       const { intro, changes, leftOut } = await projectPreset();
@@ -1051,6 +1054,8 @@ ${item.entry}`, item);
     squadReadTool('squad_mcp_servers', 'List the MCP servers Squad workers are given (xdevAi.squad.mcpServers): the tools and roles each is granted to, where it is defined, and any problem that keeps it from workers, and the servers in the project’s .mcp.json that are not given. Values of arguments, addresses, env, and headers are never returned, only the command name, the host, and the env and header names. There is no tool to add a server, because a server is a program that runs on this machine: the user adds it in VS Code (Squad view, Project tab, MCP). Remove one with xdev_squad_mcp_server_remove.', {}, () => needs(delivery().mcpServers)()),
     squadReadTool('notion_status', 'See whether Notion is connected for shared documents in this window, the documents page, and the automatic publishing settings. Connecting needs the user at VS Code, who types the integration secret there.', {},
       async () => squad.notion ? squad.notion.status() : { connected: false, note: 'Notion is not available in this window.' }),
+    squadReadTool('observe_status', 'See whether this project is sent to the team’s operations web (a shared site that shows every member’s runs, live step logs, cost, and kept documents): the address, what is sent (live log, stage documents, the library of skills, memory and artifacts), and how the last send and the last library sync went. Connecting needs the user at VS Code, who types the machine token there.', {},
+      async () => squad.observe ? squad.observe.status() : { connected: false, note: 'The operations web is not available in this window.' }),
     squadReadTool('artifacts_list', 'List the documents every account of this project shares, such as designs, reports, and specs: name, kind, description, who saved each one last, and its claude.ai page if it has one. Read one with xdev_artifact_read.', {}, async () => ({
       note: sharedTextNote, artifacts: (await artifacts().list()).map(artifactView)
     })),
@@ -1422,6 +1427,20 @@ ${item.entry}`, item);
         await squad.delivery?.skillsChanged?.();
       }, squadStillRuns);
     }),
+    squadRunTool('skills_add_defaults', 'Add the default skills this workspace is missing: the ways of writing tasks ("Tasks: Superpowers plan" for a change whose design is clear, "Tasks: Spec Kit" for work with a spec or user stories). A skill of the same name is left as it is. Returns the names that were added.', {}, async () => {
+      const before = new Set(squad.customizations.read().skills.map(skill => skill.name));
+      const added = await squad.customizations.addDefaults(defaultSkills, true);
+      if (added) await squad.delivery?.skillsChanged?.();
+      return { added: squad.customizations.read().skills.filter(skill => !before.has(skill.name)).map(skill => skill.name) };
+    }),
+    squadRunTool('observe_push', 'Send this window’s picture to the operations web now instead of waiting for the next round, and sync the library when it is shared. Sends only what the user agreed to when connecting. Fails when the project is not connected.', {}, async () => {
+      if (!squad.observe) throw new Error('The operations web is not available in this window.');
+      return squad.observe.push();
+    }),
+    squadRunTool('observe_sync_library', 'Sync this project’s skills, Squad memory, and shared artifacts with the operations web now: sends what changed here and brings teammates’ changes to this machine. Needs xdevAi.observe.library, which the user turns on. Returns how many items were sent, received, and removed.', {}, async () => {
+      if (!squad.observe) throw new Error('The operations web is not available in this window.');
+      return squad.observe.syncLibrary();
+    }),
     squadRunTool('skills_sync', 'Sync workspace skills now: with the sync folder (xdevAi.squad.syncFolder) when one is set, which pulls it, merges skills and Squad memory both ways, and commits locally, and then copies the enabled skills to every Claude Code account. Returns the summary of each. Nothing is pushed; the user pushes from VS Code.', {}, async () => {
       const { folder, accounts: count } = await needs(delivery().syncSkills)();
       return {
@@ -1517,18 +1536,19 @@ export interface SettingSchema {
 }
 
 /**
- * Settings an MCP client may read but never change: what clients may do, and which programs xDev AI starts.
- * Changing them would let a client raise its own access or run a program of its choice.
+ * Settings an MCP client may read but never change: what clients may do, which programs xDev AI starts, and what
+ * is sent to the operations web. Changing them would let a client raise its own access, run a program of its
+ * choice, or send the project's data somewhere and take instructions from there.
  */
 export function lockedSetting(key: string): boolean {
-  return /^xdevAi\.mcp\./.test(key) || /(Executable|Cli)$/.test(key);
+  return /^xdevAi\.(mcp|observe)\./.test(key) || /(Executable|Cli)$/.test(key);
 }
 
 /** Checks a setting change from a client and returns the value to store; undefined puts the default back. */
 export function checkSettingValue(schemas: Record<string, SettingSchema>, key: string, value: unknown): unknown {
   const schema = Object.hasOwn(schemas, key) ? schemas[key] : undefined;
   if (!schema) throw new Error('Unknown setting. Call xdev_settings_get.');
-  if (lockedSetting(key)) throw new Error('This setting decides what MCP clients may do or which program runs. Only the user changes it, in VS Code.');
+  if (lockedSetting(key)) throw new Error('This setting decides what MCP clients may do, which program runs, or what leaves this machine. Only the user changes it, in VS Code.');
   if (value === null || value === undefined) return undefined;
   const kind = Array.isArray(value) ? 'array' : typeof value;
   const allowed = [schema.type ?? []].flat();

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Operations web.** A site your team runs (`server/ops-server.cjs`, Node.js without dependencies) where members sign in and see every machine's runs, the SDLC stage of each workflow, cost by role, model, effort, member and project, account quotas, and the audit log, and where history stays after a machine cleans up. Accounts have the roles Admin, Lead, Member, and Viewer; each computer sends with its own token. The site only shows: approving, merging, and deploying stay in VS Code and MCP. `node server/demo.cjs` shows it with sample data. See `server/README.md`.
+- **Watch a task from the web.** With `xdevAi.observe.activity`, the **Giám sát** view shows each working step with its log as it happens (files read and edited, searches, commands), and the full log of a run stays readable afterwards. File contents are never sent, and common secret shapes in a command are hidden before the line leaves the machine.
+- **Team library.** With `xdevAi.observe.library`, a project's skills, Squad memory, and shared artifacts are kept on the operations web and synced to every member's machine about once a minute: changes go up, teammates' changes and deletions come down, and a skill both sides changed is kept as yours plus a disabled “(sync copy)”.
+- **Connect Operations Web.** **xDev AI: Connect Operations Web** asks for the address, the machine token (kept in VS Code secret storage, bound to that address), and your agreement for this project. Settings alone send nothing. Also **Disconnect Operations Web**, **Send to Operations Web Now**, **Sync Library with Operations Web**, and **Open Operations Web**; settings `xdevAi.observe.*`, which MCP clients can read but not change; and the MCP tools `xdev_observe_status`, `xdev_observe_push`, and `xdev_observe_sync_library`.
+- **Default skills for writing tasks.** Every workspace starts with **Tasks: Superpowers plan** (small test-first steps with exact files and commands) and **Tasks: Spec Kit** (steps by user story, tied to the spec's requirements). Lead receives the enabled skills whose name starts with `Tasks:`, picks the one that fits the request, and names it in its reply; add your own the same way. A default you delete stays deleted until **xDev AI: Add Default Skills** or `xdev_skills_add_defaults`. `xdev_skills_list` marks these skills with `taskSkill`.
+
 ## 0.37.0 - 2026-12-08
 
 ### Added

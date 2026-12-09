@@ -35,6 +35,7 @@ import { codexWindowsSandboxes, runWorker, sessionIdPattern } from './squad-code
 import { commandText, launch, readCommands, terminalArguments, workerSummary, type DroppedCommand, type WorkerSettings, workerEffort } from './squad-worker';
 import { git, validBranch, Worktrees, type LeftoverWorktree, type MergeRequestMode } from './squad-worktree';
 import { mergeSkills, readSyncFolder, syncProfileSkills, writeSyncFolder } from './skill-sync';
+import { defaultSkills } from './default-skills';
 import { execCli, runCheck, writeChangelog } from './sdlc-check';
 import { commentIssue, fetchIssue, parseIssueRef, type IssueClis, type IssueRef } from './sdlc-issues';
 import { readSpecFile } from './spec-kit';
@@ -349,6 +350,17 @@ export function registerSquad(
     })
   );
   view.teamChat.delivery = view.delivery;
+  // Every project starts with the ways of writing tasks; one the user deleted stays deleted.
+  void view.teamChat.customizations.addDefaults(defaultSkills).then(added => added ? view.delivery.skillsChanged?.() : undefined, () => undefined);
+  context.subscriptions.push(vscode.commands.registerCommand('xdevAi.squad.addDefaultSkills', async () => {
+    try {
+      const added = await view.teamChat.customizations.addDefaults(defaultSkills, true);
+      if (added) await view.delivery.skillsChanged?.();
+      void vscode.window.showInformationMessage(added ? `Added ${added} default skill${added === 1 ? '' : 's'}. See them in xDev Squad → Skills & Tools.` : 'This workspace already has the default skills.');
+    } catch (error) {
+      void vscode.window.showErrorMessage(error instanceof Error ? error.message : 'Could not add the default skills.');
+    }
+  }));
   view.registerChatTools();
   registerXdevParticipant(context, view.teamChat);
   void view.configureTeam();
