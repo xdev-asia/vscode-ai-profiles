@@ -962,3 +962,26 @@ test('every id of a picture is a string: a run, a workflow, a log or a document 
   for (const id of [['wf-1'], 5, null, undefined]) assert.equal(readPayload({ ...base, workflow: { id, title: 'x', stages, stage: 1 } }, now).workflow, undefined, JSON.stringify(id));
   assert.equal(readPayload({ ...base, workflow: [{ id: 'wf-1', stages }] }, now).workflow, undefined);
 });
+
+test('a hostile check is dropped or cut, never an error, and a state is matched exactly', async t => {
+  const now = Date.parse('2026-12-09T08:00:00Z');
+  const checkOf = check => readPayload({ ...picture(now, projectA), runs: [{ ...picture(now, projectA).runs[0], check }] }, now).runs[0].check;
+  const huge = checkOf({ state: 'failed', reasons: Array.from({ length: 10_000 }, (_, index) => `reason ${index}`) });
+  assert.ok(!huge || huge.reasons.length <= 5, 'a list of 10,000 reasons is cut and does not fail the payload');
+  for (const bad of [[], ['passed'], [{ state: 'passed', reasons: [] }], 'passed', null, 0, 7, true]) assert.equal(checkOf(bad), undefined, JSON.stringify(bad));
+  for (const state of ['Passed', 'PASSED', 'Failed', 'Unchecked', ' passed', 'passed ']) assert.equal(checkOf({ state, reasons: [] }), undefined, state);
+
+  const { clock, admin, addMachine } = await withAdmin(t);
+  const pc = await addMachine('admin', 'PC-1');
+  for (const check of [{ state: 'Passed', reasons: [] }, ['passed'], 'passed', null, 7, { state: 'failed', reasons: Array.from({ length: 10_000 }, () => 'x') }]) {
+    const sent = picture(clock.now, projectA);
+    sent.runs[0].check = check;
+    assert.equal((await pc.send('/api/ingest', sent)).status, 200, JSON.stringify(check).slice(0, 40));
+    const stored = (await admin('/api/state')).data.runs[0].check;
+    assert.ok(stored === undefined || stored.reasons.length <= 5);
+  }
+  const sent = picture(clock.now, projectA);
+  sent.runs[0].check = { state: 'Passed', reasons: [] };
+  await pc.send('/api/ingest', sent);
+  assert.equal((await admin('/api/state')).data.runs[0].check, undefined, 'a state in another letter case is dropped');
+});

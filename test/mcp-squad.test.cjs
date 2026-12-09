@@ -1163,3 +1163,39 @@ test('a step is watched while it works: what its worker does arrives as it happe
   await assert.rejects(call('squad_step_activity', { runId, step: 9 }), /no such step/);
   await assert.rejects(call('squad_step_activity', { runId: 'nope' }), /Unknown run id/);
 });
+
+test('declining the merge of an unchecked run leaves it without an override and unchecked; accepting records it', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t, { window: { showWarningMessage: async () => { throw new Error('No VS Code dialog is expected.'); } } });
+  const { chat, accounts, profiles } = await squadWith();
+  const host = {
+    level: () => 'read', squadLevel: () => 'run', confirmIn: () => 'client',
+    confirm: async () => false, notify: (_request, settled) => new Promise(resolve => void settled.then(() => resolve(undefined)))
+  };
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
+  const { plan } = await call('squad_submit_plan', { request: 'Ship', summary: 'One step', tasks: [{ role: 'Review', brief: 'Look' }] });
+  const { run } = await call('squad_approve_plan', { planId: plan.id, approver: 'human' });
+  await call('squad_run_step', { runId: run.id });
+
+  const { guardDelivery, runCheck } = require('../dist/run-check.js');
+  let merged = 0;
+  chat.delivery = {
+    merge: async () => guardDelivery({ title: 'Merge x?', detail: 'd', label: 'Merge', apply: async () => { merged += 1; return { summary: 'Merged', links: [] }; } },
+      runCheck(chat.run(run.id)), 'merge', async () => { await chat.recordOverride(run.id, 'merge'); }),
+    push: async () => { throw new Error('unused'); },
+    deploy: async () => 'Nothing to deploy yet.'
+  };
+  assert.equal((await call('squad_run', { runId: run.id })).check.state, 'unchecked');
+  const first = await call('squad_merge', { runId: run.id });
+  assert.match(first.title, /^This run is not checked\. /);
+  await call('confirm', { confirmId: first.confirmId, approve: false });
+  assert.equal(merged, 0);
+  assert.equal(chat.run(run.id).override, undefined, 'no means no override');
+  assert.equal((await call('squad_run', { runId: run.id })).check.state, 'unchecked');
+  assert.equal((await call('squad_status')).runs.find(item => item.id === run.id).checkState, 'unchecked');
+
+  const second = await call('squad_merge', { runId: run.id });
+  await call('confirm', { confirmId: second.confirmId, approve: true });
+  assert.equal(merged, 1);
+  assert.equal(chat.run(run.id).override.action, 'merge');
+  assert.equal((await call('squad_run', { runId: run.id })).check.state, 'overridden');
+});

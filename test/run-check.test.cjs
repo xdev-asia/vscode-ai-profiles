@@ -150,3 +150,102 @@ test('guardDelivery does not change the plan it is given', () => {
   assert.deepEqual({ ...input, apply: undefined }, { title: 'Merge into main', detail: 'Merges 2 files.', label: 'Merge', apply: undefined });
   assert.equal(input.apply, apply);
 });
+
+/* ---------- S1: more cases ---------- */
+const unchecked = result => assert.equal(result.state, 'unchecked');
+
+test('a verify that is still running never gives passed or failed, whatever its checks hold', () => {
+  for (const checks of [[], [check('npm test')], [check('npm test', false)], [check('npm test'), check('npm run lint', false)]]) {
+    for (const time of [50, 100, 500]) {
+      const result = runCheck(run({ verify: { time, running: true, checks } }));
+      assert.equal(result.state, 'unchecked', JSON.stringify({ time, checks: checks.length }));
+      assert.ok(result.reasons.includes('No verify command ran on this run.'));
+    }
+  }
+  // A running verify does not undo an override: only a finished verify replaces it.
+  const override = { time: 300, action: 'merge', state: 'unchecked', reasons: ['r'] };
+  assert.equal(runCheck(run({ override, verify: { time: 400, running: true, checks: [check('npm test', false)] } })).state, 'overridden');
+});
+
+test('order in time: a step that ends after a passed verify makes it unchecked, a newer verify passes again', () => {
+  const steps = ended => [step('Implement', { ended: 100 }), step('Review', { ended })];
+  const verify = time => ({ time, checks: [check('npm test')] });
+  const older = runCheck(run({ steps: steps(200), verify: verify(150) }));
+  unchecked(older);
+  assert.ok(older.reasons.includes('The verify commands ran before the last step.'));
+  assert.equal(runCheck(run({ steps: steps(200), verify: verify(250) })).state, 'passed');
+  assert.equal(runCheck(run({ steps: steps(200), verify: verify(200) })).state, 'passed', 'the same millisecond counts as after the step');
+  assert.equal(runCheck(run({ steps: steps(200), verify: verify(199) })).state, 'unchecked', 'one millisecond before does not');
+});
+
+test('an override followed by a later step and a second override', () => {
+  const override = time => ({ time, action: 'merge', state: 'unchecked', reasons: ['No verify command ran on this run.'] });
+  const steps = [step('Implement', { ended: 100 }), step('Tests', { ended: 400 })];
+  assert.equal(runCheck(run({ steps, override: override(300) })).state, 'unchecked', 'a later step undoes the first override');
+  assert.equal(runCheck(run({ steps, override: override(500) })).state, 'overridden', 'a second override covers the later step');
+  assert.deepEqual(runCheck(run({ steps, override: override(500) })).reasons, ['No verify command ran on this run.']);
+  // A verify from before the second override does not beat it; one after does.
+  assert.equal(runCheck(run({ steps, override: override(500), verify: { time: 450, checks: [check('npm test', false)] } })).state, 'overridden');
+  assert.equal(runCheck(run({ steps, override: override(500), verify: { time: 600, checks: [check('npm test', false)] } })).state, 'failed');
+  assert.equal(runCheck(run({ steps, override: override(500), verify: { time: 450, checks: [check('npm test')] } })).state, 'overridden');
+});
+
+test('a failed verify followed by a later step is unchecked: the failure is about older work', () => {
+  const result = runCheck(run({ steps: [step('Implement', { ended: 100 }), step('Implement', { ended: 300 })], verify: { time: 200, checks: [check('npm test', false)] } }));
+  unchecked(result);
+  assert.ok(result.reasons.includes('The verify commands ran before the last step.'));
+  assert.ok(!result.reasons.some(reason => reason.includes('failed')));
+});
+
+test('odd shapes of a run give a state and never throw', () => {
+  const base = { id: 'r', request: 'x', prompt: '', time: 1, costUsd: 0, sessions: [] };
+  const shapes = {
+    stoppedWithSkipped: run({ status: 'stopped', steps: [step('Implement'), step('Review', { status: 'skipped', tests: undefined, ended: undefined }), step('Tests', { status: 'skipped', tests: undefined, ended: undefined })] }),
+    blocked: run({ status: 'active', steps: [step('Implement'), step('Review', { status: 'blocked', tests: undefined, summary: 'Question' })] }),
+    emptySteps: run({ steps: [] }),
+    missingSteps: { ...base, status: 'done' },
+    olderState: { ...base, status: 'done', steps: [{ role: 'Implement', brief: 'b', status: 'done' }] },
+    emptyOverride: run({ override: { time: 500, action: 'push', state: 'failed', reasons: [] } }),
+    missingChecks: run({ verify: { time: 500 } })
+  };
+  for (const [name, shape] of Object.entries(shapes)) {
+    const result = runCheck(shape);
+    assert.ok(['unchecked', 'passed', 'failed', 'overridden'].includes(result.state), name);
+    assert.ok(Array.isArray(result.reasons), name);
+  }
+  assert.ok(runCheck(shapes.stoppedWithSkipped).reasons.includes('The Tests step was skipped.'));
+  assert.equal(runCheck(shapes.blocked).state, 'unchecked');
+  assert.deepEqual(runCheck(shapes.missingSteps).reasons, ['No verify command ran on this run.']);
+  assert.deepEqual(runCheck(shapes.olderState).state, 'unchecked');
+  assert.deepEqual(runCheck(shapes.emptyOverride), { state: 'overridden', reasons: [] });
+  assert.equal(runCheck(shapes.missingChecks).state, 'unchecked');
+});
+
+test('a tests text never appears in a reason; a long verify command is one short line; many failures give many reasons', () => {
+  const secret = `SECRET-${'t'.repeat(1_000)}\nnot run\nsecond`;
+  const result = runCheck(run({ steps: [step('Implement'), step('Review', { tests: secret })] }));
+  assert.deepEqual(result.reasons, ['No verify command ran on this run.', 'Review step 2 reported no tests.']);
+  const fine = runCheck(run({ steps: [step('Implement', { tests: `SECRET-${'t'.repeat(1_000)}\nline` })], verify: { time: 100, checks: [check('npm test')] } }));
+  assert.deepEqual(fine, { state: 'passed', reasons: [] });
+
+  const long = runCheck(run({ verify: { time: 200, checks: [check(`${'a'.repeat(250)}\r\n${'b'.repeat(250)}\n`, false)] } }));
+  assert.equal(long.reasons.length, 1);
+  assert.ok(long.reasons[0].length <= 200);
+  assert.ok(!/[\r\n]/.test(long.reasons[0]));
+
+  const many = runCheck(run({ verify: { time: 200, checks: Array.from({ length: 30 }, (_, index) => check(`cmd ${index + 1}`, false)) } }));
+  assert.equal(many.state, 'failed');
+  assert.equal(many.reasons.length, 30);
+  const shown = guardDelivery(plan(), many, 'merge', async () => {}).detail;
+  assert.equal(shown.split('\n').filter(item => item.startsWith('- ')).length, 9, '8 reasons and the "and more" line');
+  assert.ok(shown.includes('- cmd 1 failed with exit code 1.') && shown.includes('- cmd 8 failed'));
+  assert.ok(!shown.includes('cmd 9 failed'));
+  assert.ok(shown.includes('- and 22 more'));
+});
+
+test('the words that count as no tests, in any letter case, and reports that do not', () => {
+  const counts = tests => runCheck(run({ steps: [step('Implement', { tests })] })).reasons.includes('Implement step 1 reported no tests.');
+  for (const text of ['not run', 'NOT RUN', 'Did Not Run', 'COULD NOT RUN', 'could not run the suite', 'No Tests', 'NO TESTS here', 'skipped', 'SKIPPED', 'Skipped: no browser']) assert.ok(counts(text), text);
+  for (const text of ['npm test: 412 passed', 'ran node --test, all green', '2 tests added and run']) assert.ok(!counts(text), text);
+  assert.ok(counts('   '), 'blank is no report');
+});
