@@ -166,7 +166,7 @@ What is missing:
 - **T4. Specs and the roadmap on the site.** Read from the repository at each sync and shown next to the runs they belong to. They are edited only in git. Members, Leads, and Admins read them; a Viewer does not.
 - **T5. Sign-in with the company's identity provider (OIDC)**, and a record of who read a document. Built first in this phase (decision 10).
 - **T6. Backup and restore** as one command, and a check that warns when the data folder was not backed up.
-- **T7. A knowledge repository as a source of the library (proposed 2026-12-09, waits for the reviewer).** The team keeps its shared documents in a git repository (here `ai-sdlc-knowledge-base`, a folder of the workspace). Today nothing reads it: a machine connected to the operations web shares only the skills, memory, and artifacts made in xDev AI. Proposed: a workspace names one repository and the folders in it; its documents show in the workspace library, read from git at each sync and edited only in git, and workers get them with their task. Needs its own spec: which folders, how much reaches a worker, and who may name the repository.
+- **T7. A knowledge repository.** The team keeps its shared documents in a git repository (here `ai-sdlc-knowledge-base`, a folder of the workspace), and today nothing connects it to Squad or to the operations web. Its own spec, approved and built on 2026-12-09: `docs/specs/2026-12-09-knowledge-repository-design.md`.
 - Done when, for each: `test/ops-server.test.cjs` and `test/observe-command.test.cjs` cover it against a real server, and two machines in the test end with the same library and the same team settings.
 
 ### Then the roadmap as written

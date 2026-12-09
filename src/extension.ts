@@ -6,6 +6,7 @@ import { registerAiTerminals } from './ai-terminal';
 import { ChatPanel } from './panel';
 import { registerChatModels } from './chat-model-provider';
 import { registerSquad } from './squad-view';
+import { registerKnowledge, workspaceKnowledge } from './knowledge-command';
 import { registerRemoteReview } from './remote-review-command';
 import { registerSpecKit } from './spec-kit-command';
 import { registerNotion } from './notion-command';
@@ -240,7 +241,8 @@ export function activate(context: vscode.ExtensionContext): XDevAI {
   );
 
   const overview = registerOverview(context, squad, accounts, profiles, terminals, audit);
-  registerObserve(context, squad, audit, () => overview.data());
+  registerKnowledge(context, squad, audit);
+  registerObserve(context, squad, audit, () => overview.data(), workspaceKnowledge);
   registerXdevMcp(context, squad, accounts, profiles, {
     audit,
     terminals,

@@ -4,6 +4,8 @@ import type { Accounts } from './accounts';
 import type { TerminalAccounts } from './ai-terminal';
 import type { AuditLog } from './audit';
 import { mcpControl, onMcpChanged } from './mcp-control';
+import { knowledgeNotice } from './knowledge';
+import { knowledgeBehind } from './knowledge-command';
 import { overviewData, overviewPage, type Overview } from './overview';
 import type { SquadChat } from './squad-chat';
 import { terminalProfileId, type TerminalProfiles } from './terminal-profiles';
@@ -45,6 +47,7 @@ export function registerOverview(
       terminals: terminals.openTerminals(),
       runs: snapshot.runs, busyRuns: snapshot.busyRuns, currentStep: run => squad.currentStep(run),
       plan: snapshot.plan, workflow: snapshot.workflow, roles,
+      notices: [knowledgeNotice(knowledgeBehind())].filter((notice): notice is string => Boolean(notice)),
       roleModels: roleSetting('workerModels'), roleEfforts: roleSetting('workerEfforts'),
       library: { memory: squad.memory.read().length, skills: squad.customizations.read().skills.length, artifacts: artifacts.length },
       mcp: mcpControl()?.state(), audit: entries,

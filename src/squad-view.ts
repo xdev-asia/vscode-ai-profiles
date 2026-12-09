@@ -31,6 +31,7 @@ import { TeamSync, type TeammateApprovals } from './team-sync';
 import { findCard, kanbanBoard, kanbanMove, kanbanPage, remainingSteps, type KanbanColumn } from './kanban';
 import { memoryTextLimit } from './squad-memory';
 import { exploreCode, hasCodegraph, labelRoots, resolveRepository, workspaceRepositories, type LabeledRoot } from './squad-codegraph';
+import { workspaceKnowledge } from './knowledge-command';
 import { codexWindowsSandboxes, runWorker, sessionIdPattern } from './squad-codex';
 import { commandText, launch, readCommands, terminalArguments, workerSummary, type DroppedCommand, type WorkerSettings, workerEffort } from './squad-worker';
 import { git, validBranch, Worktrees, type LeftoverWorktree, type MergeRequestMode } from './squad-worktree';
@@ -471,6 +472,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       repositories: () => this.repositories(),
       repositoryPath,
       otherFolders: () => workspaceRoots().slice(1).map(root => root.path),
+      knowledge: async () => (knowledge => knowledge && { root: knowledge.root, context: knowledge.context })(await workspaceKnowledge()),
       codeContext: async (request, signal) => {
         const folder = workspaceFolder();
         if (!folder || !squadSetting('codegraph', true) || Date.now() < this.codegraphPausedUntil) return undefined;

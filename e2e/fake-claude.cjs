@@ -56,7 +56,9 @@ process.stdin.on('end', () => {
   // worktree setup command had run in api/ before the worker started.
   if (process.env.XDEV_E2E_WORKER_LOG) {
     appendFileSync(process.env.XDEV_E2E_WORKER_LOG, `${JSON.stringify({
-      argv: process.argv.slice(2), cwd: process.cwd(), prompt, setupRan: existsSync(join(process.cwd(), 'api', '.setup-ran'))
+      argv: process.argv.slice(2), cwd: process.cwd(), prompt, setupRan: existsSync(join(process.cwd(), 'api', '.setup-ran')),
+      // The instructions the worker was started with, as far as the file is readable.
+      system: (file => { try { return file ? readFileSync(file, 'utf8') : ''; } catch { return ''; } })(process.argv[process.argv.indexOf('--append-system-prompt-file') + 1])
     })}\n`);
   }
   const emit = line => console.log(JSON.stringify(line));

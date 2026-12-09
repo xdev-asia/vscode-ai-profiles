@@ -1055,6 +1055,8 @@ ${item.entry}`, item);
       async () => squad.notion ? squad.notion.status() : { connected: false, note: 'Notion is not available in this window.' }),
     squadReadTool('observe_status', 'See whether this project is sent to the team’s operations web (a shared site that shows every member’s runs, live step logs, cost, and kept documents): the address, the workspace of that site the project is sent into (a team with its own admins, members and a library all of its projects share), what is sent (live log, stage documents, the library of skills, memory and artifacts), and how the last send and the last library sync went. Connecting needs the user at VS Code, who types the machine token there.', {},
       async () => squad.observe ? squad.observe.status() : { connected: false, note: 'The operations web is not available in this window.' }),
+    squadReadTool('knowledge_status', 'See the team’s knowledge repository of this window: the git repository of shared documents that Squad’s Lead and every worker may read. Returns the folder, the file to start with, how many documents it lists, its remote, branch and commit, and whether the clone is behind its remote (the remote is asked). It reads no document. The user chooses the repository with “xDev AI: Choose Knowledge Repository” and updates a clone that is behind with “xDev AI: Update Knowledge Repository”.', {},
+      async () => squad.knowledge ? squad.knowledge.status() : { chosen: false, reason: 'The knowledge repository is not available in this window.' }),
     squadReadTool('artifacts_list', 'List the documents every account of this project shares, such as designs, reports, and specs: name, kind, description, who saved each one last, and its claude.ai page if it has one. Read one with xdev_artifact_read.', {}, async () => ({
       note: sharedTextNote, artifacts: (await artifacts().list()).map(artifactView)
     })),
@@ -1544,7 +1546,7 @@ export interface SettingSchema {
  * choice, or send the project's data somewhere and take instructions from there.
  */
 export function lockedSetting(key: string): boolean {
-  return /^xdevAi\.(mcp|observe)\./.test(key) || /(Executable|Cli)$/.test(key);
+  return /^xdevAi\.(mcp|observe|knowledge)\./.test(key) || /(Executable|Cli)$/.test(key);
 }
 
 /** Checks a setting change from a client and returns the value to store; undefined puts the default back. */

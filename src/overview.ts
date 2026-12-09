@@ -22,6 +22,8 @@ export interface OverviewSource {
   currentStep(run: RunRecord): number;
   plan?: { id: string; jobs: { role: string; brief: string }[] };
   workflow?: Workflow;
+  /** Other things that wait for the user, such as a knowledge repository that is behind its remote. */
+  notices?: string[];
   roles: { role: string; account?: string }[];
   /** The model and effort configured for each role (`xdevAi.squad.workerModels`, `workerEfforts`), for steps that name none. */
   roleModels?: Record<string, string | undefined>;
@@ -189,7 +191,8 @@ export function overviewData(source: OverviewSource): Overview {
     ...accounts.filter(account => account.state === 'signIn').map(account => `${account.name} needs sign-in`),
     ...accounts.filter(account => account.state === 'nearLimit').map(account =>
       `${account.name} is at ${Math.max(...account.windows.map(window => window.usedPercent))}% of its quota`),
-    ...(closed ? [`${plural(closed, 'AI terminal')} from the last session ${closed === 1 ? 'is' : 'are'} not open`] : [])
+    ...(closed ? [`${plural(closed, 'AI terminal')} from the last session ${closed === 1 ? 'is' : 'are'} not open`] : []),
+    ...(source.notices ?? []).map(notice => clip(notice, 200))
   ];
 
   return {

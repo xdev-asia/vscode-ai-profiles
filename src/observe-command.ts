@@ -2,6 +2,7 @@ import { hostname } from 'node:os';
 import { basename } from 'node:path';
 import * as vscode from 'vscode';
 import type { AuditLog } from './audit';
+import { knowledgeHash, type KnowledgeIndex } from './knowledge';
 import {
   observeAddress, observeConsent, observeDocuments, observePayload, observeProject, ObserveSender, observeTokenPattern,
   type ObserveLive, type ObservePayload, type ObserveResult
@@ -33,6 +34,9 @@ interface Consent {
   workspace?: string;
 }
 const libraryKey = 'xdevAi.observe.library';
+/** What was sent of the knowledge repository last, and where: an unchanged list is sent again only to say this machine is still at that commit. */
+const knowledgeKey = 'xdevAi.observe.knowledge';
+const knowledgeAgainMs = 30 * 60_000;
 /** How often the loop looks: a change in the runs or the workflow is sent on the next look. */
 const loopMs = 1_000;
 /** How often the log of a working step is sent. */
@@ -149,7 +153,11 @@ function libraryIndex(data: Record<string, unknown>): LibraryIndex {
  * and keeps the project's skills, Squad memory and shared artifacts in step with it. Off until the user connects,
  * and each project is agreed to by itself.
  */
-export function registerObserve(context: vscode.ExtensionContext, squad: SquadChat, audit: AuditLog, overview: () => Promise<Overview>): void {
+export function registerObserve(
+  context: vscode.ExtensionContext, squad: SquadChat, audit: AuditLog, overview: () => Promise<Overview>,
+  /** The knowledge repository chosen in this window; its list of documents goes up with the library. */
+  knowledge?: () => Promise<{ index: KnowledgeIndex } | undefined>
+): void {
   let sender: ObserveSender | undefined;
   let senderKey = '';
   let busy = false;
@@ -263,6 +271,35 @@ export function registerObserve(context: vscode.ExtensionContext, squad: SquadCh
     return { skills: squad.customizations.read().skills, memory: squad.memory.read(), artifacts };
   }
 
+  let knowledgeSent: { at: number; head: string; documents: number; kept?: boolean; error?: string } | undefined;
+
+  /**
+   * Sends the list of documents of the knowledge repository: paths and titles, no content. The server keeps the
+   * list of the newest commit. A server that does not take it is not a failed sync.
+   */
+  async function sendKnowledge(link: Link): Promise<void> {
+    const found = await knowledge?.().catch(() => undefined);
+    if (!found) {
+      knowledgeSent = undefined;
+      return;
+    }
+    const hash = knowledgeHash(found.index);
+    const saved = context.workspaceState.get<{ server: string; hash: string; at: number }>(knowledgeKey);
+    if (saved?.server === link.base && saved.hash === hash && Date.now() - saved.at < knowledgeAgainMs) return;
+    const report = { at: Date.now(), head: found.index.head, documents: found.index.total };
+    try {
+      const answer = await request(link, '/api/machine/knowledge', { v: 1, project: await project(), knowledge: found.index });
+      if (answer.status !== 200) {
+        knowledgeSent = { ...report, error: answer.status === 404 || answer.status === 403 ? 'This operations web does not take a knowledge list yet. Update the server.' : serverError(answer).message };
+        return;
+      }
+      knowledgeSent = { ...report, kept: answer.data.kept === true };
+      await context.workspaceState.update(knowledgeKey, { server: link.base, hash, at: report.at });
+    } catch (error) {
+      knowledgeSent = { ...report, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
   /** One sync of the library: takes teammates' changes, sends this machine's, and remembers what both now agree on. */
   async function syncLibraryWith(link: Link): Promise<Record<string, unknown>> {
     const where = await project();
@@ -332,6 +369,7 @@ export function registerObserve(context: vscode.ExtensionContext, squad: SquadCh
         skipped.length ? `not taken by the server: ${skipped.slice(0, 5).join(', ')}` : ''].filter(Boolean).join(' · ');
     if (counts.sent + counts.received + counts.removed) void audit.record('team', 'observe_library_sync', true, { ...counts, conflicts: plan.skills.conflicts });
     library = { time: Date.now(), summary };
+    await sendKnowledge(link);
     return { ...counts, conflicts: plan.skills.conflicts, ...(skipped.length ? { skipped } : {}), summary };
   }
 
@@ -414,7 +452,12 @@ export function registerObserve(context: vscode.ExtensionContext, squad: SquadCh
       intervalSeconds: interval() / 1000,
       pace: `A change in a run or the workflow is sent within ${loopMs / 1000} second; the log of a working step every ${logMs / 1000} seconds; an unchanged picture every intervalSeconds.`,
       lastSentAt: sender?.lastSentAt ? new Date(sender.lastSentAt).toISOString() : undefined, lastResult, lastError: sender?.lastError,
-      library: flag('library') ? { lastSyncAt: library ? new Date(library.time).toISOString() : undefined, summary: library?.summary || undefined, error: library?.error } : undefined
+      library: flag('library') ? { lastSyncAt: library ? new Date(library.time).toISOString() : undefined, summary: library?.summary || undefined, error: library?.error } : undefined,
+      // The knowledge repository: the commit this machine's list was read at, and whether the web keeps that list or a newer one.
+      knowledge: flag('library') && knowledgeSent ? {
+        sentAt: new Date(knowledgeSent.at).toISOString(), head: knowledgeSent.head, documents: knowledgeSent.documents,
+        ...(knowledgeSent.error ? { error: knowledgeSent.error } : { state: knowledgeSent.kept ? 'The web shows this list.' : 'The web keeps the list of a newer commit; this clone is behind.' })
+      } : undefined
     };
   }
 

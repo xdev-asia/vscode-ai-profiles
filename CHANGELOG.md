@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **A knowledge repository for every agent.** **xDev AI: Choose Knowledge Repository** names the git repository that holds your team's shared documents. Squad's Lead and every worker may read it and are told where to start; nothing of it is copied into a prompt. A clone that is behind its remote is offered **Update Knowledge Repository** (a fast-forward, only when nothing of yours would be touched). With the team library on the operations web, the paths and titles of the documents are listed in **Thư viện** with links to GitHub or GitLab and the commit each machine is at; document content is not sent. `xdev_knowledge_status` reads the same over MCP. Needs an operations web updated to this version to show the list.
+
 ## 0.38.0 - 2026-12-09
 
 ### Added

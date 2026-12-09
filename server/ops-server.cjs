@@ -429,6 +429,20 @@ function createOps({
     return send(res, 200, { ok: true, ...kept });
   }
 
+  /** A machine sends the list of documents of the workspace's knowledge repository, as its clone has it. */
+  async function machineKnowledge(req, res) {
+    const { machine, owner } = machineOf(req);
+    if (req.method !== 'POST') throw new HttpError(400, 'Send the list of documents with POST.');
+    const input = await readBody(req, bodyLimit.library), project = input.project;
+    if (input.v !== 1) throw new HttpError(400, 'This server reads a knowledge list of version 1. Update xDev AI or the server.');
+    if (!project || typeof project !== 'object' || !projectPattern.test(project.id)) throw new HttpError(400, 'The request names no project.');
+    ownProject(project.id, machine);
+    const result = library.setKnowledge(shelfOf(machine.w), { id: machine.id, label: machine.label }, owner.name, input.knowledge);
+    if (!result) throw new HttpError(400, 'The list of documents is not usable: it names no commit.');
+    if (result.changed) announce(undefined, 'library', machine.w);
+    return send(res, 200, { ok: true, kept: result.kept, head: result.head });
+  }
+
   /** The library as machines use it: read a project's shelf, read one document, or send changes. */
   async function machineLibrary(req, res, url) {
     const { machine, owner } = machineOf(req);
@@ -613,6 +627,7 @@ function createOps({
     const path = url.pathname, route = `${req.method} ${path}`;
     if (path === '/api/ingest') return ingest(req, res);
     if (path === '/api/machine/library' || path === '/api/machine/artifact') return machineLibrary(req, res, url);
+    if (path === '/api/machine/knowledge') return machineKnowledge(req, res);
     if (path === '/api/connect' || path === '/api/connect/poll') return connectMachine(req, res, path);
     if (req.method !== 'GET') ownPage(req);
     if (route === 'GET /api/session') {
@@ -699,10 +714,18 @@ function createOps({
       return send(res, 200, {
         projects: [...store.projects.values()].filter(project => scope.project(project.id)).map(({ id, name }) => ({ id, name, ...shown(id) })),
         // What the workspace shares with all of its projects, and whether this person may change it.
-        shared: { id: shelfOf(user.w), name: user.space, ...shown(shelfOf(user.w)) }, canShare: user.role === 'Admin' || user.role === 'Lead'
+        shared: { id: shelfOf(user.w), name: user.space, ...shown(shelfOf(user.w)) }, canShare: user.role === 'Admin' || user.role === 'Lead',
+        // The team's knowledge repository: paths and titles only, for members and above.
+        ...(full && library.knowledgeOf(shelfOf(user.w)) ? { knowledge: library.knowledgeOf(shelfOf(user.w)) } : {})
       });
     }
     if (route === 'POST /api/library/shared') return shareLibrary(req, res, user);
+    if (route === 'POST /api/library/knowledge/forget') {
+      if (user.role !== 'Admin' && user.role !== 'Lead') throw new HttpError(403, 'Chỉ Admin hoặc Lead bỏ được danh mục tri thức.');
+      library.forgetKnowledge(shelfOf(user.w));
+      announce(undefined, 'library', user.w);
+      return send(res, 200, { ok: true });
+    }
     if (route === 'GET /api/artifact') {
       const project = url.searchParams.get('project') ?? '';
       const artifact = user.role !== 'Viewer' && (project === shelfOf(user.w) || store.scope(user).project(project)) ? library.artifact(project, url.searchParams.get('name') ?? '') : undefined;

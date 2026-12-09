@@ -334,6 +334,16 @@
         "category": "xDev AI"
       },
       {
+        "command": "xdevAi.knowledge.choose",
+        "title": "Choose Knowledge Repository",
+        "category": "xDev AI"
+      },
+      {
+        "command": "xdevAi.knowledge.update",
+        "title": "Update Knowledge Repository",
+        "category": "xDev AI"
+      },
+      {
         "command": "xdevAi.squad.addDefaultSkills",
         "title": "Add Default Skills",
         "category": "xDev AI"
@@ -1412,6 +1422,28 @@
           "type": "boolean",
           "default": false,
           "markdownDescription": "Keep this project's skills, Squad memory, and shared artifacts in step with the operations web: what changes here goes up, and teammates' changes come down to this machine about once a minute. Skills and notes that come down are given to your agents as instructions, so turn this on only for a server and a team you trust. When you and a teammate both changed a skill, yours is kept and theirs is added as a disabled “(sync copy)”."
+        },
+        "xdevAi.knowledge.repository": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": false,
+          "properties": {
+            "folder": {
+              "type": "string",
+              "description": "A folder of this workspace by name, or an absolute path."
+            },
+            "entry": {
+              "type": "string",
+              "description": "The file an agent reads first, such as AGENTS.md."
+            },
+            "include": {
+              "type": "array",
+              "items": { "type": "string" },
+              "default": ["**/*.md"],
+              "description": "Globs of the documents that are listed, relative to the repository."
+            }
+          },
+          "markdownDescription": "The git repository that holds your team's shared documents, set by **xDev AI: Choose Knowledge Repository**. Squad's Lead and every worker may read it (they change nothing there) and are told where to start. With `xdevAi.observe.library`, the paths and titles of its documents are sent to the operations web, not their content. The setting alone opens nothing: a person chooses the folder in each workspace."
         }
       }
     }

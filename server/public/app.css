@@ -224,3 +224,4 @@ tr.click{cursor:pointer}tr.click:hover td,tr.click:focus-visible td{background:v
 .memo{display:grid;gap:6px}.memo .row{grid-template-columns:minmax(0,1fr) auto}
 .setup-note{font-size:13px;color:var(--ink2)}
 @media (max-width:1100px){.watch{grid-column:span 12}}
+.fold{border-top:1px solid var(--border);padding:6px 0}.fold>summary{cursor:pointer;padding:4px 0;font-size:13px}.fold>summary .t,.fold>summary .sub{display:inline}.fold>summary .t{font-weight:600}.fold[open]>summary{margin-bottom:6px}
