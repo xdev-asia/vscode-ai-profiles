@@ -193,7 +193,9 @@ test('a machine that asks to connect is allowed by its code on the page, and a v
   assert.equal(page.window.location.search, '', 'the code leaves the address bar');
   assert.deepEqual(await ask('/api/connect/poll', { secret: asked.secret }), { state: 'waiting' });
   page.document.getElementById('connect-allow').click();
+  assert.match(drawer.textContent, /Vào workspaceWorkspace/, 'the page says which workspace the machine sends into');
   await page.until(() => /Đã cho phép máy này/.test(drawer.textContent), 'allowing the machine');
+  assert.match(drawer.textContent, /vào workspace Workspace/);
   const allowed = await ask('/api/connect/poll', { secret: asked.secret });
   assert.equal(allowed.state, 'allowed');
   assert.match(allowed.token, /^xdo_[A-Za-z0-9_-]{43}$/);
@@ -205,6 +207,65 @@ test('a machine that asks to connect is allowed by its code on the page, and a v
   await guest.signIn('guest');
   await guest.until(() => /Viewer chỉ xem/.test(guest.document.getElementById('drawer').textContent), 'the refusal for a viewer');
   assert.deepEqual(await ask('/api/connect/poll', { secret: second.secret }), { state: 'waiting' });
+});
+
+test('the page works in one workspace at a time: an owner makes one, shares to the library, and switches', { timeout: 60_000 }, async t => {
+  const { open } = await site(t);
+  const page = await open();
+  await page.signIn('admin');
+  page.window.confirm = () => true;
+  const { document } = page, drawer = document.getElementById('drawer'), spaces = document.getElementById('f-space');
+  const submit = async fields => {
+    for (const [name, value] of Object.entries(fields)) drawer.querySelector(`[name="${name}"]`).value = value;
+    drawer.querySelector('form').dispatchEvent(new page.window.Event('submit', { bubbles: true, cancelable: true }));
+  };
+  assert.deepEqual([...spaces.options].map(option => option.textContent), ['Workspace']);
+  assert.equal(document.getElementById('who-role').textContent, 'Chủ máy chủ');
+
+  // The library of the first workspace: an item of a project is shared, and a document is added for every project.
+  await page.go('Thư viện');
+  await page.until(() => /Skill <img/.test(page.text()), 'the library');
+  assert.doesNotMatch(page.text(), /Cả workspace Workspace/);
+  [...document.querySelectorAll('#main tr')].find(row => /Skill <img/.test(row.textContent)).querySelector('.acts button').click();
+  await page.until(() => document.querySelectorAll('#main .tag[title^="Mọi dự án"]').length === 1, 'the shared skill');
+  assert.equal(drawer.hidden, true, 'the button shares and does not open the row');
+  document.getElementById('shared-add').click();
+  await submit({ name: 'Conventions', description: `For all ${hostile}`, content: `# Rules ${hostile}` });
+  await page.until(() => /Conventions/.test(page.text()) && drawer.hidden, 'the shared document');
+  [...document.querySelectorAll('#main tr')].find(row => /Conventions/.test(row.textContent)).click();
+  await page.until(() => !drawer.hidden && /# Rules <img/.test(drawer.textContent), 'the shared document opens as text');
+  assert.match(drawer.textContent, /Cả workspace Workspace/);
+
+  // A second workspace starts empty; the page shows what it holds and nothing of the first.
+  await page.go('Quản trị');
+  await page.until(() => document.getElementById('space-add'), 'the admin view');
+  assert.match(page.text(), /Workspace · Workspace/);
+  document.getElementById('space-add').click();
+  await submit({ name: `Team ${hostile}`.slice(0, 40) });
+  await page.until(() => spaces.options.length === 2, 'the new workspace');
+  assert.match(spaces.options[1].textContent, /^Team <img/, 'its name is shown as it was typed');
+  spaces.value = spaces.options[1].value;
+  spaces.dispatchEvent(new page.window.Event('change', { bubbles: true }));
+  await page.until(() => /Workspace · Team <img/.test(page.text()) && /Chưa cấp token cho máy nào/.test(page.text()), 'the second workspace');
+  assert.doesNotMatch(page.text(), /PC <i>1|guest/, 'the people and machines of the first workspace are not listed');
+  await page.go('Thư viện');
+  await page.until(() => /Chưa có skill nào/.test(page.text()), 'the empty library');
+  assert.doesNotMatch(page.text(), /Conventions|Skill <img/);
+  await page.go('Run');
+  assert.doesNotMatch(page.text(), /Asks/);
+
+  // Back in the first, the shared document is taken back.
+  spaces.value = spaces.options[0].value;
+  spaces.dispatchEvent(new page.window.Event('change', { bubbles: true }));
+  await page.until(() => /Asks/.test(page.text()), 'the first workspace again');
+  await page.go('Thư viện');
+  await page.until(() => /Conventions/.test(page.text()), 'its library');
+  [...document.querySelectorAll('#main tr')].find(row => /Conventions/.test(row.textContent)).querySelector('.acts .danger').click();
+  await page.until(() => !/Conventions/.test(page.text()), 'taking the document back');
+
+  for (const selector of ['img', 'script:not([src])', 'i']) assert.deepEqual([...document.querySelectorAll(`#main ${selector}, #drawer ${selector}, header ${selector}, select ${selector}`)].map(node => node.outerHTML), [], selector);
+  assert.equal(page.window.pwned, undefined);
+  assert.deepEqual(page.problems, []);
 });
 
 test('a viewer gets no admin view, no logs, and nothing to open in the library', { timeout: 60_000 }, async t => {
@@ -220,5 +281,6 @@ test('a viewer gets no admin view, no logs, and nothing to open in the library',
   await page.go('Thư viện');
   await page.until(() => /Skill <img/.test(page.text()), 'the library');
   assert.doesNotMatch(page.text(), /Do <img/, 'what a skill says is not sent to a viewer');
+  assert.equal(page.document.querySelector('#main .acts, #shared-add'), null, 'and nothing of the shared library is theirs to change');
   assert.deepEqual(page.problems, []);
 });

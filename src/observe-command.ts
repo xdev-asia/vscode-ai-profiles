@@ -29,6 +29,8 @@ interface Consent {
   activity: boolean;
   documents: boolean;
   library: boolean;
+  /** The workspace of the operations web that the token sends into, as the server named it when connecting. */
+  workspace?: string;
 }
 const libraryKey = 'xdevAi.observe.library';
 /** How often the loop looks: a change in the runs or the workflow is sent on the next look. */
@@ -404,6 +406,8 @@ export function registerObserve(context: vscode.ExtensionContext, squad: SquadCh
     return {
       connected, ...(connected ? {} : { reason: link.reason }),
       enabled: flag('enabled'), url: settings().get<string>('url', '') || undefined,
+      // The workspace of the operations web this project is sent into; a project belongs to one workspace there.
+      workspace: connected ? agreed()?.workspace : undefined,
       project: workspaceFolder() ? await project() : undefined,
       sends: { liveLog: flag('activity'), stageDocuments: flag('documents'), library: flag('library') },
       ...(notAgreed().length ? { notAgreed: notAgreed(), note: 'These are turned on in the settings but were not agreed to on this computer, so they are not sent. The user runs “xDev AI: Connect Operations Web” to agree.' } : {}),
@@ -489,14 +493,17 @@ export function registerObserve(context: vscode.ExtensionContext, squad: SquadCh
     if (!picked) return;
     const chosen = Object.fromEntries(extras.map(item => [item.key, picked.some(candidate => candidate.key === item.key)])) as Record<Extra, boolean>;
     const send = 'Send This Project';
-    const who = [typeof ping.data.user === 'string' ? `as ${ping.data.user.slice(0, 60)}` : '', typeof ping.data.machine === 'string' ? `machine “${ping.data.machine.slice(0, 40)}”` : ''].filter(Boolean).join(', ');
+    // A token sends into one workspace of the operations web: the one the user chose in the browser, or the one whose admin made the token.
+    const space = typeof ping.data.workspace === 'string' ? ping.data.workspace.replace(/[\r\n]/g, ' ').slice(0, 40) : undefined;
+    const who = [typeof ping.data.user === 'string' ? `as ${ping.data.user.slice(0, 60)}` : '', typeof ping.data.machine === 'string' ? `machine “${ping.data.machine.slice(0, 40)}”` : '',
+      space ? `into workspace “${space}”` : ''].filter(Boolean).join(', ');
     const agreed = await vscode.window.showWarningMessage(`Send this project to ${address.base}?`, {
       modal: true, detail: `${who ? `The token signs this machine in ${who}.\n\n` : ''}${observeConsent(chosen)}`
     }, send);
     if (agreed !== send) return;
 
     await context.secrets.store(secretKey, JSON.stringify(link));
-    await context.workspaceState.update(consentKey, { base: address.base, ...chosen } satisfies Consent);
+    await context.workspaceState.update(consentKey, { base: address.base, ...chosen, ...(space ? { workspace: space } : {}) } satisfies Consent);
     const target = vscode.ConfigurationTarget.Workspace;
     await settings().update('url', address.base, target);
     for (const item of extras) await settings().update(item.key, chosen[item.key], target);

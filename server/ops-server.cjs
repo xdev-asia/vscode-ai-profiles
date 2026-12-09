@@ -97,6 +97,38 @@ function createOps({
   const users = new Map((saved.users ?? []).map(user => [user.username, user]));
   const machines = new Map((saved.machines ?? []).map(machine => [machine.id, machine]));
   const byToken = new Map([...machines.values()].map(machine => [machine.hash, machine]));
+  /**
+   * Workspaces: each is one team with its own admins, members, machines, projects, and a library that all of its
+   * projects share. A person's role is per workspace. The owners of the server are Admin in every workspace.
+   */
+  const spaces = new Map((saved.workspaces ?? []).map(space => [space.id, space]));
+  function newSpace(name) {
+    const space = { id: randomBytes(4).toString('hex'), name, created: now() };
+    spaces.set(space.id, space);
+    return space;
+  }
+  /** The workspace that holds what was kept before workspaces, and where an account made without one goes. */
+  const firstSpace = () => spaces.values().next().value ?? newSpace('Workspace');
+  /**
+   * The library a workspace shares with all of its projects is kept like a project's, under this id. It is not the
+   * shape of a project's id, so no machine can name it as a project and write to it: it changes on the web only.
+   */
+  const shelfOf = w => `w-${w}`;
+  // Data from before workspaces: one workspace holds all of it, and the admins of then own the server.
+  for (const user of users.values()) {
+    if (user.spaces) continue;
+    user.spaces = { [firstSpace().id]: { role: user.role, projects: user.projects } };
+    user.owner = user.role === 'Admin';
+    delete user.role;
+    delete user.projects;
+  }
+  for (const machine of machines.values()) machine.w ??= firstSpace().id;
+  if ([...store.projects.values(), ...store.accounts.values(), ...store.audit].some(item => !item.w)) {
+    for (const item of [...store.projects.values(), ...store.accounts.values(), ...store.audit]) item.w ??= firstSpace().id;
+    store.save();
+  }
+  // The workspace this made has to be the same one after a restart.
+  if (spaces.size && !saved.workspaces) saveUsers();
   /** Sessions by the hash of their cookie, so a copy of this map does not sign anyone in. */
   const sessions = new Map();
   const failures = new Map();
@@ -109,7 +141,7 @@ function createOps({
   const streams = new Set();
 
   function saveUsers() {
-    writeFileSync(`${usersFile}.tmp`, JSON.stringify({ users: [...users.values()], machines: [...machines.values()] }, null, 1), { mode: 0o600 });
+    writeFileSync(`${usersFile}.tmp`, JSON.stringify({ users: [...users.values()], machines: [...machines.values()], workspaces: [...spaces.values()] }, null, 1), { mode: 0o600 });
     renameSync(`${usersFile}.tmp`, usersFile);
   }
 
@@ -181,31 +213,57 @@ function createOps({
     if (host !== expected) throw new HttpError(403, 'Yêu cầu không đến từ trang điều hành.');
   }
 
-  const view = user => ({ username: user.username, name: user.name, role: user.role, projects: user.projects, disabled: user.disabled === true, created: user.created, lastLogin: user.lastLogin });
-  const directory = () => ({
-    users: [...users.values()].map(({ username, name }) => ({ username, name })),
-    machines: [...machines.values()].map(({ id, label, owner }) => ({ id, label, owner }))
+  const roleIn = (user, w) => user.owner ? 'Admin' : user.spaces?.[w]?.role;
+  /** The workspaces a person may open, with the role in each. */
+  const spacesOf = user => [...spaces.values()].filter(space => roleIn(user, space.id)).map(space => ({ id: space.id, name: space.name, role: roleIn(user, space.id) }));
+  /** A person as one workspace sees them: the role and the projects there. Without a workspace named, the first one. */
+  function actorIn(user, wanted) {
+    const mine = spacesOf(user), space = mine.find(item => item.id === wanted) ?? mine[0];
+    if (!space) throw new HttpError(403, 'Tài khoản này chưa thuộc workspace nào. Nhờ Admin của một workspace thêm bạn vào.');
+    return {
+      username: user.username, name: user.name, owner: user.owner === true, role: space.role, w: space.id, space: space.name,
+      projects: space.role === 'Admin' ? 'all' : user.spaces?.[space.id]?.projects ?? 'all'
+    };
+  }
+  /** Who signed in, and the workspaces to choose from. `role` is the role in the first of them. */
+  const identity = user => ({ user: { username: user.username, name: user.name, role: spacesOf(user)[0]?.role ?? 'Viewer', owner: user.owner === true }, workspaces: spacesOf(user) });
+  const view = (user, w) => ({
+    username: user.username, name: user.name, role: roleIn(user, w), projects: user.owner ? 'all' : user.spaces[w].projects, owner: user.owner === true,
+    elsewhere: Object.keys(user.spaces).some(id => id !== w && spaces.has(id)), disabled: user.disabled === true, created: user.created, lastLogin: user.lastLogin
   });
-  const admins = except => [...users.values()].filter(user => user.role === 'Admin' && !user.disabled && user.username !== except).length;
+  /** The names a workspace shows: its members, the owners of its machines, and those machines. */
+  const directory = w => {
+    const own = [...machines.values()].filter(machine => machine.w === w);
+    return {
+      users: [...users.values()].filter(user => user.spaces?.[w] || own.some(machine => machine.owner === user.username)).map(({ username, name }) => ({ username, name })),
+      machines: own.map(({ id, label, owner }) => ({ id, label, owner }))
+    };
+  };
+  const owners = except => [...users.values()].filter(user => user.owner && !user.disabled && user.username !== except).length;
 
-  function userFields(input, current) {
+  /** A person's role and projects in one workspace. */
+  function memberFields(input, current) {
     const role = input.role === undefined ? current?.role : input.role;
     if (!roles.includes(role)) throw new HttpError(400, 'Chọn một vai trò.');
-    const name = input.name === undefined ? current?.name : plain(input.name, 60);
-    if (!name) throw new HttpError(400, 'Nhập tên hiển thị.');
     let projects = input.projects === undefined ? current?.projects ?? (role === 'Member' ? [] : 'all') : input.projects;
     if (role === 'Admin') projects = 'all';
     if (projects !== 'all' && !(Array.isArray(projects) && projects.length <= 200 && projects.every(id => typeof id === 'string' && projectPattern.test(id)))) {
       throw new HttpError(400, 'Danh sách dự án không hợp lệ.');
     }
-    return { name, role, projects };
+    return { role, projects };
   }
 
-  async function createUser({ username, name, role, password: typed, projects }) {
-    const id = plain(username, 40).toLowerCase();
+  /**
+   * Makes an account in one workspace. Without a workspace named (the first admin, the command line), the account
+   * goes to the first workspace, and an Admin made that way owns the server.
+   */
+  async function createUser({ username, name, role, password: typed, projects, w, owner }) {
+    const id = plain(username, 40).toLowerCase(), shown = plain(name, 60);
     if (!usernamePattern.test(id)) throw new HttpError(400, 'Tên đăng nhập gồm 2 đến 32 chữ thường, số, dấu chấm, gạch nối hoặc gạch dưới.');
     if (users.has(id)) throw new HttpError(409, 'Tên đăng nhập này đã có.');
-    const user = { username: id, ...userFields({ name, role, projects }), created: now() };
+    if (!shown) throw new HttpError(400, 'Nhập tên hiển thị.');
+    const member = memberFields({ role, projects });
+    const user = { username: id, name: shown, created: now(), spaces: { [(spaces.get(w) ?? firstSpace()).id]: member }, owner: owner ?? (w === undefined && member.role === 'Admin') };
     await setPassword(user, password(typed));
     users.set(id, user);
     saveUsers();
@@ -239,24 +297,50 @@ function createOps({
   }
 
   /** Gives a machine a token. The token is returned once: only its hash is kept. */
-  function issueMachine(label, owner) {
+  function issueMachine(label, owner, w) {
     const token = `xdo_${randomBytes(32).toString('base64url')}`;
-    const machine = { id: randomBytes(6).toString('hex'), label, owner: owner.username, hash: sha256(token), created: now() };
+    const machine = { id: randomBytes(6).toString('hex'), label, owner: owner.username, w, hash: sha256(token), created: now() };
     machines.set(machine.id, machine);
     byToken.set(machine.hash, machine);
     saveUsers();
     return { token, machine };
   }
 
-  /** Tells the browsers that wait that a project changed. A browser hears only of projects its user may see. */
-  function announce(project, kind) {
+  /** Withdraws a machine's token. What it sent stays. */
+  function dropMachine(machine) {
+    machines.delete(machine.id);
+    byToken.delete(machine.hash);
+    store.forgetMachine(machine.id);
+  }
+
+  /**
+   * Tells the browsers that wait that a project changed, or with no project, the library its workspace shares.
+   * A browser hears only of what its user may see in the workspace it has open.
+   */
+  function announce(project, kind, w) {
     for (const stream of streams) {
-      const user = users.get(stream.username);
-      if (!user || user.disabled || !sessions.has(stream.session)) {
+      const user = users.get(stream.username), role = user && !user.disabled && sessions.has(stream.session) ? roleIn(user, stream.w) : undefined;
+      if (!role) {
         streams.delete(stream);
         stream.res.end();
-      } else if (store.scope(user).project(project)) stream.res.write(`data: ${JSON.stringify({ kind, project })}\n\n`);
+      } else if (project ? store.scope(actorIn(user, stream.w)).project(project) : stream.w === w) stream.res.write(`data: ${JSON.stringify({ kind, project })}\n\n`);
     }
+  }
+
+  /** What the machines of a project receive: the project's library, and what its workspace shares with every project. */
+  function shelves(project, w) {
+    const own = library.index(project), shared = library.index(shelfOf(w));
+    const fill = (mine, theirs, key) => [...mine, ...theirs.filter(item => !mine.some(other => key(other) === key(item)))];
+    return {
+      rev: own.rev + shared.rev, skills: fill(own.skills, shared.skills, item => item.name.toLowerCase()), memory: fill(own.memory, shared.memory, item => item.id),
+      artifacts: fill(own.artifacts, shared.artifacts, item => item.name.toLowerCase())
+    };
+  }
+
+  /** A project belongs to the workspace whose machine sent it first. */
+  function ownProject(id, machine) {
+    const known = store.projects.get(id);
+    if (known && known.w !== machine.w) throw new HttpError(409, 'This project is already sent to another workspace of this operations web. A project belongs to one workspace.');
   }
 
   /** Keeps a browser's request open and writes a line to it on every change (server-sent events). */
@@ -266,7 +350,7 @@ function createOps({
     }
     res.writeHead(200, { ...headers, 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
     res.write('retry: 3000\n\n: connected\n\n');
-    const stream = { res, username: user.username, session: cookie(req) };
+    const stream = { res, username: user.username, session: cookie(req), w: user.w };
     streams.add(stream);
     req.on('close', () => streams.delete(stream));
   }
@@ -307,8 +391,11 @@ function createOps({
   }
 
   /** The signed-in person looks at a machine's request by the code VS Code shows, and allows or refuses it. */
-  async function answerMachine(req, res, url, user) {
-    if (user.role === 'Viewer') throw new HttpError(403, 'Vai trò Viewer chỉ xem, không kết nối máy. Nhờ Admin đổi vai trò.');
+  async function answerMachine(req, res, url, user, account) {
+    // Looking at a request needs a workspace where the person may send; allowing it needs that role in the workspace chosen.
+    if (req.method === 'GET' ? spacesOf(account).every(space => space.role === 'Viewer') : user.role === 'Viewer') {
+      throw new HttpError(403, 'Vai trò Viewer chỉ xem, không kết nối máy. Nhờ Admin đổi vai trò.');
+    }
     const byUser = `k:${user.username}`;
     if (blocked(byUser)) throw new HttpError(429, 'Nhập sai mã quá nhiều lần. Thử lại sau ít phút.');
     const input = req.method === 'POST' ? await readBody(req, bodyLimit.form) : { code: url.searchParams.get('code') };
@@ -325,100 +412,201 @@ function createOps({
     if ([...machines.values()].filter(machine => machine.owner === user.username).length >= connect.perOwner) {
       throw new HttpError(400, `Bạn đã có ${connect.perOwner} máy. Nhờ Admin thu hồi máy không còn dùng.`);
     }
-    const { token, machine } = issueMachine(request.label, user);
+    const { token, machine } = issueMachine(request.label, user, user.w);
     Object.assign(request, { state: 'allowed', token, user: user.name });
-    log(`machine ${machine.label} (${machine.id}) connected by ${user.username}`);
-    return send(res, 200, { ok: true, machine: { id: machine.id, label: machine.label } });
+    log(`machine ${machine.label} (${machine.id}) connected by ${user.username} to workspace ${user.w}`);
+    return send(res, 200, { ok: true, machine: { id: machine.id, label: machine.label }, workspace: user.space });
   }
 
   async function ingest(req, res) {
     const { machine, owner } = machineOf(req);
-    if (req.method === 'GET') return send(res, 200, { ok: true, service: 'xdev-ops', user: owner.name, machine: machine.label });
+    if (req.method === 'GET') return send(res, 200, { ok: true, service: 'xdev-ops', user: owner.name, machine: machine.label, workspace: spaces.get(machine.w)?.name });
     if (req.method !== 'POST') throw new HttpError(405, 'Send the data with POST.');
     const payload = readPayload(await readBody(req, bodyLimit.ingest), now());
-    const kept = store.ingest({ id: machine.id, owner: machine.owner }, payload);
+    ownProject(payload.project.id, machine);
+    const kept = store.ingest({ id: machine.id, owner: machine.owner, w: machine.w }, payload);
     announce(payload.project.id, 'state');
     return send(res, 200, { ok: true, ...kept });
   }
 
   /** The library as machines use it: read a project's shelf, read one document, or send changes. */
   async function machineLibrary(req, res, url) {
-    const { owner } = machineOf(req);
+    const { machine, owner } = machineOf(req);
     if (req.method === 'POST' && url.pathname === '/api/machine/library') {
       const input = await readBody(req, bodyLimit.library), project = input.project;
       if (input.v !== 1) throw new HttpError(400, 'This server reads library changes of version 1. Update xDev AI or the server.');
       if (!project || typeof project !== 'object' || !projectPattern.test(project.id)) throw new HttpError(400, 'The request names no project.');
-      store.touchProject(project.id, plain(project.name, 80) || project.id, owner.username);
-      const applied = library.apply(project.id, owner.name, input);
+      ownProject(project.id, machine);
+      store.touchProject(project.id, plain(project.name, 80) || project.id, owner.username, machine.w);
+      const { applied, skipped } = library.apply(project.id, owner.name, input);
       announce(project.id, 'library');
-      return send(res, 200, { ok: true, ...applied });
+      return send(res, 200, { ok: true, applied, skipped, ...shelves(project.id, machine.w) });
     }
     const project = url.searchParams.get('project') ?? '';
     if (req.method !== 'GET' || !projectPattern.test(project)) throw new HttpError(400, 'Name the project.');
-    if (url.pathname === '/api/machine/library') return send(res, 200, { ok: true, ...library.index(project) });
-    const artifact = library.artifact(project, url.searchParams.get('name') ?? '');
+    ownProject(project, machine);
+    if (url.pathname === '/api/machine/library') return send(res, 200, { ok: true, ...shelves(project, machine.w) });
+    const artifact = library.artifact(project, url.searchParams.get('name') ?? '') ?? library.artifact(shelfOf(machine.w), url.searchParams.get('name') ?? '');
     if (!artifact) throw new HttpError(404, 'The library has no document of that name.');
     return send(res, 200, { ok: true, artifact });
   }
 
+  /** The administration of one workspace. `me` is an Admin of it; the owners of the server also make and remove workspaces. */
   async function admin(req, res, path, me) {
     const [kind, id] = path.split('/').slice(3).map(part => decodeURIComponent(part));
+    const w = me.w, member = user => Boolean(user?.spaces?.[w]);
+    /** An account that other workspaces know too is theirs as well: only an owner of the server renames it, locks it, or sets its password. */
+    const wholly = user => me.owner || (!user.owner && !Object.keys(user.spaces).some(key => key !== w && spaces.has(key)));
     if (!kind && req.method === 'GET') {
+      const count = (list, space) => list.filter(item => item.w === space).length;
       return send(res, 200, {
-        users: [...users.values()].map(view).sort((a, b) => a.username.localeCompare(b.username)),
-        machines: [...machines.values()].map(({ id: machineId, label, owner, created }) => ({ id: machineId, label, owner, created, ...store.machines.get(machineId) })),
-        projects: [...store.projects.values()].map(({ id: projectId, name }) => ({ id: projectId, name }))
+        workspace: { id: w, name: me.space }, owner: me.owner,
+        workspaces: me.owner ? [...spaces.values()].map(space => ({
+          id: space.id, name: space.name, created: space.created, members: [...users.values()].filter(user => user.spaces?.[space.id]).length,
+          machines: count([...machines.values()], space.id), projects: count([...store.projects.values()], space.id)
+        })) : undefined,
+        users: [...users.values()].filter(member).map(user => view(user, w)).sort((a, b) => a.username.localeCompare(b.username)),
+        machines: [...machines.values()].filter(machine => machine.w === w).map(({ id: machineId, label, owner, created }) => ({ id: machineId, label, owner, created, ...store.machines.get(machineId) })),
+        projects: [...store.projects.values()].filter(project => project.w === w).map(({ id: projectId, name }) => ({ id: projectId, name }))
       });
     }
-    if (kind === 'users' && !id && req.method === 'POST') return send(res, 200, { user: view(await createUser(await readBody(req, bodyLimit.form))) });
+    if (kind === 'users' && !id && req.method === 'POST') {
+      const input = await readBody(req, bodyLimit.form);
+      if (input.existing !== true) return send(res, 200, { user: view(await createUser({ ...input, w, owner: me.owner && input.owner === true }), w) });
+      // A person who has an account in another workspace joins this one with a role of its own.
+      const user = users.get(plain(input.username, 40).toLowerCase());
+      if (!user) throw new HttpError(404, 'Máy chủ này không có tài khoản nào tên như vậy.');
+      if (member(user)) throw new HttpError(409, 'Người này đã ở trong workspace.');
+      user.spaces[w] = memberFields(input);
+      saveUsers();
+      return send(res, 200, { user: view(user, w) });
+    }
     if (kind === 'users' && id) {
       const user = users.get(id);
-      if (!user) throw new HttpError(404, 'Không có người dùng này.');
+      if (!member(user)) throw new HttpError(404, 'Không có người dùng này.');
       if (req.method === 'DELETE') {
         if (user.username === me.username) throw new HttpError(400, 'Không xoá được chính mình.');
-        if (!admins(user.username)) throw new HttpError(400, 'Phải còn ít nhất một Admin.');
-        users.delete(id);
-        endSessions(id);
-        // The user's machines lose their tokens; what they sent stays.
-        for (const machine of [...machines.values()].filter(item => item.owner === id)) {
-          machines.delete(machine.id);
-          byToken.delete(machine.hash);
-          store.forgetMachine(machine.id);
+        delete user.spaces[w];
+        // The person's machines in this workspace lose their tokens; what they sent stays.
+        for (const machine of [...machines.values()].filter(item => item.owner === id && item.w === w)) dropMachine(machine);
+        // An account that no workspace knows any more is removed. An owner of the server stays.
+        if (!user.owner && !Object.keys(user.spaces).some(key => spaces.has(key))) {
+          users.delete(id);
+          endSessions(id);
+          for (const machine of [...machines.values()].filter(item => item.owner === id)) dropMachine(machine);
         }
         saveUsers();
         return send(res, 200, { ok: true });
       }
       if (req.method === 'PUT') {
-        const input = await readBody(req, bodyLimit.form), next = userFields(input, user), disabled = input.disabled === undefined ? user.disabled === true : input.disabled === true;
-        if ((next.role !== 'Admin' || disabled) && user.role === 'Admin' && !admins(user.username)) throw new HttpError(400, 'Phải còn ít nhất một Admin.');
+        const input = await readBody(req, bodyLimit.form), next = memberFields(input, { role: roleIn(user, w), projects: user.spaces[w].projects });
+        const name = input.name === undefined ? user.name : plain(input.name, 60), disabled = input.disabled === undefined ? user.disabled === true : input.disabled === true;
+        const owner = input.owner === undefined ? user.owner === true : input.owner === true;
+        if (!name) throw new HttpError(400, 'Nhập tên hiển thị.');
+        if ((name !== user.name || disabled !== (user.disabled === true) || input.password !== undefined) && !wholly(user)) {
+          throw new HttpError(403, 'Tài khoản này còn thuộc workspace khác. Ở đây bạn đổi được vai trò và dự án; tên, mật khẩu và khoá tài khoản do chủ máy chủ đổi.');
+        }
+        if (owner !== (user.owner === true) && !me.owner) throw new HttpError(403, 'Chỉ chủ máy chủ trao hoặc bỏ quyền chủ máy chủ.');
+        if (user.owner && (next.role !== 'Admin' || !owner || disabled) && !owners(user.username)) throw new HttpError(400, 'Phải còn ít nhất một Admin.');
+        if (owner && next.role !== 'Admin') throw new HttpError(400, 'Chủ máy chủ là Admin ở mọi workspace. Bỏ quyền chủ máy chủ của người này trước.');
         if (disabled && user.username === me.username) throw new HttpError(400, 'Không khoá được chính mình.');
         if (input.password !== undefined) {
           await setPassword(user, password(input.password));
           if (user.username !== me.username) endSessions(id);
         }
-        Object.assign(user, next, { disabled });
+        Object.assign(user, { name, disabled, owner });
+        user.spaces[w] = next;
         if (disabled) endSessions(id);
         saveUsers();
-        return send(res, 200, { user: view(user) });
+        return send(res, 200, { user: view(user, w) });
       }
     }
     if (kind === 'machines' && !id && req.method === 'POST') {
       const input = await readBody(req, bodyLimit.form), label = plain(input.label, 40), owner = users.get(plain(input.owner, 40));
       if (!label) throw new HttpError(400, 'Đặt tên cho máy.');
-      if (!owner) throw new HttpError(400, 'Chọn chủ máy.');
-      const { token, machine } = issueMachine(label, owner);
+      if (!owner || !roleIn(owner, w)) throw new HttpError(400, 'Chọn chủ máy.');
+      const { token, machine } = issueMachine(label, owner, w);
       return send(res, 200, { token, machine: { id: machine.id, label, owner: owner.username } });
     }
     if (kind === 'machines' && id && req.method === 'DELETE') {
       const machine = machines.get(id);
-      if (!machine) throw new HttpError(404, 'Không có máy này.');
-      machines.delete(id);
-      byToken.delete(machine.hash);
-      store.forgetMachine(id);
+      if (!machine || machine.w !== w) throw new HttpError(404, 'Không có máy này.');
+      dropMachine(machine);
       saveUsers();
       return send(res, 200, { ok: true });
     }
+    if (kind === 'projects' && id && req.method === 'DELETE') {
+      if (store.projects.get(id)?.w !== w) throw new HttpError(404, 'Không có dự án này.');
+      store.forgetProject(id);
+      library.forget(id);
+      for (const user of users.values()) {
+        const mine = user.spaces?.[w]?.projects;
+        if (Array.isArray(mine)) user.spaces[w].projects = mine.filter(project => project !== id);
+      }
+      saveUsers();
+      log(`project ${id} removed by ${me.username}`);
+      announce(undefined, 'state', w);
+      return send(res, 200, { ok: true });
+    }
+    if (kind === 'workspaces') {
+      const input = req.method === 'DELETE' ? {} : await readBody(req, bodyLimit.form), name = plain(input.name, 40);
+      const taken = [...spaces.values()].some(space => space.id !== id && space.name.toLowerCase() === name.toLowerCase());
+      if (req.method !== 'DELETE' && (!name || taken)) throw new HttpError(400, name ? 'Đã có workspace tên này.' : 'Đặt tên cho workspace.');
+      // An Admin renames the workspace it runs; making and removing workspaces is for the owners of the server.
+      if (id && req.method === 'PUT' && spaces.has(id) && (me.owner || id === w)) {
+        spaces.get(id).name = name;
+        saveUsers();
+        return send(res, 200, { workspace: spaces.get(id) });
+      }
+      if (!me.owner) throw new HttpError(403, 'Chỉ chủ máy chủ tạo hoặc xoá workspace.');
+      if (!id && req.method === 'POST') {
+        const space = newSpace(name);
+        saveUsers();
+        return send(res, 200, { workspace: space });
+      }
+      if (id && req.method === 'DELETE' && spaces.has(id)) {
+        if (spaces.size === 1) throw new HttpError(400, 'Phải còn ít nhất một workspace.');
+        if ([...machines.values(), ...store.projects.values()].some(item => item.w === id)) throw new HttpError(400, 'Workspace này còn máy hoặc dự án. Chỉ xoá được workspace trống.');
+        spaces.delete(id);
+        for (const user of [...users.values()]) {
+          delete user.spaces[id];
+          if (!user.owner && !Object.keys(user.spaces).some(key => spaces.has(key))) {
+            users.delete(user.username);
+            endSessions(user.username);
+          }
+        }
+        saveUsers();
+        return send(res, 200, { ok: true });
+      }
+    }
     throw new HttpError(404, 'Not found.');
+  }
+
+  /** What a workspace shares with all of its projects: an Admin or a Lead adds a document, shares an item of a project, or takes one back. */
+  async function shareLibrary(req, res, me) {
+    if (me.role !== 'Admin' && me.role !== 'Lead') throw new HttpError(403, 'Chỉ Admin và Lead đổi được thư viện dùng chung của workspace.');
+    const input = await readBody(req, bodyLimit.library), shelf = shelfOf(me.w), changes = {};
+    const text = value => typeof value === 'string' ? value : '';
+    if (input.document && typeof input.document === 'object') {
+      const { name, kind, description, content } = input.document;
+      changes.artifacts = { upsert: [{ name: text(name).trim(), kind: text(kind) || 'markdown', description: text(description).trim(), content: text(content) }] };
+    } else if (input.add && typeof input.add === 'object') {
+      const { project, kind, key } = input.add, from = store.scope(me).project(project) ? library.index(project) : undefined;
+      const skill = kind === 'skill' && from?.skills.find(item => item.name === key), note = kind === 'note' && from?.memory.find(item => item.id === key);
+      const artifact = kind === 'artifact' && from ? library.artifact(project, text(key)) : undefined;
+      if (skill) changes.skills = { upsert: [skill] };
+      else if (note) changes.memory = { upsert: [note] };
+      else if (artifact) changes.artifacts = { upsert: [artifact] };
+      else throw new HttpError(404, 'Không có mục này trong thư viện của dự án, hoặc bạn không được xem.');
+    } else if (input.remove && typeof input.remove === 'object') {
+      const part = { skill: 'skills', note: 'memory', artifact: 'artifacts' }[input.remove.kind];
+      if (!part) throw new HttpError(400, 'Không rõ loại mục cần bỏ.');
+      changes[part] = { remove: [text(input.remove.key)] };
+    } else throw new HttpError(400, 'Không rõ thay đổi nào.');
+    const { applied, skipped } = library.apply(shelf, me.name, changes);
+    if (skipped.length) throw new HttpError(400, 'Mục này không hợp lệ: tên quá dài, nội dung trống hoặc quá lớn, hoặc thư viện đã đầy.');
+    if (applied) announce(undefined, 'library', me.w);
+    return send(res, 200, { ok: true, applied });
   }
 
   async function api(req, res, url) {
@@ -429,7 +617,7 @@ function createOps({
     if (req.method !== 'GET') ownPage(req);
     if (route === 'GET /api/session') {
       const user = sessionOf(req);
-      return send(res, 200, { user: user ? { username: user.username, name: user.name, role: user.role } : null, setup: users.size === 0 });
+      return send(res, 200, user ? { ...identity(user), setup: false } : { user: null, setup: users.size === 0 });
     }
     if (route === 'POST /api/setup') {
       const from = `i:${address(req)}`;
@@ -443,14 +631,14 @@ function createOps({
       // The code is used up before the account is made, so two requests at once cannot both make an admin.
       const code = setupCode;
       setupCode = undefined;
-      const user = await createUser({ ...input, role: 'Admin' }).catch(error => {
+      const user = await createUser({ username: input.username, name: input.name, password: input.password, role: 'Admin' }).catch(error => {
         setupCode = code;
         throw error;
       });
       user.lastLogin = now();
       saveUsers();
       openSession(res, req, user);
-      return send(res, 200, { user: { username: user.username, name: user.name, role: user.role } });
+      return send(res, 200, identity(user));
     }
     if (route === 'POST /api/login') {
       const input = await readBody(req, bodyLimit.form), username = plain(input.username, 40).toLowerCase(), byUser = `u:${username}`, from = `i:${address(req)}`;
@@ -465,7 +653,7 @@ function createOps({
       user.lastLogin = now();
       saveUsers();
       openSession(res, req, user);
-      return send(res, 200, { user: { username: user.username, name: user.name, role: user.role } });
+      return send(res, 200, identity(user));
     }
     if (route === 'POST /api/logout') {
       const key = cookie(req);
@@ -473,13 +661,30 @@ function createOps({
       res.setHeader('Set-Cookie', `${cookieName}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`);
       return send(res, 200, { ok: true });
     }
-    const user = sessionOf(req);
-    if (!user) throw new HttpError(401, 'Hãy đăng nhập.');
+    const account = sessionOf(req);
+    if (!account) throw new HttpError(401, 'Hãy đăng nhập.');
+    if (route === 'POST /api/password') {
+      const input = await readBody(req, bodyLimit.form), byUser = `u:${account.username}`;
+      if (blocked(byUser)) throw new HttpError(429, 'Sai quá nhiều lần. Thử lại sau ít phút.');
+      if (!await passwordFits(account, typeof input.current === 'string' ? input.current.slice(0, 200) : '')) {
+        failed(byUser, throttle.user);
+        throw new HttpError(403, 'Mật khẩu hiện tại không đúng.');
+      }
+      await setPassword(account, password(input.next));
+      // Every other place this user is signed in has to sign in again.
+      const mine = cookie(req);
+      for (const [key, session] of sessions) if (session.username === account.username && key !== mine) sessions.delete(key);
+      saveUsers();
+      return send(res, 200, { ok: true });
+    }
+    // Everything below is seen from one workspace: the one the page names with `w`, else the person's first.
+    const user = actorIn(account, url.searchParams.get('w') ?? undefined);
     if (route === 'GET /api/events') return events(req, res, user);
-    if (route === 'GET /api/connect/request' || route === 'POST /api/connect/answer') return answerMachine(req, res, url, user);
+    if (route === 'GET /api/connect/request' || route === 'POST /api/connect/answer') return answerMachine(req, res, url, user, account);
     if (route === 'GET /api/state') {
-      const state = store.state(user, directory());
-      state.storage.library = library.totals();
+      const state = store.state(user, directory(user.w));
+      state.me.workspace = { id: user.w, name: user.space };
+      state.storage.library = library.totals(id => id === shelfOf(user.w) || store.projects.get(id)?.w === user.w);
       return send(res, 200, state);
     }
     if (route === 'GET /api/log') {
@@ -489,15 +694,18 @@ function createOps({
     }
     if (route === 'GET /api/library') {
       const scope = store.scope(user), full = user.role !== 'Viewer';
-      return send(res, 200, { projects: [...store.projects.values()].filter(project => scope.project(project.id)).map(({ id, name }) => {
-        const shelf = library.index(id);
-        // A viewer sees what the library holds, not what the skills say.
-        return { id, name, ...shelf, skills: shelf.skills.map(({ instructions, ...skill }) => ({ ...skill, size: instructions.length, ...(full ? { instructions } : {}) })) };
-      }) });
+      // A viewer sees what the library holds, not what the skills say.
+      const shown = id => (shelf => ({ ...shelf, skills: shelf.skills.map(({ instructions, ...skill }) => ({ ...skill, size: instructions.length, ...(full ? { instructions } : {}) })) }))(library.index(id));
+      return send(res, 200, {
+        projects: [...store.projects.values()].filter(project => scope.project(project.id)).map(({ id, name }) => ({ id, name, ...shown(id) })),
+        // What the workspace shares with all of its projects, and whether this person may change it.
+        shared: { id: shelfOf(user.w), name: user.space, ...shown(shelfOf(user.w)) }, canShare: user.role === 'Admin' || user.role === 'Lead'
+      });
     }
+    if (route === 'POST /api/library/shared') return shareLibrary(req, res, user);
     if (route === 'GET /api/artifact') {
       const project = url.searchParams.get('project') ?? '';
-      const artifact = user.role !== 'Viewer' && store.scope(user).project(project) ? library.artifact(project, url.searchParams.get('name') ?? '') : undefined;
+      const artifact = user.role !== 'Viewer' && (project === shelfOf(user.w) || store.scope(user).project(project)) ? library.artifact(project, url.searchParams.get('name') ?? '') : undefined;
       if (!artifact) throw new HttpError(404, 'Không có tài liệu này, hoặc bạn không được xem.');
       return send(res, 200, { artifact });
     }
@@ -505,20 +713,6 @@ function createOps({
       const content = store.document(user, url.searchParams.get('workflow') ?? '', url.searchParams.get('name') ?? '');
       if (content === undefined) throw new HttpError(404, 'Không có tài liệu này, hoặc bạn không được xem.');
       return send(res, 200, { text: content });
-    }
-    if (route === 'POST /api/password') {
-      const input = await readBody(req, bodyLimit.form), byUser = `u:${user.username}`;
-      if (blocked(byUser)) throw new HttpError(429, 'Sai quá nhiều lần. Thử lại sau ít phút.');
-      if (!await passwordFits(user, typeof input.current === 'string' ? input.current.slice(0, 200) : '')) {
-        failed(byUser, throttle.user);
-        throw new HttpError(403, 'Mật khẩu hiện tại không đúng.');
-      }
-      await setPassword(user, password(input.next));
-      // Every other place this user is signed in has to sign in again.
-      const mine = cookie(req);
-      for (const [key, session] of sessions) if (session.username === user.username && key !== mine) sessions.delete(key);
-      saveUsers();
-      return send(res, 200, { ok: true });
     }
     if (path === '/api/admin' || path.startsWith('/api/admin/')) {
       if (user.role !== 'Admin') throw new HttpError(403, 'Chỉ Admin làm được việc này.');

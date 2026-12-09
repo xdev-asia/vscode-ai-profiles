@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { mkdtempSync, readdirSync, readFileSync, rmSync } = require('node:fs');
+const { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const http = require('node:http');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
@@ -106,7 +106,8 @@ test('the first admin needs the setup code, and the pages need a session', async
   assert.equal((await page('/api/setup', { code: ops.setupCode(), username: 'Bad Name', name: 'A', password })).status, 400);
 
   const made = await page('/api/setup', { code: ops.setupCode(), username: 'admin', name: 'Quản trị', password });
-  assert.deepEqual(made.data.user, { username: 'admin', name: 'Quản trị', role: 'Admin' });
+  assert.deepEqual(made.data.user, { username: 'admin', name: 'Quản trị', role: 'Admin', owner: true }, 'the first admin owns the server');
+  assert.deepEqual(made.data.workspaces.map(space => [space.name, space.role]), [['Workspace', 'Admin']], 'and gets a first workspace');
   const cookie = made.headers.get('set-cookie');
   assert.match(cookie, /^xdev_ops=[^;]+; /);
   assert.match(cookie, /HttpOnly/);
@@ -173,7 +174,7 @@ test('a machine sends its picture: runs, cost by day, the workflow, documents, a
   const pc = await addMachine('admin', 'PC-1');
   assert.equal((await machine('xdo_' + 'x'.repeat(43))('/api/ingest')).status, 401);
   assert.equal((await machine('not-a-token')('/api/ingest', picture(clock.now, projectA))).status, 401);
-  assert.deepEqual((await pc.send('/api/ingest')).data, { ok: true, service: 'xdev-ops', user: 'Quản trị', machine: 'PC-1' });
+  assert.deepEqual((await pc.send('/api/ingest')).data, { ok: true, service: 'xdev-ops', user: 'Quản trị', machine: 'PC-1', workspace: 'Workspace' });
   assert.equal((await pc.send('/api/ingest', { v: 2 })).status, 400);
   assert.equal((await pc.send('/api/ingest', { ...picture(clock.now, projectA), project: { id: '../etc', name: 'x' } })).status, 400);
 
@@ -191,7 +192,7 @@ test('a machine sends its picture: runs, cost by day, the workflow, documents, a
   assert.deepEqual([second.data.documents, second.data.log], [0, 1]);
 
   const { data: state } = await admin('/api/state');
-  assert.deepEqual(state.me, { username: 'admin', name: 'Quản trị', role: 'Admin', details: true });
+  assert.deepEqual({ ...state.me, workspace: state.me.workspace.name }, { username: 'admin', name: 'Quản trị', role: 'Admin', details: true, workspace: 'Workspace' });
   assert.deepEqual(state.projects, [{ id: projectA, name: 'shop-api' }]);
   assert.equal(state.runs.length, 1);
   const [run] = state.runs;
@@ -485,12 +486,186 @@ test('tokens are counted per AI account, and a member sees only the accounts of 
   assert.deepEqual(rows((await again('/api/state')).data).filter(row => row[0] === 'khoa'), [['khoa', max, 1, 50, 1], ['khoa', 'Codex Team', 0, 7, 1]]);
 });
 
+test('workspaces keep their people, machines, projects and figures apart, each with admins of its own', async t => {
+  const site = await withAdmin(t), { admin, clock } = site;
+  const first = (await admin('/api/session')).data.workspaces[0].id;
+  assert.equal((await admin('/api/admin/workspaces', { name: 'workspace' })).status, 400, 'a name is used once');
+  const made = await admin('/api/admin/workspaces', { name: 'Team B' });
+  assert.equal(made.status, 200);
+  const second = made.data.workspace.id;
+  assert.deepEqual((await admin('/api/session')).data.workspaces.map(space => [space.name, space.role]), [['Workspace', 'Admin'], ['Team B', 'Admin']], 'an owner of the server is admin of every workspace');
+
+  // An admin of one workspace runs that workspace and sees no other.
+  assert.equal((await admin(`/api/admin/users?w=${second}`, { username: 'bao', name: 'Bảo', role: 'Admin', password })).status, 200);
+  const bao = site.browser();
+  const signed = await bao('/api/login', { username: 'bao', password });
+  assert.deepEqual([signed.data.user.owner, signed.data.workspaces], [false, [{ id: second, name: 'Team B', role: 'Admin' }]]);
+  const board = (await bao('/api/admin')).data;
+  assert.deepEqual([board.workspace.name, board.owner, board.workspaces, board.users.map(user => user.username)], ['Team B', false, undefined, ['bao']]);
+  assert.equal((await bao(`/api/state?w=${first}`)).data.me.workspace.id, second, 'a workspace one is not in is never served');
+  assert.equal((await bao('/api/admin/workspaces', { name: 'Team C' })).status, 403);
+  assert.equal((await bao(`/api/admin/workspaces/${first}`, { name: 'Mine now' }, 'PUT')).status, 403);
+  assert.equal((await bao(`/api/admin/workspaces/${first}`, undefined, 'DELETE')).status, 403);
+  assert.equal((await bao(`/api/admin/workspaces/${second}`, { name: 'Team Bảo' }, 'PUT')).status, 200, 'an admin renames its own workspace');
+  assert.equal((await bao('/api/admin/users/admin', { role: 'Viewer' }, 'PUT')).status, 404, 'the people of another workspace are not there to change');
+  assert.equal((await bao('/api/admin/users', { username: 'chi', name: 'Chi', role: 'Member', password, owner: true })).status, 200);
+  assert.equal((await site.browser()('/api/login', { username: 'chi', password })).data.user.owner, false, 'only an owner of the server names another');
+
+  // Each machine sends into the workspace it was let into, and a project belongs to one workspace.
+  const linh = await site.addUser('linh', 'Member'), linhPc = await site.addMachine('linh');
+  const issued = await bao('/api/admin/machines', { label: 'BAO-PC', owner: 'bao' });
+  const baoPc = site.machine(issued.data.token);
+  assert.equal((await bao('/api/admin/machines', { label: 'X', owner: 'linh' })).status, 400, 'the owner of a machine is a member of the workspace');
+  assert.equal((await linhPc.send('/api/ingest', picture(clock.now, projectA, { live: live(clock.now, 2) }))).status, 200);
+  assert.equal((await baoPc('/api/ingest')).data.workspace, 'Team Bảo');
+  assert.equal((await baoPc('/api/ingest', picture(clock.now, projectB))).status, 200);
+  assert.equal((await baoPc('/api/ingest', picture(clock.now, projectA))).status, 409, 'a project of another workspace is refused');
+  assert.equal((await baoPc(`/api/machine/library?project=${projectA}`)).status, 409);
+  assert.equal((await baoPc('/api/machine/library', { v: 1, project: { id: projectA, name: 'x' }, memory: { upsert: [{ id: 'n-1', text: 'Mine.' }] } })).status, 409);
+
+  const seen = async (page, w = '') => (({ data }) => [data.me.workspace.name, data.projects.map(item => item.name), data.runs.length, data.accounts.length, data.audit.length, data.storage.runs])(await page(`/api/state${w && `?w=${w}`}`));
+  assert.deepEqual(await seen(bao), ['Team Bảo', ['billing'], 1, 1, 1, 1]);
+  assert.deepEqual(await seen(admin, first), ['Workspace', ['shop-api'], 1, 1, 1, 1]);
+  assert.deepEqual(await seen(admin, second), ['Team Bảo', ['billing'], 1, 1, 1, 1]);
+  assert.ok((await admin('/api/state')).data.storage.bytes >= 0 && (await bao('/api/state')).data.storage.bytes === 0, 'the size of the whole store is for the owners of the server');
+  const run = (await admin(`/api/state?w=${first}`)).data.runs[0].key;
+  assert.equal((await bao(`/api/log?run=${encodeURIComponent(run)}`)).status, 404);
+  assert.equal((await admin(`/api/log?run=${encodeURIComponent(run)}&w=${second}`)).status, 404, 'even an owner reads a run in its own workspace');
+  assert.equal((await admin(`/api/log?run=${encodeURIComponent(run)}&w=${first}`)).status, 200);
+  assert.deepEqual((await admin(`/api/admin?w=${first}`)).data.workspaces.map(space => [space.name, space.members, space.machines, space.projects]), [['Workspace', 2, 1, 1], ['Team Bảo', 2, 1, 1]]);
+
+  // A person with an account joins another workspace with a role of its own there.
+  assert.equal((await bao('/api/admin/users', { existing: true, username: 'nobody', role: 'Member' })).status, 404);
+  assert.equal((await bao('/api/admin/users', { existing: true, username: 'linh', role: 'Viewer' })).status, 200);
+  assert.equal((await bao('/api/admin/users', { existing: true, username: 'linh', role: 'Viewer' })).status, 409);
+  assert.deepEqual((await linh('/api/session')).data.workspaces.map(space => [space.name, space.role]), [['Workspace', 'Member'], ['Team Bảo', 'Viewer']]);
+  assert.deepEqual([(await linh(`/api/state?w=${second}`)).data.me.role, (await linh(`/api/state?w=${first}`)).data.me.role], ['Viewer', 'Member']);
+  assert.equal((await bao('/api/admin/users/linh', { password: 'another password 1' }, 'PUT')).status, 403, 'an account of two workspaces keeps its password');
+  assert.equal((await bao('/api/admin/users/linh', { disabled: true }, 'PUT')).status, 403);
+  assert.equal((await bao('/api/admin/users/linh', { role: 'Lead' }, 'PUT')).status, 200);
+  assert.equal((await linh(`/api/state?w=${second}`)).data.me.role, 'Lead');
+  assert.equal((await bao('/api/admin/users/linh', undefined, 'DELETE')).status, 200);
+  assert.deepEqual((await linh('/api/session')).data.workspaces.map(space => space.name), ['Workspace'], 'leaving a workspace keeps the account of the other');
+  assert.equal((await linhPc.send('/api/ingest')).status, 200);
+
+  // An admin removes a project with what was kept of it; an empty workspace can be removed, and its people with it.
+  assert.equal((await admin(`/api/admin/workspaces/${second}`, undefined, 'DELETE')).status, 400, 'a workspace with machines or projects stays');
+  assert.equal((await bao(`/api/admin/projects/${projectA}`, undefined, 'DELETE')).status, 404);
+  assert.equal((await bao(`/api/admin/projects/${projectB}`, undefined, 'DELETE')).status, 200);
+  assert.deepEqual((await seen(bao)).slice(1, 3), [[], 0]);
+  const machineId = (await bao('/api/admin')).data.machines[0].id;
+  assert.equal((await bao(`/api/admin/machines/${machineId}`, undefined, 'DELETE')).status, 200);
+
+  // What a workspace is survives a restart.
+  await site.stop();
+  const again = await withAdmin2(t, site.dataDir);
+  assert.deepEqual((await again('/api/session')).data.workspaces.map(space => [space.id, space.name]), [[first, 'Workspace'], [second, 'Team Bảo']]);
+  assert.deepEqual(await seen(again, first), ['Workspace', ['shop-api'], 1, 1, 1, 1]);
+  assert.equal((await again(`/api/admin/workspaces/${second}`, undefined, 'DELETE')).status, 200);
+  assert.equal((await again.site.browser()('/api/login', { username: 'bao', password })).status, 401, 'an account of no workspace is gone');
+  assert.equal((await again(`/api/admin/workspaces/${first}`, undefined, 'DELETE')).status, 400, 'one workspace always stays');
+  await again.site.stop();
+});
+
+test('a workspace shares a library with all of its projects, kept by its admins and leads', async t => {
+  const site = await withAdmin(t), { admin } = site;
+  const lead = await site.addUser('lead', 'Lead'), linh = await site.addUser('linh', 'Member'), guest = await site.addUser('guest', 'Viewer');
+  const pc = await site.addMachine('linh'), projectOf = id => ({ id, name: id === projectA ? 'shop-api' : 'billing' });
+  await pc.send('/api/machine/library', {
+    v: 1, project: projectOf(projectA), skills: { upsert: [{ name: 'Style', description: 'Always', instructions: 'Two spaces.' }] }, memory: { upsert: [{ id: 'n-1', text: 'Use pnpm.', source: 'You' }] }
+  });
+  const rules = { name: 'Conventions', kind: 'markdown', description: 'For every project', content: '# Rules' };
+  assert.equal((await linh('/api/library/shared', { document: rules })).status, 403, 'a member reads what is shared and does not change it');
+  assert.equal((await guest('/api/library/shared', { document: rules })).status, 403);
+  assert.equal((await lead('/api/library/shared', { document: { ...rules, content: '   ' } })).status, 400);
+  assert.equal((await lead('/api/library/shared', { document: { ...rules, kind: 'exe' } })).status, 400);
+  assert.equal((await lead('/api/library/shared', { nothing: true })).status, 400);
+  assert.equal((await lead('/api/library/shared', { document: rules })).status, 200);
+  assert.equal((await admin('/api/library/shared', { add: { project: projectA, kind: 'skill', key: 'Style' } })).status, 200);
+  assert.equal((await admin('/api/library/shared', { add: { project: projectA, kind: 'note', key: 'n-1' } })).status, 200);
+  assert.equal((await admin('/api/library/shared', { add: { project: projectA, kind: 'skill', key: 'Missing' } })).status, 404);
+
+  // A machine of any project of the workspace receives it, also for a project it sends for the first time.
+  const other = (await pc.send(`/api/machine/library?project=${projectB}`)).data;
+  assert.deepEqual([other.skills.map(item => item.name), other.memory.map(item => item.id), other.artifacts.map(item => [item.name, item.by])], [['Style'], ['n-1'], [['Conventions', 'LEAD']]]);
+  assert.equal((await pc.send(`/api/machine/artifact?project=${projectB}&name=conventions`)).data.artifact.content, '# Rules');
+  assert.equal((await pc.send(`/api/machine/library?project=${projectA}`)).data.skills.length, 1, 'an item that the project and the workspace both hold is listed once');
+
+  // A project's own item of the same name wins in that project.
+  const ours = await pc.send('/api/machine/library', { v: 1, project: projectOf(projectA), artifacts: { upsert: [{ ...rules, content: '# Ours' }] } });
+  assert.deepEqual(ours.data.artifacts.map(item => [item.name, item.by]), [['Conventions', 'LINH']]);
+  assert.equal((await pc.send(`/api/machine/artifact?project=${projectA}&name=Conventions`)).data.artifact.content, '# Ours');
+  assert.equal((await pc.send(`/api/machine/artifact?project=${projectB}&name=Conventions`)).data.artifact.content, '# Rules');
+
+  // The web shows the shelf of the workspace next to those of the projects.
+  const shown = (await linh('/api/library')).data;
+  assert.deepEqual([shown.canShare, shown.shared.name, shown.shared.skills.map(item => item.instructions), shown.shared.artifacts.map(item => [item.name, item.version])], [false, 'Workspace', ['Two spaces.'], [['Conventions', 1]]]);
+  assert.equal((await lead('/api/library')).data.canShare, true);
+  // The shelf of the workspace is not a project: a machine cannot write to it by naming it as one.
+  assert.equal((await pc.send('/api/machine/library', { v: 1, project: { id: shown.shared.id, name: 'x' }, artifacts: { upsert: [{ ...rules, content: '# Planted' }] } })).status, 400);
+  assert.equal((await pc.send(`/api/machine/library?project=${shown.shared.id}`)).status, 400);
+  assert.equal((await pc.send('/api/ingest', picture(site.clock.now, shown.shared.id))).status, 400);
+  assert.equal((await linh(`/api/artifact?project=${shown.shared.id}&name=Conventions`)).data.artifact.content, '# Rules');
+  const forGuest = (await guest('/api/library')).data;
+  assert.deepEqual(forGuest.shared.skills.map(({ name, instructions }) => [name, instructions]), [['Style', undefined]]);
+  assert.equal((await guest(`/api/artifact?project=${shown.shared.id}&name=Conventions`)).status, 404);
+  assert.equal((await lead('/api/library/shared', { document: { ...rules, content: '# Rules 2' } })).status, 200);
+  assert.equal((await lead('/api/library')).data.shared.artifacts[0].version, 2, 'saving a document again makes its next version');
+
+  // Another workspace has a shelf of its own.
+  const second = (await admin('/api/admin/workspaces', { name: 'Team B' })).data.workspace.id;
+  const theirs = site.machine((await admin(`/api/admin/machines?w=${second}`, { label: 'B-PC', owner: 'admin' })).data.token);
+  assert.deepEqual((await theirs(`/api/machine/library?project=${'c'.repeat(16)}`)).data, { ok: true, rev: 0, skills: [], memory: [], artifacts: [] });
+  assert.deepEqual((await admin(`/api/library?w=${second}`)).data.shared.artifacts, []);
+  assert.equal((await admin(`/api/artifact?project=${shown.shared.id}&name=Conventions&w=${second}`)).status, 404);
+
+  // Taking an item back ends it for every project that has no copy of its own.
+  assert.equal((await lead('/api/library/shared', { remove: { kind: 'artifact', key: 'conventions' } })).status, 200);
+  assert.equal((await lead('/api/library/shared', { remove: { kind: 'skill', key: 'Style' } })).status, 200);
+  const after = (await pc.send(`/api/machine/library?project=${projectB}`)).data;
+  assert.deepEqual([after.skills, after.artifacts, after.memory.length], [[], [], 1]);
+  assert.equal((await pc.send(`/api/machine/artifact?project=${projectA}&name=Conventions`)).data.artifact.content, '# Ours');
+});
+
 /** Signs in as the admin of a server started again on a data folder that already has one. */
 async function withAdmin2(t, dataDir) {
   const site = await serve(t, dataDir), admin = site.browser();
   assert.equal((await admin('/api/login', { username: 'admin', password })).status, 200);
+  admin.site = site;
   return admin;
 }
+
+test('data kept before workspaces opens as one workspace, owned by the admins of then', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'xdev-ops-'));
+  // What a server before workspaces wrote: a role and projects on the account, and nothing that names a workspace.
+  const first = await withAdmin(t, dataDir), linh = await first.addUser('linh', 'Member', [projectB]), pc = await first.addMachine('linh');
+  await pc.send('/api/ingest', picture(first.clock.now, projectA));
+  assert.equal((await linh('/api/state')).data.projects.length, 1);
+  await first.stop();
+  const usersFile = join(dataDir, 'users.json'), storeFile = join(dataDir, 'store.json');
+  const kept = JSON.parse(readFileSync(usersFile, 'utf8')), store = readFileSync(storeFile, 'utf8');
+  const old = {
+    users: kept.users.map(({ spaces, owner, ...user }) => ({ ...user, ...Object.values(spaces)[0] })),
+    machines: kept.machines.map(({ w, ...machine }) => machine)
+  };
+  writeFileSync(usersFile, JSON.stringify(old));
+  writeFileSync(storeFile, store.replace(/"w":"[0-9a-f]{8}",?/g, '').replace(/,\}/g, '}'));
+  assert.ok(!readFileSync(storeFile, 'utf8').includes('"w":'));
+
+  const admin = await withAdmin2(t, dataDir);
+  const session = (await admin('/api/session')).data;
+  assert.deepEqual([session.user.owner, session.workspaces.map(space => [space.name, space.role])], [true, [['Workspace', 'Admin']]]);
+  const state = (await admin('/api/state')).data;
+  assert.deepEqual([state.projects.map(item => item.name), state.runs.length, state.accounts.length, state.audit.length], [['shop-api'], 1, 1, 1]);
+  const member = (await admin('/api/admin')).data.users.find(user => user.username === 'linh');
+  assert.deepEqual([member.role, member.projects, member.owner], ['Member', [projectB], false]);
+  assert.equal((await admin.site.machine(pc.token)('/api/ingest', picture(admin.site.clock.now, projectA))).status, 200, 'a machine of then still sends');
+  const id = session.workspaces[0].id;
+  await admin.site.stop();
+  const again = await withAdmin2(t, dataDir);
+  assert.equal((await again('/api/session')).data.workspaces[0].id, id, 'the workspace is the same one after a restart');
+  await again.site.stop();
+});
 
 test('a payload is read field by field: unknown and oversized values never reach the store', () => {
   const now = Date.parse('2026-12-09T08:00:00Z');

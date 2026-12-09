@@ -24,8 +24,11 @@ $('#login-mark').prepend(logo(34)); $('#side-mark').prepend(logo(30));
 
 /* ---------- Máy chủ ---------- */
 class Unauthorized extends Error {}
+/* Workspace đang mở: mọi số liệu, người dùng, máy và thư viện đều của workspace này. */
+let SPACES = [], SPACE = '';
+const spaced = path => SPACE && !/[?&]w=/.test(path) ? `${path}${path.includes('?') ? '&' : '?'}w=${SPACE}` : path;
 async function api(path, body, method) {
-  const response = await fetch(path, {
+  const response = await fetch(spaced(path), {
     method: method ?? (body ? 'POST' : 'GET'), credentials: 'same-origin',
     headers: { 'X-Requested-With': 'xdev-ops', ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined
   });
@@ -373,18 +376,36 @@ const VIEWS = {
   }],
   library: ['Thư viện', () => {
     if (!LIB) return [card('', 'Thư viện', null, nothing('Đang tải…'))];
-    const shelves = LIB.projects.filter(project => F.project === 'all' || F.project === project.id), each = pick => shelves.flatMap(shelf => pick(shelf).map(item => ({ ...item, p: shelf.id })));
+    // Kệ dùng chung của workspace luôn hiện, kể cả khi đang lọc một dự án: máy của dự án nào cũng nhận nó.
+    const common = LIB.shared, shelves = [...(common ? [common] : []), ...LIB.projects.filter(project => F.project === 'all' || F.project === project.id)];
+    const each = pick => shelves.flatMap(shelf => pick(shelf).map(item => ({ ...item, p: shelf.id })));
     const skills = each(shelf => shelf.skills), notes = each(shelf => shelf.memory).sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.time - a.time), docs = each(shelf => shelf.artifacts);
-    const by = item => `${item.by} · ${ago(mins(item.updated))}`;
+    const by = item => `${item.by} · ${ago(mins(item.updated))}`, isCommon = item => item.p === common?.id;
+    const from = item => isCommon(item) ? el('span', { class: 'tag nw', title: `Mọi dự án của ${common.name} đều nhận`, text: 'Cả workspace' }) : el('span', { class: 'nw', text: projectOf(item.p) });
+    const fromText = item => isCommon(item) ? `Cả workspace ${common.name}` : projectOf(item.p);
+    // Admin và Lead đưa một mục của dự án lên dùng chung, hoặc bỏ một mục khỏi kệ dùng chung.
+    // Mục của dự án đã có bản dùng chung: giống hệt thì chỉ ghi nhận, khác thì cho cập nhật bản dùng chung theo nó.
+    const twin = (item, kind) => isCommon(item) || !common ? undefined : kind === 'skill' ? common.skills.find(other => other.name.toLowerCase() === item.name.toLowerCase())
+      : kind === 'note' ? common.memory.find(other => other.id === item.id) : common.artifacts.find(other => other.name.toLowerCase() === item.name.toLowerCase());
+    const same = (item, other, kind) => kind === 'skill' ? item.description === other.description && item.size === other.size && item.instructions === other.instructions
+      : kind === 'note' ? item.text === other.text && item.pinned === other.pinned : item.hash === other.hash;
+    const act = (item, kind, key) => !LIB.canShare ? null : twin(item, kind) && same(item, twin(item, kind), kind) ? el('span', { class: 'acts' }, el('span', { class: 'sub nw', style: 'font-size:12px', text: 'Đã dùng chung' })) : el('span', { class: 'acts' },
+      isCommon(item) && kind === 'artifact' && el('button', { class: 'btn small', type: 'button', text: 'Sửa', onclick: event => { event.stopPropagation(); void editShared(item); } }),
+      el('button', { class: `btn small nw ${isCommon(item) ? 'danger' : ''}`, type: 'button', text: isCommon(item) ? 'Bỏ' : twin(item, kind) ? 'Cập nhật bản chung' : 'Dùng chung', title: isCommon(item) ? 'Bỏ khỏi thư viện dùng chung của workspace' : 'Đưa lên thư viện dùng chung của workspace',
+        onclick: event => { event.stopPropagation(); void share(isCommon(item) ? { remove: { kind, key } } : { add: { project: item.p, kind, key } }, isCommon(item) && `Bỏ “${kind === 'note' ? item.text.slice(0, 60) : key}” khỏi thư viện dùng chung? Máy của mọi dự án sẽ thôi nhận mục này.`); } }));
+    const more = LIB.canShare ? [['', true]] : [];
     return [
-      el('p', { class: 'banner', text: 'Máy nào bật xdevAi.observe.library sẽ gửi skills, bộ nhớ Squad và tài liệu dự án lên đây, và tự nhận phần của đồng đội về. Sửa ở VS Code; web chỉ hiển thị.' }),
-      card('c7', `Skills · ${skills.length}`, el('span', { class: 'sub', text: 'Worker và Lead nhận khi skill đang bật' }), table([['Skill'], ['Dự án'], ['Cỡ', true], ['Cập nhật', true]],
-        skills.map(skill => ({ cells: [two(skill.name, skill.description || 'Chưa có mô tả'), el('span', { class: 'nw', text: projectOf(skill.p) }), el('span', { class: 'nw', text: `${compact(skill.size)} ký tự` }), el('span', { class: 'nw', text: by(skill) })], open: skill.instructions ? () => openText(skill.name, `Skill · ${projectOf(skill.p)} · ${by(skill)}`, skill.instructions) : undefined })), 'Chưa có skill nào được gửi lên.')),
+      el('p', { class: 'banner', text: `Máy nào bật xdevAi.observe.library sẽ gửi skills, bộ nhớ Squad và tài liệu dự án lên đây, và tự nhận phần của đồng đội về. Mục gắn “Cả workspace” là của chung ${common?.name ?? 'workspace'}: máy của mọi dự án đều nhận.${LIB.canShare ? '' : ' Admin và Lead quản lý phần dùng chung.'}` }),
+      card('c7', `Skills · ${skills.length}`, el('span', { class: 'sub', text: 'Worker và Lead nhận khi skill đang bật' }), table([['Skill'], ['Thuộc'], ['Cỡ', true], ['Cập nhật', true], ...more],
+        skills.map(skill => ({ cells: [two(skill.name, skill.description || 'Chưa có mô tả'), from(skill), el('span', { class: 'nw', text: `${compact(skill.size)} ký tự` }), el('span', { class: 'nw', text: by(skill) }), ...(LIB.canShare ? [act(skill, 'skill', skill.name)] : [])],
+          open: skill.instructions ? () => openText(skill.name, `Skill · ${fromText(skill)} · ${by(skill)}`, skill.instructions) : undefined })), 'Chưa có skill nào được gửi lên.')),
       card('c5', `Bộ nhớ Squad · ${notes.length}`, el('span', { class: 'sub', text: 'Ghi chú mọi agent nhận kèm task' }), notes.length ? el('div', { class: 'memo' }, notes.slice(0, 60).map(note => el('div', { class: `row ${note.pinned ? 'info' : ''}` },
-        el('span', {}, note.text, el('span', { class: 's', text: `${projectOf(note.p)} · ${note.source && note.source !== note.by ? `${note.source} · ` : ''}${by(note)}` })), note.pinned && el('span', { class: 'tag', text: 'Ghim' })))) : nothing('Chưa có ghi chú nào được gửi lên.')),
-      card('', `Tài liệu dự án · ${docs.length}`, el('span', { class: 'sub', text: 'Artifact dùng chung: design, report, spec' }), table([['Tài liệu'], ['Dự án'], ['Loại'], ['Bản', true], ['Cỡ', true], ['Cập nhật', true]],
-        docs.map(doc => ({ cells: [two(doc.name, doc.description || 'Chưa có mô tả'), projectOf(doc.p), el('span', { class: 'tag', text: doc.kind }), `v${doc.version}`, `${compact(doc.size)} ký tự`, by(doc)],
-          open: S.me.details ? () => openRemote(doc.name, `Tài liệu · ${projectOf(doc.p)} · ${by(doc)}`, `/api/artifact?project=${doc.p}&name=${encodeURIComponent(doc.name)}`, data => data.artifact.content) : undefined })), 'Chưa có tài liệu nào được gửi lên.'))
+        el('span', {}, note.text, el('span', { class: 's', text: `${fromText(note)} · ${note.source && note.source !== note.by ? `${note.source} · ` : ''}${by(note)}` })), note.pinned && el('span', { class: 'tag', text: 'Ghim' }), act(note, 'note', note.id)))) : nothing('Chưa có ghi chú nào được gửi lên.')),
+      card('', `Tài liệu · ${docs.length}`, LIB.canShare ? el('button', { class: 'btn', type: 'button', id: 'shared-add', text: 'Thêm tài liệu dùng chung', onclick: () => sharedForm() }) : el('span', { class: 'sub', text: 'Artifact dùng chung: design, report, spec' }),
+        table([['Tài liệu'], ['Thuộc'], ['Loại'], ['Bản', true], ['Cỡ', true], ['Cập nhật', true], ...more],
+          docs.map(doc => ({ cells: [two(doc.name, doc.description || 'Chưa có mô tả'), from(doc), el('span', { class: 'tag', text: doc.kind }), `v${doc.version}`, `${compact(doc.size)} ký tự`, by(doc), ...(LIB.canShare ? [act(doc, 'artifact', doc.name)] : [])],
+            open: S.me.details ? () => openRemote(doc.name, `Tài liệu · ${fromText(doc)} · ${by(doc)}`, `/api/artifact?project=${doc.p}&name=${encodeURIComponent(doc.name)}`, data => data.artifact.content) : undefined })),
+          'Chưa có tài liệu nào. Tài liệu phân tích, thiết kế, quy ước dùng cho mọi dự án thì thêm ở đây; tài liệu của một dự án thì lưu thành artifact trong VS Code.'))
     ];
   }],
   archive: ['Lưu trữ', () => {
@@ -393,11 +414,11 @@ const VIEWS = {
       ['Run và bước', `${store.runs} run`, months(keep.eventsDays)], ['Workflow', `${store.workflows} workflow`, months(keep.eventsDays)],
       ['Chi phí theo ngày', `${store.days} dòng`, months(keep.eventsDays)], ['Tài liệu giai đoạn', `${store.documents} tài liệu · ${bytes(store.documentBytes)}`, 'Không xoá'],
       ['Log của bước', `${store.logs} run · ${store.logLines} dòng`, months(keep.logDays)], ['Audit', `${store.audit} dòng`, months(keep.auditDays)],
-      ['Thư viện', `${lib.skills ?? 0} skill · ${lib.notes ?? 0} ghi chú · ${lib.artifacts ?? 0} tài liệu`, 'Đến khi xoá ở VS Code']
+      ['Thư viện', `${lib.skills ?? 0} skill · ${lib.notes ?? 0} ghi chú · ${lib.artifacts ?? 0} tài liệu`, 'Đến khi xoá ở VS Code hoặc ở Thư viện']
     ];
     const flows = S.workflows.filter(flow => pass(flow.p, flow.m));
     return [
-      card('c7', 'Đang lưu', el('span', { class: 'sub', text: `Số liệu trên đĩa: ${bytes(store.bytes)}` }), table([['Loại'], ['Đang có'], ['Giữ', true]], kept.map(cells => ({ cells })))),
+      card('c7', `Đang lưu của ${S.me.workspace?.name ?? 'workspace'}`, store.bytes ? el('span', { class: 'sub', text: `Số liệu của cả máy chủ trên đĩa: ${bytes(store.bytes)}` }) : null, table([['Loại'], ['Đang có'], ['Giữ', true]], kept.map(cells => ({ cells })))),
       card('c5', 'Nhận gì, không nhận gì', null,
         el('p', { class: 'note', text: 'Luôn nhận: tên run, role, model, effort, trạng thái, token, chi phí, thời gian của từng bước, câu hỏi của bước đang chờ, phần trăm quota, audit.' }),
         el('p', { class: 'note', text: 'Chỉ khi máy bật riêng: log của bước đang chạy (file đọc, file sửa, lệnh), tài liệu giai đoạn, thư viện.' }),
@@ -420,16 +441,27 @@ const VIEWS = {
     const projects = new Map(ADMIN.projects.map(project => [project.id, project.name])), names = new Map(ADMIN.users.map(item => [item.username, item.name]));
     const seen = item => item.projects === 'all' ? 'Tất cả' : item.projects.length ? item.projects.map(id => projects.get(id) ?? id).join(', ') : item.role === 'Member' ? 'Dự án máy mình gửi' : 'Chưa có';
     const button = (text, onclick, extra = '') => el('button', { class: `btn small ${extra}`, type: 'button', text, onclick });
+    const space = ADMIN.workspace, roleOf = item => `${item.role}${item.owner ? ' · chủ máy chủ' : ''}`;
     return [
-      card('c7', 'Người dùng', el('button', { class: 'btn', type: 'button', text: 'Thêm người dùng', onclick: () => userForm() }), table([['Tên đăng nhập'], ['Vai trò'], ['Dự án được xem'], ['Đăng nhập cuối', true], ['', true]],
-        ADMIN.users.map(item => ({ cells: [two(item.username, item.name), item.disabled ? el('span', { class: 'st' }, icon('idle', '■'), `${item.role} · đã khoá`) : item.role, seen(item), item.lastLogin ? ago(mins(item.lastLogin)) : 'Chưa từng',
+      card('', `Workspace · ${space.name}`, el('span', { class: 'acts' }, el('button', { class: 'btn', type: 'button', text: 'Đổi tên', onclick: () => spaceForm(space) }),
+        ADMIN.owner && el('button', { class: 'btn', type: 'button', id: 'space-add', text: 'Tạo workspace', onclick: () => spaceForm() })),
+        el('p', { class: 'note', text: 'Một workspace là một nhóm: người dùng, vai trò, máy, dự án và thư viện dùng chung đều riêng. Admin của workspace quản lý workspace mình và không thấy workspace khác. Dự án thuộc workspace của máy gửi nó lần đầu.' }),
+        ADMIN.workspaces && table([['Workspace'], ['Người', true], ['Máy', true], ['Dự án', true], ['Tạo', true], ['', true]], ADMIN.workspaces.map(item => ({ cells: [item.id === space.id ? el('b', { text: `${item.name} · đang mở` }) : item.name,
+          String(item.members), String(item.machines), String(item.projects), ago(mins(item.created)),
+          el('span', { class: 'acts' }, item.id !== space.id && button('Mở', () => switchSpace(item.id).catch(() => undefined)), button('Đổi tên', () => spaceForm(item)),
+            item.id !== space.id && !item.machines && !item.projects && button('Xoá', () => removeSpace(item), 'danger'))] })))),
+      card('c7', `Người dùng của ${space.name}`, el('span', { class: 'acts' }, el('button', { class: 'btn', type: 'button', text: 'Thêm người dùng', onclick: () => userForm() }),
+        el('button', { class: 'btn', type: 'button', id: 'member-add', text: 'Mời người đã có tài khoản', onclick: () => inviteForm() })), table([['Tên đăng nhập'], ['Vai trò'], ['Dự án được xem'], ['Đăng nhập cuối', true], ['', true]],
+        ADMIN.users.map(item => ({ cells: [two(item.username, item.name), item.disabled ? el('span', { class: 'st' }, icon('idle', '■'), `${roleOf(item)} · đã khoá`) : roleOf(item), seen(item), item.lastLogin ? ago(mins(item.lastLogin)) : 'Chưa từng',
           el('span', { class: 'acts' }, button('Sửa', () => userForm(item)), item.username !== user.username && button('Xoá', () => removeUser(item), 'danger'))] })))),
-      card('c5', 'Vai trò', null, table([['Vai trò'], ['Được làm gì']], [['Admin', 'Mọi dự án, người dùng, máy'], ['Lead', 'Mọi số liệu của các dự án được giao'], ['Member', 'Dự án máy mình gửi và dự án được giao'], ['Viewer', 'Tổng quan và chi phí; không mở log, tài liệu']].map(cells => ({ cells }))),
-        el('p', { class: 'note', text: 'Không vai trò nào duyệt, merge hay deploy được từ web.' })),
-      card('', 'Máy gửi dữ liệu', el('button', { class: 'btn', type: 'button', text: 'Cấp token cho máy', onclick: () => machineForm() }), table([['Máy'], ['Chủ máy'], ['xDev AI'], ['Dự án gần nhất'], ['Lần gửi cuối', true], ['Trạng thái'], ['', true]],
+      card('c5', 'Vai trò', null, table([['Vai trò'], ['Được làm gì']], [['Admin', 'Mọi dự án, người dùng, máy của workspace'], ['Lead', 'Mọi số liệu của các dự án được giao; quản lý thư viện dùng chung'], ['Member', 'Dự án máy mình gửi và dự án được giao'], ['Viewer', 'Tổng quan và chi phí; không mở log, tài liệu']].map(cells => ({ cells }))),
+        el('p', { class: 'note', text: 'Vai trò tính theo từng workspace: một người có thể là Lead ở workspace này và Viewer ở workspace khác. Chủ máy chủ là Admin ở mọi workspace. Không vai trò nào duyệt, merge hay deploy được từ web.' })),
+      card('', `Máy gửi dữ liệu vào ${space.name}`, el('button', { class: 'btn', type: 'button', text: 'Cấp token cho máy', onclick: () => machineForm() }), table([['Máy'], ['Chủ máy'], ['xDev AI'], ['Dự án gần nhất'], ['Lần gửi cuối', true], ['Trạng thái'], ['', true]],
         ADMIN.machines.map(machine => ({ cells: [el('code', { text: machine.label }), names.get(machine.owner) ?? machine.owner, machine.version || '–', machine.project ? projects.get(machine.project) ?? machine.project : '–', machine.last ? ago(mins(machine.last)) : 'Chưa từng',
           !machine.last ? el('span', { class: 'st' }, icon('idle', '·'), 'Chưa gửi') : mins(machine.last) > 1440 ? el('span', { class: 'st' }, icon('idle', '·'), 'Im lặng') : el('span', { class: 'st' }, icon('good', '✓'), 'Bình thường'),
-          el('span', { class: 'acts' }, button('Thu hồi', () => removeMachine(machine), 'danger'))] })), 'Chưa cấp token cho máy nào.'))
+          el('span', { class: 'acts' }, button('Thu hồi', () => removeMachine(machine), 'danger'))] })), 'Chưa cấp token cho máy nào.')),
+      card('', `Dự án của ${space.name}`, el('span', { class: 'sub', text: 'Dự án tự hiện khi một máy của workspace gửi nó lần đầu' }), table([['Dự án'], ['Mã'], ['', true]],
+        ADMIN.projects.map(project => ({ cells: [project.name, el('code', { text: project.id }), el('span', { class: 'acts' }, button('Xoá', () => removeProject(project), 'danger'))] })), 'Chưa có dự án nào.'))
     ];
   }]
 };
@@ -505,12 +537,15 @@ async function connectRequest() {
   } catch (error) {
     return showDrawer(false, drawerHead('Kết nối máy', 'Yêu cầu từ VS Code'), el('p', { class: 'note bad', text: error.message }));
   }
+  // Máy gửi vào một workspace: chọn trong những workspace mà người này được gửi dữ liệu.
+  const able = SPACES.filter(space => space.role !== 'Viewer'), into = el('select', { id: 'connect-space', 'aria-label': 'Workspace nhận dữ liệu' },
+    able.map(space => el('option', { value: space.id, selected: space.id === SPACE, text: space.name })));
   const answer = allow => async () => {
     message.textContent = '';
     try {
-      await api('/api/connect/answer', { code: request.code, allow });
+      const { data } = await api(`/api/connect/answer?w=${into.value || SPACE}`, { code: request.code, allow });
       showDrawer(false, drawerHead(allow ? 'Đã cho phép máy này' : 'Đã từ chối', request.label), el('p', { class: 'note', text: allow
-        ? 'Quay lại VS Code để chọn dữ liệu sẽ gửi. Máy này gửi dưới tên bạn; Admin thu hồi được trong Quản trị.' : 'Máy này không nhận được token.' }));
+        ? `Quay lại VS Code để chọn dữ liệu sẽ gửi. Máy này gửi dưới tên bạn vào workspace ${data.workspace}; Admin của workspace thu hồi được trong Quản trị.` : 'Máy này không nhận được token.' }));
       if (allow && user.role === 'Admin') void reloadAdmin().catch(() => undefined);
     } catch (error) {
       message.textContent = error.message;
@@ -518,8 +553,8 @@ async function connectRequest() {
   };
   showDrawer(false, drawerHead('Cho phép máy này kết nối?', `Yêu cầu từ VS Code · ${ago(mins(request.created))}`),
     el('dl', { class: 'kv' }, el('dt', { text: 'Máy' }), el('dd', {}, el('code', { text: request.label })), el('dt', { text: 'Mã' }), el('dd', {}, el('b', { id: 'connect-code', text: request.code })),
-      el('dt', { text: 'Gửi dưới tên' }), el('dd', { text: `${user.name} (${user.username})` })),
-    el('p', { class: 'note ask', text: 'Chỉ cho phép khi chính bạn vừa chạy “Connect Operations Web” trong VS Code và mã ở đây trùng với mã VS Code đang hiện. Máy được cho phép sẽ gửi dữ liệu dưới tên bạn và đọc được thư viện của nhóm.' }),
+      el('dt', { text: 'Gửi dưới tên' }), el('dd', { text: `${user.name} (${user.username})` }), el('dt', { text: 'Vào workspace' }), el('dd', {}, able.length > 1 ? into : able[0]?.name ?? '')),
+    el('p', { class: 'note ask', text: 'Chỉ cho phép khi chính bạn vừa chạy “Connect Operations Web” trong VS Code và mã ở đây trùng với mã VS Code đang hiện. Máy được cho phép sẽ gửi dữ liệu dưới tên bạn và đọc được thư viện của workspace đó.' }),
     el('div', { style: 'display:flex;gap:8px' }, el('button', { class: 'btn primary', type: 'button', id: 'connect-allow', text: 'Cho phép', onclick: answer(true) }), el('button', { class: 'btn', type: 'button', text: 'Từ chối', onclick: answer(false) })), message);
 }
 function openText(title, sub, text) {
@@ -552,31 +587,101 @@ const choice = (label, name, options, value) => el('label', { class: 'field' }, 
 async function reloadAdmin() { ADMIN = (await api('/api/admin')).data; if (view === 'admin') render(); }
 function userForm(item) {
   const picked = new Set(item && item.projects !== 'all' ? item.projects : []);
-  const role = choice('Vai trò', 'role', [['Member', 'Member'], ['Lead', 'Lead'], ['Viewer', 'Viewer'], ['Admin', 'Admin']], item?.role ?? 'Member');
+  // Tài khoản còn thuộc workspace khác: Admin ở đây chỉ đổi vai trò và dự án; tên, mật khẩu, khoá là việc của chủ máy chủ.
+  const whole = !item || ADMIN.owner || (!item.owner && !item.elsewhere);
+  const role = choice('Vai trò trong workspace này', 'role', [['Member', 'Member'], ['Lead', 'Lead'], ['Viewer', 'Viewer'], ['Admin', 'Admin']], item?.role ?? 'Member');
   const scope = choice('Dự án được xem', 'scope', [['all', 'Tất cả dự án'], ['some', 'Chỉ các dự án chọn dưới đây (Member luôn thấy dự án máy mình gửi)']], item ? (item.projects === 'all' ? 'all' : 'some') : 'some');
   // A new account starts with what its role usually sees, until the admin chooses otherwise.
   let chosen = Boolean(item);
   $('select', scope).addEventListener('change', () => { chosen = true; });
   $('select', role).addEventListener('change', event => { if (!chosen) $('select', scope).value = event.target.value === 'Member' ? 'some' : 'all'; });
-  form(item ? `Sửa ${item.username}` : 'Thêm người dùng', item ? item.name : 'Người này đăng nhập bằng tên và mật khẩu dưới đây', [
+  form(item ? `Sửa ${item.username}` : 'Thêm người dùng', item ? `${item.name} · ${ADMIN.workspace.name}` : `Người này đăng nhập bằng tên và mật khẩu dưới đây, và vào workspace ${ADMIN.workspace.name}`, [
     !item && field('Tên đăng nhập', { name: 'username', required: true, autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false' }),
-    field('Tên hiển thị', { name: 'name', required: true, value: item?.name ?? '', autocomplete: 'off' }),
+    whole ? field('Tên hiển thị', { name: 'name', required: true, value: item?.name ?? '', autocomplete: 'off' }) : el('p', { class: 'note', text: 'Tài khoản này còn thuộc workspace khác. Ở đây bạn đổi vai trò và dự án; tên, mật khẩu và khoá tài khoản do chủ máy chủ đổi.' }),
     role, scope,
     ADMIN.projects.length ? el('div', { class: 'checks' }, ADMIN.projects.map(project => el('label', {}, el('input', { type: 'checkbox', name: 'project', value: project.id, checked: picked.has(project.id) }), project.name))) : null,
-    field(item ? 'Mật khẩu mới (để trống nếu giữ nguyên)' : 'Mật khẩu (từ 10 ký tự)', { name: 'password', type: 'password', minlength: 10, required: !item, autocomplete: 'new-password' }),
-    item && item.username !== user.username && el('label', { style: 'display:flex;gap:8px;align-items:center;font-size:13px' }, el('input', { type: 'checkbox', name: 'disabled', checked: item.disabled }), 'Khoá tài khoản này')
+    whole && field(item ? 'Mật khẩu mới (để trống nếu giữ nguyên)' : 'Mật khẩu (từ 10 ký tự)', { name: 'password', type: 'password', minlength: 10, required: !item, autocomplete: 'new-password' }),
+    ADMIN.owner && item?.username !== user.username && el('label', { style: 'display:flex;gap:8px;align-items:center;font-size:13px' }, el('input', { type: 'checkbox', name: 'owner', checked: item?.owner }), 'Chủ máy chủ: Admin ở mọi workspace, tạo và xoá workspace'),
+    whole && item && item.username !== user.username && el('label', { style: 'display:flex;gap:8px;align-items:center;font-size:13px' }, el('input', { type: 'checkbox', name: 'disabled', checked: item.disabled }), 'Khoá tài khoản này')
   ], item ? 'Lưu' : 'Thêm', async data => {
-    const body = { name: data.get('name'), role: data.get('role'), projects: data.get('scope') === 'all' ? 'all' : data.getAll('project') };
+    const body = { role: data.get('role'), projects: data.get('scope') === 'all' ? 'all' : data.getAll('project') };
+    if (whole) body.name = data.get('name');
     if (data.get('password')) body.password = data.get('password');
-    if (item) await api(`/api/admin/users/${encodeURIComponent(item.username)}`, { ...body, disabled: data.get('disabled') === 'on' }, 'PUT');
+    if (ADMIN.owner && item?.username !== user.username) body.owner = data.get('owner') === 'on';
+    if (item) await api(`/api/admin/users/${encodeURIComponent(item.username)}`, { ...body, ...(whole && item.username !== user.username ? { disabled: data.get('disabled') === 'on' } : {}) }, 'PUT');
     else await api('/api/admin/users', { ...body, username: data.get('username') });
     closeDrawer();
     await reloadAdmin();
   });
 }
+/* Người đã có tài khoản ở workspace khác vào workspace này với vai trò riêng; mật khẩu giữ nguyên. */
+function inviteForm() {
+  form('Mời người đã có tài khoản', `Người này dùng tài khoản đang có để vào ${ADMIN.workspace.name}`, [
+    field('Tên đăng nhập của người đó', { name: 'username', required: true, autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false' }),
+    choice('Vai trò trong workspace này', 'role', [['Member', 'Member'], ['Lead', 'Lead'], ['Viewer', 'Viewer'], ['Admin', 'Admin']], 'Member'),
+    el('p', { class: 'note', text: 'Member thấy dự án máy mình gửi; giao thêm dự án bằng nút Sửa sau khi mời.' })
+  ], 'Mời', async data => {
+    await api('/api/admin/users', { existing: true, username: data.get('username'), role: data.get('role') });
+    closeDrawer();
+    await reloadAdmin();
+  });
+}
 async function removeUser(item) {
-  if (!confirm(`Xoá người dùng ${item.username}? Token của các máy thuộc người này cũng bị thu hồi; dữ liệu đã gửi được giữ lại.`)) return;
+  if (!confirm(`Bỏ ${item.username} khỏi workspace ${ADMIN.workspace.name}? Token của các máy người này kết nối vào workspace bị thu hồi; dữ liệu đã gửi được giữ lại. Tài khoản không còn thuộc workspace nào thì bị xoá.`)) return;
   try { await api(`/api/admin/users/${encodeURIComponent(item.username)}`, undefined, 'DELETE'); await reloadAdmin(); } catch (error) { alert(error.message); }
+}
+function spaceForm(item) {
+  form(item ? `Đổi tên ${item.name}` : 'Tạo workspace', item ? 'Tên hiện ở ô chọn workspace và trong VS Code' : 'Một nhóm mới với người dùng, máy, dự án và thư viện dùng chung riêng', [
+    field('Tên workspace', { name: 'name', required: true, maxlength: 40, value: item?.name ?? '', autocomplete: 'off' }),
+    !item && el('p', { class: 'note', text: 'Sau khi tạo, mở workspace đó để thêm người và kết nối máy. Một dự án chỉ thuộc một workspace: workspace của máy gửi nó lần đầu.' })
+  ], item ? 'Lưu' : 'Tạo', async data => {
+    await api(item ? `/api/admin/workspaces/${item.id}` : '/api/admin/workspaces', { name: data.get('name') }, item ? 'PUT' : 'POST');
+    closeDrawer();
+    await reloadSpaces();
+    await reloadAdmin();
+  });
+}
+async function removeProject(project) {
+  if (!confirm(`Xoá dự án ${project.name} cùng mọi run, log, workflow, tài liệu, chi phí và thư viện của nó? Không khôi phục được. Máy nào còn gửi dự án này thì nó hiện lại với các run máy đó còn giữ.`)) return;
+  try { await api(`/api/admin/projects/${project.id}`, undefined, 'DELETE'); await reloadAdmin(); await refresh(true); } catch (error) { alert(error.message); }
+}
+async function removeSpace(item) {
+  if (!confirm(`Xoá workspace ${item.name}? Người chỉ thuộc workspace này mất tài khoản.`)) return;
+  try { await api(`/api/admin/workspaces/${item.id}`, undefined, 'DELETE'); await reloadSpaces(); await reloadAdmin(); } catch (error) { alert(error.message); }
+}
+/* Thư viện dùng chung của workspace: Admin và Lead thêm tài liệu, đưa mục của dự án lên, hoặc bỏ đi. */
+async function share(change, ask) {
+  if (ask && !confirm(ask)) return;
+  try { await api('/api/library/shared', change); await loadLibrary(true); } catch (error) { alert(error.message); }
+}
+function sharedForm(doc) {
+  const content = el('textarea', { name: 'content', required: true, rows: 14, maxlength: 200000, spellcheck: 'false', style: 'font-family:var(--mono,monospace);font-size:12px' });
+  content.value = doc?.content ?? '';
+  const name = field('Tên tài liệu', { name: 'name', required: true, maxlength: 80, value: doc?.name ?? '', readOnly: Boolean(doc), autocomplete: 'off', placeholder: 'Quy ước review' });
+  const kind = choice('Loại', 'kind', [['markdown', 'Markdown'], ['text', 'Văn bản'], ['html', 'HTML'], ['json', 'JSON']], doc?.kind ?? 'markdown');
+  // Chọn một file thì nội dung của nó vào ô dưới; tên và loại lấy theo file nếu chưa nhập.
+  const file = el('input', { type: 'file', accept: '.md,.markdown,.txt,.html,.htm,.json,text/*', onchange: async event => {
+    const picked = event.target.files?.[0];
+    if (!picked) return;
+    content.value = await picked.text();
+    const extension = picked.name.split('.').pop().toLowerCase();
+    if (!doc && !$('input', name).value) $('input', name).value = picked.name.replace(/\.[^.]+$/, '').slice(0, 80);
+    if (!doc) $('select', kind).value = { md: 'markdown', markdown: 'markdown', html: 'html', htm: 'html', json: 'json' }[extension] ?? 'text';
+  } });
+  form(doc ? `Sửa ${doc.name}` : 'Thêm tài liệu dùng chung', `Máy của mọi dự án trong ${LIB.shared.name} nhận tài liệu này${doc ? `; lưu là thành bản v${doc.version + 1}` : ''}`, [
+    name, kind,
+    field('Mô tả', { name: 'description', maxlength: 300, value: doc?.description ?? '', autocomplete: 'off' }),
+    el('label', { class: 'field' }, el('span', { text: 'Lấy nội dung từ file (không bắt buộc)' }), file),
+    el('label', { class: 'field' }, el('span', { text: 'Nội dung (tối đa 200.000 ký tự)' }), content),
+    el('p', { class: 'note bad', text: 'Đừng đưa mật khẩu, API key hay dữ liệu cá nhân vào đây: mọi máy của workspace đều nhận.' })
+  ], doc ? 'Lưu bản mới' : 'Thêm', async data => {
+    await api('/api/library/shared', { document: { name: data.get('name'), kind: data.get('kind'), description: data.get('description'), content: data.get('content') } });
+    closeDrawer();
+    await loadLibrary(true);
+  });
+}
+async function editShared(doc) {
+  try { sharedForm((await api(`/api/artifact?project=${doc.p}&name=${encodeURIComponent(doc.name)}`)).data.artifact); } catch (error) { alert(error.message); }
 }
 function machineForm() {
   form('Cấp token cho máy', 'Mỗi máy một token. Dữ liệu máy gửi được ghi dưới tên chủ máy.', [
@@ -648,6 +753,9 @@ async function refresh(force) {
   const same = meaning(text) === stateText;
   if (same && !force) { S.now = data.now; fetchedAt = performance.now(); return; }
   stateText = meaning(text);
+  // Máy chủ trả lời cho workspace người này còn được mở, với vai trò hiện tại: khác với trang đang nghĩ thì hỏi lại danh sách.
+  const here = SPACES.find(space => space.id === SPACE), served = data.me.workspace;
+  if (served && (served.id !== SPACE || served.name !== here?.name || data.me.role !== here?.role)) await reloadSpaces().catch(() => undefined);
   adopt(data);
   render();
 }
@@ -678,7 +786,7 @@ function soon() {
 function listen() {
   if (stream || typeof EventSource !== 'function') return;
   streamTried = Date.now();
-  stream = new EventSource('/api/events');
+  stream = new EventSource(spaced('/api/events'));
   stream.onopen = () => { if (view === 'monitor') render(); };
   stream.onmessage = soon;
   // Trình duyệt tự nối lại khi rớt mạng; máy chủ từ chối hẳn thì đường này đóng và trang quay về hỏi theo chu kỳ.
@@ -687,7 +795,7 @@ function listen() {
 function unlisten() { stream?.close(); stream = null; clearTimeout(wake); wake = 0; }
 function signedOut() {
   unlisten();
-  user = undefined; S = EMPTY; stateText = ''; LIB = ADMIN = null;
+  user = undefined; S = EMPTY; stateText = ''; LIB = ADMIN = null; SPACES = []; SPACE = '';
   closeDrawer();
   $('#app').hidden = true;
   void showLogin();
@@ -699,13 +807,43 @@ async function showLogin() {
   $('#login-form').hidden = setup; $('#setup-form').hidden = !setup;
   $(setup ? '#setup-form input' : '#user').focus();
 }
-async function enter(account) {
-  user = account;
-  $('#who-name').textContent = user.name; $('#who-role').textContent = user.role; $('#avatar').textContent = initials(user.name);
+/* Ô chọn workspace, đứng trước ô chọn dự án. Đổi workspace là đổi toàn bộ những gì trang hiển thị. */
+const spaceSelect = el('select', { id: 'f-space', 'aria-label': 'Workspace', title: 'Workspace' });
+$('#f-project').before(spaceSelect);
+function openSpace(id) {
+  SPACE = SPACES.some(space => space.id === id) ? id : SPACES[0]?.id ?? '';
+  try { localStorage.setItem('xdev-ops-space', SPACE); } catch { /* Private mode: the choice lasts for this visit. */ }
+  // Vai trò là vai trò trong workspace đang mở.
+  user.role = SPACES.find(space => space.id === SPACE)?.role ?? user.role;
+  spaceSelect.replaceChildren(...SPACES.map(space => el('option', { value: space.id, selected: space.id === SPACE, text: space.name })));
+  spaceSelect.hidden = !SPACES.length;
+  $('#who-role').textContent = user.owner ? 'Chủ máy chủ' : user.role;
+}
+async function switchSpace(id) {
+  unlisten(); closeDrawer();
+  openSpace(id);
+  S = EMPTY; stateText = ''; LIB = ADMIN = null;
+  $('#f-project').value = 'all'; $('#f-member').value = 'all';
+  await refresh(true);
+  listen();
+  go(view === 'admin' && user.role !== 'Admin' ? 'overview' : view);
+}
+spaceSelect.addEventListener('change', () => switchSpace(spaceSelect.value).catch(() => undefined));
+async function reloadSpaces() {
+  const { data } = await api('/api/session');
+  SPACES = data.workspaces ?? [];
+  openSpace(SPACE);
+}
+async function enter(data) {
+  user = data.user; SPACES = data.workspaces ?? [];
+  let wanted;
+  try { wanted = localStorage.getItem('xdev-ops-space'); } catch { /* Opens the first workspace. */ }
+  $('#who-name').textContent = user.name; $('#avatar').textContent = initials(user.name);
+  openSpace(wanted);
   await refresh(true);
   $('#login').hidden = true; $('#app').hidden = false;
-  const wanted = new URLSearchParams(location.search).get('view');
-  if (wanted && VIEWS[wanted] && (wanted !== 'admin' || user.role === 'Admin')) go(wanted); else go('overview');
+  const first =new URLSearchParams(location.search).get('view');
+  if (first && VIEWS[first] && (first !== 'admin' || user.role === 'Admin')) go(first); else go('overview');
   listen();
   void connectRequest();
 }
@@ -716,7 +854,7 @@ function signIn(formId, messageId, path, read) {
     try {
       const { data } = await api(path, read(new FormData(event.target)));
       event.target.reset();
-      await enter(data.user);
+      await enter(data);
     } catch (error) {
       $(messageId).textContent = error.message;
     }
@@ -756,7 +894,7 @@ setTheme(query.get('theme') ? Math.max(0, THEMES.findIndex(([name]) => name === 
 (async () => {
   try {
     const { data } = await api('/api/session');
-    if (data.user) return await enter(data.user);
+    if (data.user) return await enter(data);
   } catch { /* Falls through to the sign-in form. */ }
   await showLogin();
 })();
