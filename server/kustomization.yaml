@@ -13,9 +13,20 @@ configMapGenerator:
       - ops-server.cjs
       - store.cjs
       - library.cjs
+      - value.cjs
+      - push.cjs
   - name: xdev-ops-public
     files:
       - public/index.html
       - public/app.js
+      - public/qr.js
       - public/app.css
       - public/icon.svg
+      - public/manifest.webmanifest
+      - public/sw.js
+      - public/offline.html
+      # A file that is not UTF-8 goes to the ConfigMap's binaryData; the pod gets the same bytes.
+      - public/icon-192.png
+      - public/icon-512.png
+      - public/icon-maskable-512.png
+      - public/apple-touch-icon.png

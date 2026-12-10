@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const Module = require('node:module');
 const { setImmediate: tick } = require('node:timers/promises');
 const { test } = require('node:test');
@@ -118,6 +119,7 @@ test('an MCP client leads Squad: it hands tasks to accounts, runs the steps, and
   assert.equal(run.status, 'active');
   assert.equal(run.currentStep, 0);
   assert.equal(runs.length, 0, 'approving runs nothing');
+  assert.deepEqual(chat.run(run.id).gates.map(gate => [gate.kind, gate.from, gate.by]), [['plan', 'mcp', undefined]], 'the run keeps that its plan was approved through MCP');
   assert.match(run.repositories[0].branch, /^xdev\/squad\//);
 
   const first = await call('squad_run_step', { runId: run.id });
@@ -363,6 +365,44 @@ test('the audit log has changes to the workflow, and a change the user declined 
   audited.length = 0;
   assert.equal((await call('account_remove', { id: idOf(1) })).done, false);
   assert.deepEqual(audited, [['account_remove', false, 'Declined by the user.']]);
+});
+
+test('xdev_squad_run returns the deploy of each repository with the address to open and the last health status', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  const host = { level: () => 'off', squadLevel: () => 'run', confirm: async () => false };
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
+  const { plan } = await call('squad_submit_plan', { request: 'Ship', summary: 'One step', tasks: [{ role: 'Review', brief: 'Look' }] });
+  const { run } = await call('squad_approve_plan', { planId: plan.id, approver: 'human' });
+  assert.equal((await call('squad_run', { runId: run.id })).repositories[0].deploy, undefined, 'a run without a deploy');
+  const before = Date.now();
+  await chat.recordDeploy(run.id, '.', { from: 'dev', to: 'build-dev', url: 'https://gitlab.example.com/a/b/-/merge_requests/4', open: 'https://shop.dev.example.com' });
+  await chat.recordHealth(run.id, '.', { url: 'https://10.0.0.7/healthz', status: 200 });
+  const view = async () => (await call('squad_run', { runId: run.id })).repositories[0].deploy;
+  let deploy = await view();
+  assert.ok(Date.parse(deploy.at) >= before && Date.parse(deploy.health.at) >= Date.parse(deploy.at));
+  assert.deepEqual({ ...deploy, at: 'at', health: { ...deploy.health, at: 'at' } }, {
+    from: 'dev', to: 'build-dev', mergeRequest: 'https://gitlab.example.com/a/b/-/merge_requests/4', open: 'https://shop.dev.example.com', at: 'at', health: { status: 200, at: 'at' }
+  }, 'a 2xx before GitLab says the version is live makes no state');
+
+  // What GitLab said of the deploy, as the watch records it.
+  const time = chat.run(run.id).trees[0].deploy.time;
+  const mergedAt = Date.parse('2026-12-10T08:00:00Z'), liveAt = Date.parse('2026-12-10T08:06:00Z'), pipeline = { status: 'success', url: 'https://gitlab.example.com/a/b/-/pipelines/9' };
+  assert.equal(await chat.recordDeployProgress(run.id, '.', time, { state: 'down', mergedAt, liveAt, pipeline, health: { url: 'https://10.0.0.7/healthz', status: 503 } }), true);
+  deploy = await view();
+  assert.deepEqual([deploy.state, deploy.mergedAt, deploy.liveAt, deploy.pipeline, deploy.health.status], ['down', '2026-12-10T08:00:00.000Z', '2026-12-10T08:06:00.000Z', pipeline, 503]);
+  // Once live, a health check made by a person says up or down too.
+  await chat.recordHealth(run.id, '.', { url: 'https://10.0.0.7/healthz', status: 200 });
+  assert.deepEqual([(await view()).state, (await view()).health.status], ['up', 200]);
+  assert.equal(await chat.recordDeployProgress(run.id, '.', time - 1, { state: 'unknown', reason: 'old' }), false, 'a deploy that is not the run\'s last one is not changed');
+  assert.equal(await chat.recordDeployProgress('gone', '.', time, { state: 'unknown' }), false);
+  await chat.recordDeployProgress(run.id, '.', time, { state: 'unknown', reason: 'glab was not found.' });
+  deploy = await view();
+  assert.deepEqual([deploy.state, deploy.reason, deploy.liveAt, deploy.health.status], ['unknown', 'glab was not found.', undefined, 200], 'each record replaces what GitLab said before, and keeps the last health check');
+  // A new deploy starts again from nothing.
+  await chat.recordDeploy(run.id, '.', { from: 'dev', to: 'build-dev', url: 'https://gitlab.example.com/a/b/-/merge_requests/5' });
+  deploy = await view();
+  assert.deepEqual([deploy.state, deploy.mergedAt, deploy.liveAt, deploy.pipeline, deploy.reason], [undefined, undefined, undefined, undefined, undefined]);
 });
 
 test('merge, push, and deploy ask the user every time, in the client or in VS Code, and pass the target and title', { timeout: 20_000 }, async t => {
@@ -1028,6 +1068,7 @@ test('the project preset, worker MCP servers, and skill sync are led through MCP
 test('Verify is approved with failing checks through MCP only after the user\'s yes', { timeout: 20_000 }, async t => {
   const xdevMcpTools = loadTools(t);
   const { chat, accounts, profiles } = await squadWith();
+  chat.host.gitUser = async () => 'Duy Tran';
   // The Verify stage runs these on the run's worktree.
   let code = 1;
   chat.host.verifyCommands = () => ['npm test', 'npm run lint'];
@@ -1079,6 +1120,44 @@ test('Verify is approved with failing checks through MCP only after the user\'s 
   assert.equal(approved.workflow.step, 5);
   assert.equal(chat.snapshot().workflow.log[4].override, true);
   assert.match(chat.snapshot().workflow.approved[4], /1 of 2 checks failed/);
+  // The stage keeps who said yes and that it was asked through MCP.
+  assert.deepEqual([chat.snapshot().workflow.log[4].person, chat.snapshot().workflow.log[4].from], ['Duy Tran', 'mcp']);
+});
+
+test('a stage approved through MCP records the person git names and MCP, whether the user says yes in VS Code or in the client', { timeout: 20_000 }, async t => {
+  // mcp.js keeps the `vscode` it was first loaded with: load it with this one, and give the later tests theirs back.
+  const path = require.resolve('../dist/mcp.js');
+  const loaded = require.cache[path];
+  delete require.cache[path];
+  t.after(() => { if (loaded) require.cache[path] = loaded; else delete require.cache[path]; });
+  const xdevMcpTools = loadTools(t, { window: { showWarningMessage: async (_title, _options, label) => label } });
+  const { chat, accounts, profiles } = await squadWith();
+  const asked = [];
+  chat.host.gitUser = async folder => { asked.push(folder); return 'Duy Tran'; };
+  let mode = 'client';
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, {
+    level: () => 'manage', squadLevel: () => 'run', confirmIn: () => mode, audit: () => {}
+  }));
+  const { workflow } = await call('workflow_start', { brief: 'Add pagination' });
+  const stage = step => ({ workflowId: workflow.id, step });
+
+  // The tool asks in VS Code, and the user says yes there.
+  mode = 'vscode';
+  await call('workflow_submit_draft', { ...stage(0), draft: 'REQ-1: Offset paging keeps working.' });
+  assert.equal((await call('workflow_request_approval', stage(0))).approved, true);
+
+  // The client asks the user, and answers with xdev_confirm.
+  mode = 'client';
+  await call('workflow_submit_draft', { ...stage(1), draft: 'Add a cursor parameter.' });
+  const approval = await call('workflow_request_approval', stage(1));
+  assert.equal(chat.snapshot().workflow.log.length, 1, 'nothing is recorded before the yes');
+  assert.equal((await call('confirm', { confirmId: approval.confirmId, approve: true })).approved, true);
+
+  assert.deepEqual(chat.snapshot().workflow.log.map(record => [record.stage, record.by, record.person, record.from]), [
+    ['Requirements', 'human', 'Duy Tran', 'mcp'], ['Design', 'human', 'Duy Tran', 'mcp']
+  ]);
+  assert.deepEqual(asked, ['/repo', '/repo']);
+  assert.match((await call('workflow_evidence')).evidence, /\| Stage Design approved \| Duy Tran \| MCP \| +\|/);
 });
 
 test('Verify with passing checks is not approved with the override', { timeout: 20_000 }, async t => {
@@ -1110,6 +1189,42 @@ test('Verify with passing checks is not approved with the override', { timeout: 
   await assert.rejects(call('workflow_approve_override', { workflowId: id, step: 4 }), /Every check passed/);
   assert.deepEqual(asked, []);
   assert.equal(chat.snapshot().workflow.approved.length, 4);
+});
+
+test('xdev_workflow_evidence reads the evidence file as Markdown or as JSON, changes nothing, and gives nothing without a workflow', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  chat.host.gitUser = async () => 'Duy Tran';
+  const audited = [];
+  const tools = xdevMcpTools(chat, accounts, { list: async () => profiles }, {
+    level: () => 'off', squadLevel: () => 'run', confirm: async () => false, audit: (action, ok) => audited.push([action, ok])
+  });
+  const call = caller(tools);
+  const tool = tools.find(candidate => candidate.name === 'xdev_workflow_evidence');
+  assert.equal(tool.annotations.readOnlyHint, true);
+  assert.deepEqual(tool.inputSchema.required, []);
+  await assert.rejects(call('workflow_evidence'), /Start a workflow/);
+  await assert.rejects(call('workflow_evidence', { format: 'json' }), /Start a workflow/);
+
+  const { workflow } = await call('workflow_start', { brief: 'Build a thing' });
+  await chat.approveStage(workflow.id, 0, 'REQ-1: a\nREQ-2: b');
+  await chat.approveStage(workflow.id, 1, 'Design');
+  await chat.submitPlan({ request: 'Build', summary: 'One', workflow: true, tasks: [{ role: 'Implement', brief: 'REQ-1: a' }] });
+  await call('squad_approve_plan', { planId: chat.snapshot().plan.id });
+
+  const markdown = await call('workflow_evidence');
+  assert.match(markdown.evidence, /^# Evidence file · Draft: not released\n/);
+  assert.match(markdown.evidence, /\| Plan approved · Build \| Duy Tran \| MCP \| +\|/);
+  assert.match(markdown.evidence.split('## What is not covered\n')[1], /^- REQ-2 has no finished task\.$/m);
+  const json = await call('workflow_evidence', { format: 'json' });
+  assert.equal(json.format, 'json');
+  assert.equal(JSON.parse(json.evidence).v, 1);
+  assert.equal(createHash('sha256').update(json.evidence, 'utf8').digest('hex'), json.sha256);
+  assert.equal(markdown.sha256, json.sha256);
+  assert.ok(markdown.evidence.endsWith(`SHA-256 of the JSON form: \`${json.sha256}\`\n`));
+  assert.deepEqual(await call('workflow_evidence', { format: 'markdown' }), markdown);
+  await assert.rejects(call('workflow_evidence', { format: 'html' }), /markdown or json/);
+  assert.ok(!audited.some(([action]) => action === 'workflow_evidence'), 'reading changes nothing, so it is not audited');
 });
 
 test('a step is watched while it works: what its worker does arrives as it happens', { timeout: 20_000 }, async t => {
@@ -1459,4 +1574,33 @@ test('the audit entry of a confirmed services setting keeps the names of the var
   assert.ok(confirmed, JSON.stringify(audited));
   assert.deepEqual(confirmed.details.value, { api: { start: 'make db', env: { DATABASE_URL: '<DATABASE_URL>' } } });
   assert.doesNotMatch(JSON.stringify(audited), /hunter2/);
+});
+
+test('xdev_workflow_metrics reads the measured figures of each change from the runs this window keeps, and no baseline', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { changeFigures } = require('../dist/value.js');
+  const { chat, accounts, profiles } = await squadWith();
+  const now = Date.now(), hour = 3_600_000, minute = 60_000;
+  const tree = extra => ({ target: '.', branch: 'xdev/squad/x', commit: 'c0ffee', ...extra });
+  const passed = ended => ({ started: ended + minute, time: ended + 2 * minute, checks: [{ repo: '.', command: 'npm test', ok: true, code: 0, ms: 1, output: '' }] });
+  const step = (minutes, attempts, costUsd, ended) => ({ role: 'Implement', brief: 'b', profile: 'a', status: 'done', tests: '3 passed', attempts, costUsd, tokens: 100, ms: minutes * minute, ended });
+  const runs = [
+    { id: 'alone', request: 'r', prompt: 'Not pushed yet', time: now - 2 * hour, finished: now - hour, status: 'done', sessions: [], costUsd: 0.4, steps: [step(20, 1, 0.4, now - hour)], trees: [tree()] },
+    { id: 'a1', request: 'r', prompt: 'First', time: now - 8 * hour, finished: now - 6 * hour, status: 'done', sessions: [], costUsd: 1.75,
+      steps: [step(30, 2, 1.5, now - 6 * hour)], trees: [tree({ pushed: { time: now - 5 * hour, url: 'https://git.example.com/mr/1' } })], verify: passed(now - 6 * hour) }
+  ];
+  const workflow = { id: 'wf-1', brief: 'Readiness probe', approved: [], version: 2, time: now - 10 * hour, runs: ['a1'] };
+  await chat.storage.update('squadChat.v1', { entries: [], runs, workflow });
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, { level: () => 'off', audit: () => assert.fail('reading is not a change') }));
+
+  const result = await call('workflow_metrics');
+  assert.deepEqual(Object.keys(result), ['changes', 'note']);
+  assert.equal(result.note, 'The baseline and the saving are kept on the operations web, on the page Giá trị.');
+  assert.deepEqual(result.changes, JSON.parse(JSON.stringify(changeFigures(runs, workflow))), 'the figures the operations web is held equal to');
+  // Five hours from the start to the push, for 30 minutes of work; the cost of the run is larger than its steps'.
+  assert.deepEqual(result.changes.map(row => [row.kind, row.id, row.leadMs, row.workerMs, row.waitMs, row.costUsd, row.tries, row.check, row.counted, row.reason]), [
+    ['run', 'alone', null, 20 * minute, null, 0.4, 1, 'unchecked', false, 'notDelivered'],
+    ['workflow', 'wf-1', 5 * hour, 30 * minute, 5 * hour - 30 * minute, 1.75, 2, 'passed', true, null]
+  ]);
+  assert.doesNotMatch(JSON.stringify(result.changes), /baseline|saved|faster|rate/i, 'no baseline and no saving');
 });

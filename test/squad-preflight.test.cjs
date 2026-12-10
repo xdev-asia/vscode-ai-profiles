@@ -233,8 +233,27 @@ test('for the workspace every repository is checked, and the accounts of the rol
 
 test('each code has a short plain name', () => {
   const { findingName } = require('../dist/squad-preflight.js');
-  assert.deepEqual(['shell', 'dropped-command', 'no-verify', 'same-account', 'command-not-allowed', 'service'].map(findingName),
-    ['Shell cannot start', 'Dropped command', 'No checks', 'Same account', 'Command not allowed', 'Service']);
+  assert.deepEqual(['shell', 'dropped-command', 'no-verify', 'same-account', 'command-not-allowed', 'service', 'git-bash-holder'].map(findingName),
+    ['Shell cannot start', 'Dropped command', 'No checks', 'Same account', 'Command not allowed', 'Service', 'Git Bash holder']);
+});
+
+test('a Git Bash holder that is stuck is a note with the advice of the shell finding, and no other state is a finding', () => {
+  const { holderFindingText, shellFindingText } = require('../dist/squad-preflight.js');
+  const { shellStuckMessage } = require('../dist/squad-worker.js');
+  const input = { tasks: [{ role: 'Implement', repo: '.' }], repos: { '.': repo() } };
+  assert.deepEqual(preflight({ ...input, holder: 'stuck' }), [{ level: 'note', code: 'git-bash-holder', text: holderFindingText }]);
+  for (const holder of ['up', 'starting', 'off', 'none', undefined]) assert.deepEqual(preflight({ ...input, holder }), [], String(holder));
+  // The same fault and the same advice as the stop of the shell and the refusal of a step, without their last words.
+  const advice = 'Close other Git Bash windows and programs that use it, or wait a few minutes';
+  assert.match(holderFindingText, /add_item … errno 1/);
+  for (const text of [holderFindingText, shellFindingText, shellStuckMessage]) assert.ok(text.includes(advice), text);
+  assert.equal(shellFindingText, 'Git Bash could not start on this machine (its shared state is stuck: "add_item … errno 1"), so a worker could run no command. '
+    + 'Close other Git Bash windows and programs that use it, or wait a few minutes, then approve again.', 'the text of the stop is as it was');
+  // A note never refuses a plan, and it comes after the stop of a probe that hit the fault.
+  const both = preflight({ ...input, shell: { stuck: true }, holder: 'stuck' });
+  assert.deepEqual(both.map(finding => [finding.level, finding.code]), [['stop', 'shell'], ['note', 'git-bash-holder']]);
+  // For the workspace without a plan it is there too.
+  assert.deepEqual(codes(preflight({ workspace: true, tasks: [], repos: { '.': repo() }, holder: 'stuck' })), ['git-bash-holder']);
 });
 
 test('the facts of a repository come from the settings: dropped entries, verify commands, refused verify entries, allowed commands, service', () => {

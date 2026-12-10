@@ -98,7 +98,7 @@ async function site(t) {
     const storage = memento(), secrets = new Map(), asked = [], audited = [];
     const squad = {
       runs: [], busyRuns: [], activity: undefined, refreshed: [],
-      snapshot() { return { runs: this.runs, busyRuns: this.busyRuns, workflow: undefined, plan: undefined }; },
+      snapshot() { return { runs: this.runs, busyRuns: this.busyRuns, workflow: this.workflow, plan: this.plan, approver: this.approver }; },
       currentStep: () => 0,
       stepActivity: async () => squad.activity,
       workflowReport: () => '# Report',
@@ -141,7 +141,21 @@ async function site(t) {
       }), async () => typeof self.knowledge === 'function' ? self.knowledge() : self.knowledge);
     return self;
   };
-  return { base, page, machine, ops, answerWith: handler => { intercept = handler; } };
+  /** Another person's browser, signed in. */
+  const person = async username => {
+    let jar = '';
+    const call = async (path, body) => {
+      const response = await fetch(base + path, {
+        method: body ? 'POST' : 'GET', headers: { 'X-Requested-With': 'xdev-ops', ...(body ? { 'Content-Type': 'application/json' } : {}), ...(jar ? { Cookie: jar } : {}) },
+        body: body ? JSON.stringify(body) : undefined
+      });
+      jar = response.headers.get('set-cookie')?.split(';')[0] ?? jar;
+      return { status: response.status, data: await response.json().catch(() => null) };
+    };
+    await call('/api/login', { username, password });
+    return call;
+  };
+  return { base, page, machine, ops, person, answerWith: handler => { intercept = handler; } };
 }
 
 const run = (id, title, extra = {}) => ({
@@ -489,6 +503,209 @@ test('the list of the knowledge repository goes up with the library; the newer c
   assert.equal((await a.as(() => a.squad.observe.status())).knowledge, undefined);
 });
 
+/** A machine whose Squad has a plan that waits, a run that waits for its next step, and a finished run that nothing checked. */
+function approvable(a) {
+  const { guardDelivery } = require('../dist/run-check.js');
+  const calls = [];
+  a.squad.runs = [
+    run('run-1', 'Add /healthz', { steps: [
+      { role: 'Implement', profile: 'a', brief: 'private brief', status: 'done', tests: '5 passed' },
+      { role: 'Review', profile: 'b', brief: 'Review the change. private brief', status: 'pending', model: 'sonnet' }
+    ] }),
+    run('run-2', 'Ship the probe', {
+      status: 'done', finished: Date.now() - 5000, steps: [{ role: 'Implement', profile: 'a', brief: 'private brief', status: 'done', tests: '' }],
+      trees: [{ target: '.', repo: a.folder, path: join(a.folder, 'wt'), base: 'b0', branch: 'xdev/squad/run-2', commit: 'c2', files: 3 }]
+    })
+  ];
+  a.squad.currentStep = record => record.steps.findIndex(step => step.status !== 'done' && step.status !== 'skipped');
+  a.squad.approver = 'human';
+  a.squad.plan = { id: 'plan-1', jobs: [{ role: 'Implement', brief: 'Add the endpoint. private brief', profile: 'a', kind: 'claude', repo: '.', model: 'opus' }], preflight: [] };
+  a.squad.approve = async (id, _signal, approver, _repo, origin) => {
+    if (a.squad.plan?.id !== id) throw new Error('This plan is no longer available.');
+    calls.push(['approve', id, approver, origin]);
+    a.squad.plan = undefined;
+    a.squad.runs.push(run('run-3', 'Add the endpoint', { steps: [{ role: 'Implement', profile: 'a', brief: 'private brief', status: 'pending' }] }));
+    return { finished: Promise.resolve([{ author: 'Squad', text: 'Plan approved.' }]) };
+  };
+  // A step that starts keeps its state here, so its offer stays as it was.
+  a.squad.runStep = async id => { calls.push(['runStep', id]); return { finished: new Promise(() => {}) }; };
+  a.squad.approveStage = async (...args) => { calls.push(['approveStage', ...args]); };
+  const record = runId => a.squad.runs.find(item => item.id === runId);
+  // The guard of VS Code, recording to this machine's audit log and saving the override on the run.
+  const guard = runId => ({
+    source: 'web', record: (...entry) => a.audited.push(entry),
+    override: async action => { record(runId).override = { time: Date.now(), reasons: ['No verify command ran on this run.'], action, actions: [action] }; }
+  });
+  a.squad.delivery.web = {
+    merge: async (runId, by) => guardDelivery({ title: 'Merge?', detail: '', label: 'Merge', apply: async () => {
+      calls.push(['merge', runId, by]);
+      record(runId).trees[0].merged = Date.now();
+      return { summary: 'Merged xdev/squad/run-2 into main.', links: [] };
+    } }, () => record(runId), 'merge', guard(runId)),
+    push: async (runId, options, by) => guardDelivery({ title: 'Push?', detail: '', label: 'Push', apply: async () => {
+      calls.push(['push', runId, options, by]);
+      return { summary: 'Pushed.', links: [] };
+    } }, () => record(runId), 'push', guard(runId)),
+    deploy: async () => 'Nothing to deploy yet.',
+    pushTarget: async () => ({ target: 'main', title: 'Ship the probe' }),
+    deployTargets: () => []
+  };
+  return calls;
+}
+
+test('a yes on the web is carried out once by the machine that offered it, as its button in VS Code would, and anything else is refused', { timeout: 120_000 }, async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { page, machine, person, answerWith } = await site(t);
+  const a = await machine('linh');
+  const calls = approvable(a);
+  await a.connect(['approvals', 'plan', 'step', 'stage', 'merge']);
+  const consent = a.asked.find(item => item.kind === 'warning').detail;
+  assert.ok(consent.includes('People who may approve on that site can then start work on this computer, and, for the kinds you add, merge, push with your git sign-in, and ask for a deploy. So can someone who takes over that site.'));
+  assert.match(consent, /Allowed here: plan, step, stage, merge\./);
+  assert.deepEqual([a.settings['xdevAi.observe.approvals'], a.settings['xdevAi.observe.approvalKinds']], [true, ['plan', 'step', 'stage', 'merge']]);
+  const status = (await a.as(() => a.squad.observe.status())).approvals;
+  assert.deepEqual([status.on, status.kinds, status.asksEverySeconds], [true, ['plan', 'step', 'stage', 'merge'], 3]);
+
+  const linh = await person('linh');
+  const offers = async () => (await linh('/api/state')).data.offers;
+  const shown = await offers();
+  assert.deepEqual(shown.map(offer => offer.kind), ['plan', 'step', 'merge'], 'no push: it was not added on this computer');
+  assert.ok(!JSON.stringify(shown).includes('private'), 'a brief stays on the machine');
+  assert.deepEqual((await page('/api/state')).offers.map(offer => offer.kind), ['plan', 'step'], 'an admin approves a plan or a step of another person\'s machine, and merges nothing');
+
+  /** Looks again, as the window does every second, until `check` holds. */
+  const until = async (check, what) => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      current = a;
+      t.mock.timers.tick(1_000);
+      await wait(15);
+      const value = await check();
+      if (value) return value;
+    }
+    assert.fail(`Waited in vain for ${what}.`);
+  };
+  /** Hands the machine these decisions once, as a server that was taken over could. */
+  let handOut;
+  answerWith((request, response) => {
+    if (!handOut || !request.url.startsWith('/api/machine/decisions')) return false;
+    const decisions = handOut;
+    handOut = undefined;
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ ok: true, decisions, next: 3 }));
+    return true;
+  });
+  const decision = (id, offer, extra = {}) => ({ id: id.repeat(16), offer: offer.id, kind: offer.kind, seal: offer.seal, unchecked: false, by: 'LINH', user: 'linh', age: 1000, ...extra });
+  const refusal = async (id, what) => {
+    const entry = await until(() => a.audited.findLast(item => item[1].startsWith('web_') && item[3].decision === id), what);
+    assert.deepEqual(entry.slice(0, 3), ['web', entry[1], false]);
+    return entry[3].refused;
+  };
+
+  // An offer this machine never made: nothing is done, and the person at the computer is told.
+  handOut = [{ ...decision('f', { id: 'e'.repeat(16), kind: 'plan', seal: 'e'.repeat(64) }), by: 'Mallory', user: 'mallory' }];
+  assert.equal(await refusal('f'.repeat(16), 'the refusal of a forged yes'), 'This computer did not offer this.');
+  assert.match(a.asked.find(item => item.kind === 'warning' && /Mallory/.test(item.message)).message, /not carried out: This computer did not offer this/);
+  assert.deepEqual(calls, []);
+
+  // The owner approves the plan on the web: the machine approves it as Approve in VS Code does, says so, and the site shows done.
+  const plan = shown.find(offer => offer.kind === 'plan');
+  const yes = await linh('/api/decide', { offer: plan.id, seal: plan.seal });
+  assert.equal(yes.status, 200);
+  await until(() => calls.some(call => call[0] === 'approve'), 'the plan approved');
+  assert.deepEqual(calls, [['approve', 'plan-1', 'human', { from: 'web', by: 'web: LINH' }]], 'the gate names the person on the web, not git on this computer');
+  assert.ok(a.squad.runs.some(item => item.id === 'run-3'), 'the run exists on the machine');
+  assert.ok(a.asked.some(item => item.kind === 'information' && /^Approved on the operations web by LINH: the plan “1 task”\. Its run is ready/.test(item.message)));
+  const approved = a.audited.find(item => item[1] === 'web_plan' && item[2]);
+  assert.deepEqual([approved[0], approved[3].by, approved[3].user, approved[3].planId, approved[3].decision], ['web', 'LINH', 'linh', 'plan-1', yes.data.decision.id]);
+  const done = await until(async () => (await linh('/api/state')).data.decisions.find(item => item.id === yes.data.decision.id && item.state === 'done'), 'the site to show done');
+  assert.match(done.result.message, /ready on the Squad Board/);
+
+  // A plan replaced after the person read it: the seal does not fit, and nothing is done.
+  a.squad.plan = { id: 'plan-2', jobs: [{ role: 'Implement', brief: 'Add a probe.', profile: 'a', kind: 'claude', repo: '.' }], preflight: [] };
+  await a.as(() => a.squad.observe.push());
+  const second = (await offers()).find(offer => offer.kind === 'plan');
+  assert.equal(second.plan, 'plan-2');
+  a.squad.plan.jobs[0].brief = 'Delete the database.';
+  const stale = await linh('/api/decide', { offer: second.id, seal: second.seal });
+  assert.equal(stale.status, 200, 'the server has not heard of the change yet');
+  assert.equal(await refusal(stale.data.decision.id, 'the refusal of a replaced plan'), 'What was approved changed on this computer after it was shown. Nothing was done.');
+  assert.equal(calls.filter(call => call[0] === 'approve').length, 1);
+  await until(async () => (await linh('/api/state')).data.decisions.find(item => item.id === stale.data.decision.id)?.state === 'refused', 'the site to show the refusal');
+
+  // The next step: started once. The same yes handed over again, and one older than ten minutes, do nothing.
+  const step = (await offers()).find(offer => offer.kind === 'step');
+  const started = await linh('/api/decide', { offer: step.id, seal: step.seal });
+  await until(async () => (await linh('/api/state')).data.decisions.find(item => item.id === started.data.decision.id)?.state === 'done', 'the step started');
+  assert.deepEqual(calls.filter(call => call[0] === 'runStep'), [['runStep', 'run-1']]);
+  handOut = [{ ...decision('0', step), id: started.data.decision.id }];
+  await until(() => a.audited.filter(item => item[3]?.decision === started.data.decision.id).length === 2, 'the refusal of a repeat');
+  assert.equal(a.audited.findLast(item => item[3]?.decision === started.data.decision.id)[3].refused, 'This yes was carried out before.');
+  handOut = [decision('a', step, { age: 600_001 })];
+  assert.equal(await refusal('a'.repeat(16), 'the refusal of an old yes'), 'The yes is older than ten minutes. Nothing was done.');
+  assert.equal(calls.filter(call => call[0] === 'runStep').length, 1);
+
+  // A merge of a run that nothing checked needs the person to go ahead anyway, on the site and on the machine.
+  const merge = (await offers()).find(offer => offer.kind === 'merge');
+  assert.deepEqual([merge.unchecked, merge.check.state], [true, 'unchecked']);
+  assert.equal((await linh('/api/decide', { offer: merge.id, seal: merge.seal })).status, 400);
+  handOut = [decision('b', merge)];
+  assert.equal(await refusal('b'.repeat(16), 'the refusal of a merge without the go-ahead'), 'This run is not checked, and the yes did not say to go ahead anyway.');
+  // A kind taken out of xdevAi.observe.approvalKinds: no more offers of it, and a yes that waits is not carried out.
+  a.settings['xdevAi.observe.approvalKinds'] = ['plan', 'step', 'stage'];
+  handOut = [decision('c', merge, { unchecked: true })];
+  assert.equal(await refusal('c'.repeat(16), 'the refusal of a kind that is off'), 'This computer does not take a yes for “merge” from the web.');
+  await until(async () => !(await offers()).some(offer => offer.kind === 'merge'), 'no merge offered');
+  assert.ok(!calls.some(call => call[0] === 'merge'));
+
+  a.settings['xdevAi.observe.approvalKinds'] = ['plan', 'step', 'stage', 'merge'];
+  const back = await until(async () => (await offers()).find(offer => offer.kind === 'merge'), 'the merge offered again');
+  const merging = await linh('/api/decide', { offer: back.id, seal: back.seal, unchecked: true });
+  assert.equal(merging.status, 200);
+  await until(() => calls.some(call => call[0] === 'merge'), 'the merge');
+  assert.deepEqual(calls.find(call => call[0] === 'merge'), ['merge', 'run-2', 'LINH'], 'the merge is told who said yes on the web');
+  assert.deepEqual(a.squad.runs.find(item => item.id === 'run-2').override.actions, ['merge'], 'the run is recorded as overridden, as in VS Code');
+  assert.ok(a.audited.some(item => item[0] === 'web' && item[1] === 'squad_merge_unchecked' && item[2] === true));
+  assert.equal(a.audited.find(item => item[1] === 'web_merge' && item[2])[3].unchecked, true);
+  await until(async () => !(await offers()).some(offer => offer.kind === 'merge'), 'a merged run offered no more');
+
+  // Approvals turned off: nothing is offered.
+  a.settings['xdevAi.observe.approvals'] = false;
+  await until(async () => (await offers()).length === 0, 'no offers');
+  assert.deepEqual((await a.as(() => a.squad.observe.status())).approvals, { on: false, kinds: [] });
+
+  // An operations web from before approvals has no decisions: the machine keeps sending, and asks again ten minutes later.
+  a.settings['xdevAi.observe.approvals'] = true;
+  let asked = 0;
+  answerWith((request, response) => {
+    if (!request.url.startsWith('/api/machine/decisions')) return false;
+    asked++;
+    response.writeHead(404, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ error: 'Not found.' }));
+    return true;
+  });
+  await until(() => asked === 1, 'the first ask');
+  for (let look = 0; look < 10; look++) {
+    t.mock.timers.tick(1_000);
+    await wait(10);
+  }
+  assert.equal(asked, 1);
+  assert.equal((await a.as(() => a.squad.observe.push())).lastError, undefined);
+});
+
+test('approvals turned on in the settings, but not agreed to on this computer, offer nothing', { timeout: 60_000 }, async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { machine, person } = await site(t);
+  const b = await machine('khoa');
+  approvable(b);
+  await b.connect(['activity']);
+  Object.assign(b.settings, { 'xdevAi.observe.approvals': true, 'xdevAi.observe.approvalKinds': ['plan', 'step', 'stage', 'merge', 'push', 'deploy'] });
+  const status = await b.as(() => b.squad.observe.status());
+  assert.deepEqual(status.approvals, { on: false, kinds: [] });
+  assert.deepEqual(status.notAgreed, ['xdevAi.observe.approvals']);
+  await b.as(() => b.squad.observe.push());
+  assert.deepEqual((await (await person('khoa'))('/api/state')).data.offers, []);
+});
+
 test('a server that does not take the knowledge list, or fails on it, does not fail the library sync; the status says what it answered', { timeout: 60_000 }, async t => {
   t.mock.timers.enable({ apis: ['setInterval'] });
   const { page, machine, answerWith } = await site(t);
@@ -546,4 +763,75 @@ test('a server that does not take the knowledge list, or fails on it, does not f
   now = await status();
   assert.deepEqual([now.knowledge.head, now.knowledge.error, now.knowledge.state], [head, undefined, 'The web shows this list.']);
   assert.deepEqual((await page('/api/library')).knowledge.entries.map(item => item.title), ['Rules']);
+});
+
+test('the operations web works out the same figures of each change from what a machine sends as xdev_workflow_metrics does from its runs', { timeout: 60_000 }, async t => {
+  const { changeFigures } = require('../dist/value.js');
+  const { page, machine } = await site(t);
+  const a = await machine('linh');
+  const now = Date.now(), hour = 3_600_000, minute = 60_000;
+  const step = (minutes, attempts, costUsd, extra = {}) => ({
+    role: 'Implement', profile: 'a', brief: 'private brief', status: 'done', tests: '12 passed', model: 'opus', effort: 'high', ms: minutes * minute, attempts, costUsd, tokens: 100, ...extra
+  });
+  const tree = (extra = {}) => ({ target: '.', branch: 'xdev/squad/x', commit: 'c0ffee', ...extra });
+  const passed = ended => ({ started: ended + minute, time: ended + 2 * minute, checks: [{ repo: '.', command: 'npm test', ok: true, code: 0, ms: 1, output: '' }] });
+  const done = (id, started, finished, steps, extra = {}) => ({
+    id, request: 'r', prompt: `Prompt of ${id}`, time: now - started * hour, finished: now - finished * hour, status: 'done', sessions: [],
+    costUsd: steps.reduce((sum, item) => sum + item.costUsd, 0), steps: steps.map(item => ({ ...item, ended: now - finished * hour })), ...extra
+  });
+  // A workflow with two runs, three tasks of one plan, a run pushed unchecked, a run pushed before its last commit,
+  // a run that still works, and a run that only wrote text.
+  const runs = [
+    done('a1', 8, 6, [step(30, 2, 1.2), step(10, 1, 0.3, { role: 'Review' })], { costUsd: 1.75, trees: [tree({ pushed: { time: now - 5 * hour, url: 'https://git.example.com/mr/1' } })], verify: passed(now - 6 * hour) }),
+    done('a2', 7, 4, [step(50, 1, 2)], { costUsd: 1.5, trees: [tree({ merged: now - 3 * hour })], verify: passed(now - 4 * hour) }),
+    done('b1', 30, 28, [step(20, 1, 0.4)], { title: 'Task one', batch: 'plan-9', trees: [tree({ pushed: { time: now - 27 * hour } })], verify: passed(now - 28 * hour) }),
+    done('b2', 30, 29, [step(45, 3, 0.9)], { title: 'Task two', batch: 'plan-9', trees: [tree({ pushed: { time: now - 26 * hour } })] }),
+    done('b3', 30, 29, [step(5, 1, 0.1)], { title: 'Task three', batch: 'plan-9', combinedInto: 'b1', trees: [tree()] }),
+    done('c1', 2, 1, [step(15, 1, 0, { tokens: 5000 })], {
+      trees: [tree({ pushed: { time: now - 30 * minute } })], override: { time: now - 31 * minute, action: 'push', state: 'unchecked', reasons: ['No verify command ran on this run.'] }
+    }),
+    done('l1', 4, 2, [step(10, 1, 0.2)], { trees: [tree({ pushed: { time: now - 3 * hour, url: 'https://git.example.com/mr/2' } })], verify: passed(now - 2 * hour) }),
+    { id: 'd1', request: 'r', prompt: 'Still working', time: now - 20 * minute, status: 'active', sessions: [], costUsd: 0, steps: [step(0, 1, 0, { status: 'running', tokens: 0 })], trees: [tree()] },
+    done('e1', 50, 49, [step(3, 1, 0.05)])
+  ];
+  const workflow = { id: 'wf-1', brief: 'Readiness probe', approved: [], version: 2, time: now - 10 * hour, runs: ['a1', 'a2', 'gone'] };
+  a.squad.runs = runs;
+  a.squad.snapshot = () => ({ runs, busyRuns: [], workflow, plan: undefined });
+  await a.connect([]);
+
+  const fields = ['kind', 'id', 'runs', 'requestedAt', 'requestedFrom', 'deliveredAt', 'leadMs', 'workerMs', 'waitMs', 'costUsd', 'costMissing', 'tries', 'steps', 'check', 'counted', 'reason'];
+  const measured = rows => Object.fromEntries(rows.map(row => [row.id, Object.fromEntries(fields.map(field => [field, row[field]]))]));
+  const here = changeFigures(runs, workflow), web = (await page('/api/value?days=30')).rows;
+  assert.deepEqual(here.map(row => [row.id, row.reason]), [['d1', 'active'], ['c1', 'overridden'], ['l1', 'unknownDelivery'], ['wf-1', null], ['b1', 'unchecked'], ['e1', 'notDelivered']]);
+  assert.deepEqual(measured(web), measured(here));
+  assert.deepEqual(web.map(row => row.id), here.map(row => row.id), 'in the same order');
+  const flow = web.find(row => row.id === 'wf-1');
+  assert.deepEqual([flow.leadMs, flow.workerMs, flow.waitMs, flow.costUsd, flow.tries], [7 * hour, 50 * minute, 7 * hour - 50 * minute, 3.75, 4]);
+});
+
+test('with stage documents on, the evidence file goes beside the report as the document Evidence; with them off, it is not built or sent', { timeout: 60_000 }, async t => {
+  const { page, machine } = await site(t);
+  const workflow = { id: 'wf-1', brief: 'Readiness probe', approved: ['REQ-1: health'], version: 2, time: Date.now() - 60_000 };
+  const evidence = '# Evidence file · Draft: not released\n\nSHA-256 of the JSON form: `abc`\n';
+  const withWorkflow = member => {
+    member.built = 0;
+    member.squad.snapshot = () => ({ runs: [], busyRuns: [], workflow, plan: undefined });
+    member.squad.evidenceFile = () => { member.built++; return { markdown: evidence, json: '{}\n', sha256: 'abc' }; };
+  };
+  const a = await machine('linh');
+  withWorkflow(a);
+  await a.connect(['documents']);
+  const b = await machine('minh');
+  withWorkflow(b);
+  await b.connect(['activity']);
+
+  const state = await page('/api/state');
+  // The web keeps a workflow per member who sent it.
+  const kept = member => state.workflows.find(item => item.id === 'wf-1' && item.m === member.name);
+  const sent = kept(a);
+  assert.deepEqual(sent.docs.map(doc => doc.name).sort(), ['Evidence', 'Report', 'Requirements']);
+  assert.equal((await page(`/api/document?workflow=${encodeURIComponent(sent.key)}&name=Evidence`)).text, evidence);
+  assert.ok(a.built > 0);
+  assert.deepEqual(kept(b).docs, [], 'documents off: no document');
+  assert.equal(b.built, 0, 'documents off: the file is not even built');
 });

@@ -32,6 +32,7 @@ import { skillDescriptionLimit, skillInstructionsLimit, skillNameLimit } from '.
 import { defaultSkills, taskSkillPrefix } from './default-skills';
 import type { TranscriptItem } from './squad-transcript';
 import { highestUse } from './usage-status';
+import { changeFigures } from './value';
 import { stagesOf, workflowStage, workflowBriefLimit, workflowMaxStages, workflowOutputLimit } from './workflow';
 
 const providerId = 'xdevAi.mcp';
@@ -433,12 +434,24 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
         checks.length ? `${failed} of ${checks.length} checks failed. Approve Verify anyway?` : 'No checks ran. Approve Verify anyway?',
         'The workflow records that this stage was approved with failing checks. Release can still ship the branch.', 'Approve with Failing Checks', signal, async () => {
           squad.customizations.requireTool('xdev_sdlc');
-          await squad.approveStage(workflowId, step, result, undefined, { override: true });
+          await squad.approveStage(workflowId, step, result, undefined, { override: true, from: 'mcp' });
           return { approved: true, ...status() };
         });
     }, ['workflowId', 'step']),
     workflowTool('workflow_report', 'Read a Markdown report of the SDLC workflow: stages, requirement traceability, runs, branches, checks, and release commits.', true,
       {}, () => ({ report: squad.workflowReport() })),
+    workflowTool('workflow_metrics', 'Read the measured figures of each change of this window, the newest first: a change is a workflow with its runs, the tasks of one parallel plan, or a run alone, from the runs this machine keeps (at most 10) and the current workflow. Each has requestedAt (the workflow start, else the plan approval: requestedFrom), deliveredAt (the last merge or push after the last commit, null until every run that needs it is merged or pushed), leadMs, workerMs (the longest run’s step time), waitMs (lead time minus worker time: the most it waited for a person, nights included), costUsd (costMissing when a step reports tokens and no cost), tries, steps, check, counted (delivered and its checks passed), and reason (why not counted). It returns no baseline and no saving: those are kept on the operations web.', true,
+      {}, () => {
+        const { runs, workflow } = squad.snapshot();
+        return { changes: changeFigures(runs, workflow), note: 'The baseline and the saving are kept on the operations web, on the page Giá trị.' };
+      }),
+    workflowTool('workflow_evidence', 'Read the evidence file of the SDLC workflow, written from xDev AI’s records: each requirement with its tasks, commits, and check state; each gate (stage approval, plan approval, merge, push, deploy) with who said yes, when, and where; the checks; and what is not covered. Markdown by default, or the same content as JSON with format "json"; the Markdown ends with the SHA-256 of the JSON, which is also returned. Before Release it is a draft.', true, {
+      format: { type: 'string', enum: ['markdown', 'json'], description: 'markdown (default) for a person, json for a tool.' }
+    }, ({ format }) => {
+      if (format !== undefined && format !== 'markdown' && format !== 'json') throw new Error('Give format as markdown or json.');
+      const file = squad.evidenceFile();
+      return { format: format ?? 'markdown', evidence: format === 'json' ? file.json : file.markdown, sha256: file.sha256 };
+    }, []),
     workflowTool('workflow_request_approval', 'Ask a human to approve the saved draft in VS Code. Call only when expressly requested by the user. If declined or cancelled, do not retry.', false,
       stageArgs, async ({ workflowId, step }, signal) => {
         const { workflow, busy } = squad.snapshot();
@@ -452,7 +465,7 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
         if (viaClient()) {
           return defer('workflow_request_approval', { workflowId, step }, `Approve the xDev ${stage.name} stage?`, draft, approve, async confirmed => {
             squad.customizations.requireTool('xdev_sdlc');
-            await squad.approveStage(workflowId as string, step as number, draft, { draft, signal: confirmed });
+            await squad.approveStage(workflowId as string, step as number, draft, { draft, signal: confirmed }, { from: 'mcp' });
             return { approved: true, ...status() };
           });
         }
@@ -464,7 +477,7 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
           signal.throwIfAborted();
           if (choice !== approve) return { approved: false };
           squad.customizations.requireTool('xdev_sdlc');
-          await squad.approveStage(workflowId as string, step as number, draft, { draft, signal });
+          await squad.approveStage(workflowId as string, step as number, draft, { draft, signal }, { from: 'mcp' });
           return { approved: true, ...status() };
         } finally {
           waitingForApproval = false;
@@ -476,7 +489,7 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
     tool('xdev_accounts_list', 'List xDev API profiles and terminal accounts (Claude Code, Codex, Gemini CLI) with tags, note, disabled flag, plan, sign-in state, and quota use. Never returns keys or sign-in data.', true, {}, list),
     tool('xdev_terminals_list', 'List the AI terminals of this workspace that xDev AI keeps track of: account, folder, bypass mode, the Claude Code session id, and whether the terminal is open now. The ones open when VS Code closes open again at the next start (setting xdevAi.restoreTerminals).', true, {},
       async () => ({ terminals: needs(host?.openTerminals)() })),
-    tool('xdev_overview', 'Get one picture of the project in this window, the same as the xDev AI Overview page in VS Code: what waits for the user, each terminal account with its quota and state, the AI terminals, the SDLC workflow stage, the pending plan, every Squad run with its state, where the usage of the runs went (by role, model, and effort, the most expensive first: look here before choosing a model or an effort for a task), the role accounts, MCP, and recent changes. With a shared team board it also lists every member with their workflow stage, runs, and what waits on their machine. Start here to see where things stand; Squad and team details are left out while Squad control is off.', true, {}, async () => {
+    tool('xdev_overview', 'Get one picture of the project in this window, the same as the xDev AI Overview page in VS Code: what waits for the user, each terminal account with its quota and state, the AI terminals, the SDLC workflow stage, the pending plan, every Squad run with its state, where the usage of the runs went (by role, model, and effort, the most expensive first: look here before choosing a model or an effort for a task), the role accounts, MCP, and recent changes. With a shared team board it also lists every member with their workflow stage, runs, and what waits on their machine. On Windows, gitBash says whether the one idle Git Bash process this window keeps running is up, starting, stuck (its last start hit the "add_item" fault), off, or none, and since when. Start here to see where things stand; Squad and team details are left out while Squad control is off.', true, {}, async () => {
       const overview = await needs(host?.overview)();
       if (squadLevel() !== 'off') return { note: sharedTextNote, ...overview };
       const { workflow, plan, roles, runs, usage, library, team, ...rest } = overview;
@@ -588,7 +601,7 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
         ...transcriptView(fresh, last), entries: session.items.length, ...(seen === undefined ? {} : { new: fresh.length })
       };
     }, ['id']),
-    manageTool('settings_set', 'Change one xDev AI setting (xdevAi.*) for this workspace, or for the user when no folder is open. The user is asked to confirm with the old and new value. Settings that decide what MCP clients may do, and paths to executables, cannot be changed here (see lockedForClients in xdev_settings_get). Use only when the user asks.', false, {
+    manageTool('settings_set', 'Change one xDev AI setting (xdevAi.*) for this workspace, or for the user when no folder is open or the setting is one that only user settings hold (xdevAi.gitBashHolder). The user is asked to confirm with the old and new value. Settings that decide what MCP clients may do, and paths to executables, cannot be changed here (see lockedForClients in xdev_settings_get). Use only when the user asks.', false, {
       key: { type: 'string', maxLength: 100, description: 'The full key, such as xdevAi.squad.maxParallelRuns.' },
       value: { description: 'The new value, of the type the setting has. null puts the default back.' }
     }, async ({ key, value }, signal) => {
@@ -759,6 +772,13 @@ ${item.entry}`, item);
       repositories: record.trees?.map(tree => ({
         repo: tree.target, branch: tree.branch, worktree: tree.path, commit: tree.commit, stat: tree.stat, filesChanged: tree.files,
         pushed: Boolean(tree.pushed), merged: Boolean(tree.merged),
+        // xdev_squad_deploy's merge request, the address that opens what it deployed, the last health status, and what GitLab
+        // says of the deploy: its state, when it was merged and went live, its pipeline, and why the state is unknown.
+        deploy: tree.deploy?.from ? {
+          from: tree.deploy.from, to: tree.deploy.to, mergeRequest: tree.deploy.url, open: tree.deploy.open, at: iso(tree.deploy.time),
+          health: tree.deploy.health && { status: tree.deploy.health.status, at: iso(tree.deploy.health.time) },
+          state: tree.deploy.state, mergedAt: iso(tree.deploy.mergedAt), liveAt: iso(tree.deploy.liveAt), pipeline: tree.deploy.pipeline, reason: tree.deploy.reason
+        } : undefined,
         // xdevAi.squad.worktreeSetupCommands run before the first worker; a failed one stops the step.
         setup: tree.setup && {
           done: tree.setup.done,
@@ -942,7 +962,7 @@ ${item.entry}`, item);
         runs: snapshot.runs.map(record => runView(record, true))
       };
     }),
-    squadReadTool('squad_run', 'Read one Squad run: each step’s brief, account, status, result summary, changed files and AI review, the branch and worktree of each repository, the Claude Code session id of each headless step, and the latest messages. Set changes to true for the file diffs.', {
+    squadReadTool('squad_run', 'Read one Squad run: each step’s brief, account, status, result summary, changed files and AI review, the branch and worktree of each repository and its deploy (merge request, the address to open, last health status, and its state from GitLab: waiting, closed, deploying, pipelineFailed, deployed, up, down or unknown), the Claude Code session id of each headless step, and the latest messages. Set changes to true for the file diffs.', {
       ...runArg, changes: { type: 'boolean', description: 'Also return the changed files with their diffs.' }
     }, async ({ runId, changes }) => {
       const record = findRun(runId);
@@ -1078,7 +1098,7 @@ ${item.entry}`, item);
     squadReadTool('squad_mcp_servers', 'List the MCP servers Squad workers are given (xdevAi.squad.mcpServers): the tools and roles each is granted to, where it is defined, and any problem that keeps it from workers, and the servers in the project’s .mcp.json that are not given. Values of arguments, addresses, env, and headers are never returned, only the command name, the host, and the env and header names. There is no tool to add a server, because a server is a program that runs on this machine: the user adds it in VS Code (Squad view, Project tab, MCP). Remove one with xdev_squad_mcp_server_remove.', {}, () => needs(delivery().mcpServers)()),
     squadReadTool('notion_status', 'See whether Notion is connected for shared documents in this window, the documents page, and the automatic publishing settings. Connecting needs the user at VS Code, who types the integration secret there.', {},
       async () => squad.notion ? squad.notion.status() : { connected: false, note: 'Notion is not available in this window.' }),
-    squadReadTool('observe_status', 'See whether this project is sent to the team’s operations web (a shared site that shows every member’s runs, live step logs, cost, and kept documents): the address, the workspace of that site the project is sent into (a team with its own admins, members and a library all of its projects share), what is sent (live log, stage documents, the library of skills, memory and artifacts), and how the last send and the last library sync went. Connecting needs the user at VS Code, who types the machine token there.', {},
+    squadReadTool('observe_status', 'See whether this project is sent to the team’s operations web (a shared site that shows every member’s runs, live step logs, cost, and kept documents): the address, the workspace of that site the project is sent into (a team with its own admins, members and a library all of its projects share), what is sent (live log, stage documents, the library of skills, memory and artifacts), and how the last send and the last library sync went. `approvals` says whether people on that site may say yes to what waits on this computer, and for which kinds (plan, step, stage, merge, push, deploy); only the user turns that on, at VS Code, when connecting. Connecting needs the user at VS Code, who types the machine token there.', {},
       async () => squad.observe ? squad.observe.status() : { connected: false, note: 'The operations web is not available in this window.' }),
     squadReadTool('knowledge_status', 'See the team’s knowledge repository of this window: the git repository of shared documents that Squad’s Lead and every worker may read. Returns the folder, the file to start with, how many documents it lists, its remote, branch and commit, and whether the clone is behind its remote (the remote is asked). It reads no document. The user chooses the repository with “xDev AI: Choose Knowledge Repository” and updates a clone that is behind with “xDev AI: Update Knowledge Repository”.', {},
       async () => squad.knowledge ? squad.knowledge.status() : { chosen: false, reason: 'The knowledge repository is not available in this window.' }),
@@ -1140,7 +1160,8 @@ ${item.entry}`, item);
       approver: { type: 'string', enum: [...approvers] }
     }, async ({ planId, approver }) => {
       const known = new Set(squad.snapshot().runs.map(record => record.id));
-      const started = await squad.approve(planId, undefined, approver ?? squad.snapshot().approver);
+      // The run keeps that its plan was approved through MCP.
+      const started = await squad.approve(planId, undefined, approver ?? squad.snapshot().approver, undefined, { from: 'mcp' });
       const entries = await started.finished;
       const records = squad.snapshot().runs.filter(candidate => !known.has(candidate.id));
       if (!records.length) throw new Error(entries.at(-1)?.text ?? 'The run could not be prepared.');
@@ -1228,7 +1249,7 @@ ${item.entry}`, item);
     }, async ({ runId, target, title }, signal) => deliver('squad_push', { runId, target, title }, await delivery().push(findRun(runId).id, {
       target: typeof target === 'string' && target.trim() ? target : undefined, title: typeof title === 'string' && title.trim() ? title : undefined
     }), signal), ['runId']),
-    squadRunTool('squad_deploy', 'Ask for a deploy of a pushed run: for each repository with a deploy target (xdevAi.squad.deployTargets), opens a GitLab merge request from → to and checks health. Merging that request, which starts the pipeline, stays with people in GitLab. Always asks the user first.', runArg,
+    squadRunTool('squad_deploy', 'Ask for a deploy of a pushed run: for each repository with a deploy target (xdevAi.squad.deployTargets), opens a GitLab merge request from → to and checks health. Merging that request, which starts the pipeline, stays with people in GitLab; this window then follows the request and its pipeline with glab for 2 hours (see xdev_squad_run). Always asks the user first.', runArg,
       async ({ runId }, signal) => deliver('squad_deploy', { runId }, await delivery().deploy(findRun(runId).id), signal), ['runId']),
     squadRunTool('squad_team_answer', 'Answer a teammate\'s request from xdev_squad_team_requests: apply runs it on this machine (approving a plan or a stage, or answering a step), decline tells the teammate no. Always asks the user first; never answer for them.', {
       requestId: { type: 'string', maxLength: 80 },
@@ -1411,7 +1432,7 @@ ${item.entry}`, item);
         return { freedBytes, removedRuns, removedFolders, removedTranscriptFolders: transcriptFolders, keptBranches };
       }, squadStillRuns);
     }, []),
-    squadRunTool('squad_health','Call the health address of each deployed repository of a run (xdevAi.squad.deployTargets) and record the HTTP status.', runArg, async ({ runId }) => {
+    squadRunTool('squad_health','Call the health address of each deployed repository of a run (xdevAi.squad.deployTargets) and record the HTTP status. A deploy whose watch in GitLab had stopped is followed again for 2 hours.', runArg, async ({ runId }) => {
       const results = await needs(delivery().health)(findRun(runId).id);
       return { health: results, run: runView(findRun(runId)) };
     }),
@@ -1573,6 +1594,17 @@ export interface SettingSchema {
   enum?: unknown[];
   minimum?: number;
   maximum?: number;
+  /** Where VS Code reads the setting from, such as "application". */
+  scope?: string;
+}
+
+/**
+ * Where a change of a setting is written: the workspace when a folder is open, else the user's settings. A setting of
+ * application scope, such as xdevAi.gitBashHolder, is read from the user's settings only, and VS Code refuses to
+ * write it to a workspace.
+ */
+export function settingTarget(schema: SettingSchema | undefined, folderOpen: boolean): 'user' | 'workspace' {
+  return folderOpen && schema?.scope !== 'application' ? 'workspace' : 'user';
 }
 
 /**
@@ -1773,7 +1805,8 @@ export function registerXdevMcp(
     setting(key, value) {
       const checked = checkSettingValue(settingSchemas, key, value);
       const config = vscode.workspace.getConfiguration();
-      const target = vscode.workspace.workspaceFolders?.length ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
+      const target = settingTarget(settingSchemas[key], Boolean(vscode.workspace.workspaceFolders?.length)) === 'workspace'
+        ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
       return { from: config.get(key), apply: async () => { await config.update(key, checked, target); } };
     },
     openTerminals: terminals?.openTerminals,

@@ -14,7 +14,7 @@ const claude = index => ({ provider: 'claude', name: `Account ${index}`, configD
  * A Squad whose host answers the check of the setup with `facts(repos)` and the probe of the shell with `stuck()`.
  * `profiles` are the accounts; `seats` the account index of each role (a role of its own by default).
  */
-async function setup({ facts, stuck = () => false, withCheck = true, profiles, seats, options, repositories } = {}) {
+async function setup({ facts, stuck = () => false, withCheck = true, profiles, seats, options, repositories, holder } = {}) {
   const storage = memento();
   const secrets = new Map();
   const accounts = new Accounts({ get: async key => secrets.get(key), store: async (key, value) => secrets.set(key, value) });
@@ -32,6 +32,7 @@ async function setup({ facts, stuck = () => false, withCheck = true, profiles, s
     run: async () => '',
     ...(options ? { options: () => options } : {}),
     ...(repositories ? { repositories: async () => repositories } : {}),
+    ...(holder ? { gitBashHolder: holder } : {}),
     worktrees: {
       async create(folder, id) { created.push(folder); return { repo: folder, path: `${folder}/.wt/${id.slice(0, 8)}`, branch: `xdev/squad/${id.slice(0, 8)}`, base: 'base0' }; },
       async commit() { return { commit: 'c0ffee', stat: '', files: 0 }; }, async remove() {}, async changedFiles() { return []; }, async changes() { return []; }, async discard() {}
@@ -337,6 +338,20 @@ test('the check of the workspace does not probe the shell when no role works on 
   const claudeRoles = await setup();
   await claudeRoles.chat.checkSetup();
   assert.equal(claudeRoles.probes.length, 1);
+});
+
+test('the check has a note while the Git Bash holder of the window is stuck, for the workspace and for a plan, and none in any other state', async () => {
+  let state = 'stuck';
+  const made = await setup({ holder: () => state });
+  assert.deepEqual((await made.chat.checkSetup()).findings.map(finding => [finding.level, finding.code]), [['note', 'git-bash-holder']]);
+  const plan = await submit(made.chat);
+  assert.deepEqual(codes(await made.chat.setupFor(plan.id, 1_000)), ['git-bash-holder']);
+  // A note does not refuse the approval.
+  await (await made.chat.approve(plan.id)).finished;
+  for (state of ['up', 'starting', 'off', 'none']) assert.deepEqual((await made.chat.checkSetup()).findings, [], state);
+  // A host that cannot say, or that throws, gives no note.
+  assert.deepEqual((await (await setup()).chat.checkSetup()).findings, []);
+  assert.deepEqual((await (await setup({ holder: () => { throw new Error('no'); } })).chat.checkSetup()).findings, []);
 });
 
 test('reading the plan starts no check and no probe: xdev_squad_status at read level shows what is in memory', async t => {

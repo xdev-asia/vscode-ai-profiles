@@ -1,6 +1,6 @@
 # Evidence file design (V2)
 
-Status: approved by the reviewer on 2026-12-10 ("do all of it"), with the recommended answer to each open question at its end.
+Status: approved by the reviewer on 2026-12-10 ("do all of it"), with the recommended answer to each open question at its end. Changed after the review: see the last section.
 
 Roadmap line V2. Read from: `origin/main` (479eeab). A statement marked **[Not verified]** was not read in this repository.
 
@@ -91,3 +91,19 @@ Options turned down:
 
 1. **Is the file committed to the repository at Release?** Recommended: no; it is an artifact, and the export command writes it where the team wants it.
 2. **Who is "the person" for a yes in VS Code?** Recommended: `git config user.name`, the name the commits carry. With V4, a yes on the site carries the site's user name.
+
+## Changed after the review (2026-12-10)
+
+Three statements of this design turned out wrong when the code was read. The reviewer approved the change in item 1 on 2026-12-10. Items 2 and 3 record how the code is.
+
+1. **A stage approval names the person and the place, as a gate of a run does.** The design read `StageRecord.by` as `human`, `auto`, or an MCP client. In the code, a stage approved in VS Code or through MCP keeps only `human`, and only the team board gives a name (`team: <name>`). The file would then list almost every release under "What is not covered". `StageRecord` gets two optional fields, with the same meaning and source as for a gate of a run:
+   - `person`: the teammate's `team: <name>` for a yes from the team board; otherwise `git config user.name` of the workspace's first folder, read when the stage is approved.
+   - `from`: `vscode` for the Workflow tab and for the team board (on the computer that records the yes); `mcp` for `xdev_workflow_request_approval`, whether the yes is given in the VS Code dialog or with `xdev_confirm`, and for `xdev_workflow_approve_override`; `web` from V4. Nothing produces `web` yet.
+
+   `by` stays as it is, so the SDLC report does not change. A stage that Squad completes (Plan when its plan is approved, Build when its runs finish) keeps `by: auto`, has neither field, and shows "Squad (automatic)". `xdev_workflow_advance` approves no stage: it drafts one, asks Lead for a plan, or runs the checks. A stage approved before this change has neither field and still says "not recorded".
+
+   git is asked through the same helper as for the gates of a run (`gateBy` in `src/squad-chat.ts`): once per folder for each approval, and for at most 3 seconds. When git fails, has no name, or does not answer in time, the approval goes on, the row says "no name in git", and the stage is listed under "What is not covered".
+
+   Acceptance checks added: a stage approved in the Workflow tab, with failing checks, by a teammate on the team board, through MCP in the VS Code dialog, with `xdev_confirm`, and with the override keeps `person` and `from`; a workflow whose every gate has a person shows them in the Gates table and "Nothing." under "What is not covered"; git that fails or is slow does not hold the approval.
+2. **The name of the MCP client is not known.** The MCP server answers each HTTP request with a new server (`src/mcp-transport.ts`), and a client gives its name only in `initialize`. A tool call therefore does not know its client, and a gate or a stage approved through MCP says "MCP" without a name. `RunGate.client` stays for a server that keeps its sessions.
+3. **The time of a plan gate is when the run is set up, not the click.** `approve` records the gate of the plan after it has made the worktrees, just before the run is saved, so for a run with worktrees the time is some seconds after the yes. The Plan stage completes in the same save; when both have the same millisecond, the Gates table lists the plan's gate first.

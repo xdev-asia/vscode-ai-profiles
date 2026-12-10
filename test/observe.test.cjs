@@ -118,6 +118,36 @@ test('failed checks leave the machine as a count, never as the text of a command
   assert.ok(!JSON.stringify(payload).includes('hunter2'));
 });
 
+test('a run that was merged or pushed after it finished carries when it was delivered, its plan, the run it went into, and its cost', () => {
+  const base = { prompt: 'P', time: now - 9_000_000, finished: now - 60_000, status: 'done', sessions: [], costUsd: 0.75, steps: [{ role: 'Implement', status: 'done', costUsd: 0.5 }] };
+  const tree = (extra = {}) => ({ target: '.', branch: 'b', commit: 'c', ...extra });
+  const runs = [
+    { ...base, id: 'pushed', batch: 'plan-1', combinedInto: 'whole', costUsd: 1.23456, trees: [tree({ pushed: { url: 'https://git.example.com/mr/7', time: now - 30_000 } })] },
+    { ...base, id: 'merged', trees: [tree({ merged: now - 20_000 })] },
+    { ...base, id: 'two', trees: [tree({ merged: now - 50_000 }), tree({ target: 'api', pushed: { time: now - 10_000 } })] },
+    { ...base, id: 'half', trees: [tree({ merged: now - 50_000 }), tree({ target: 'api' })] },
+    { ...base, id: 'active', status: 'active', trees: [tree({ pushed: { time: now - 30_000 } })] },
+    { ...base, id: 'text' },
+    { ...base, id: 'again', finished: now - 10_000, trees: [tree({ pushed: { time: now - 30_000 } })] },
+    { ...base, id: 'released', finished: now - 10_000, trees: [tree({ merged: now - 30_000 })] },
+    { ...base, id: 'open', trees: [tree()] }
+  ];
+  const sent = Object.fromEntries(observePayload(source({ runs })).runs.map(run => [run.id, run]));
+  const at = time => new Date(time).toISOString();
+  assert.deepEqual([sent.pushed.deliveredAt, sent.pushed.batch, sent.pushed.combinedInto, sent.pushed.costUsd], [at(now - 30_000), 'plan-1', 'whole', 1.2346]);
+  assert.equal(sent.merged.deliveredAt, at(now - 20_000), 'a local merge delivers too');
+  assert.equal(sent.two.deliveredAt, at(now - 10_000), 'with several repositories, the last one that was merged or pushed');
+  assert.equal(sent.merged.costUsd, 0.75, 'the cost of the run as the machine counts it, with the reviews of an AI approver');
+  for (const id of ['merged', 'open']) assert.ok(!('batch' in sent[id]) && !('combinedInto' in sent[id]), `${id} is a run alone`);
+  for (const [id, why] of [['half', 'one repository is not delivered'], ['active', 'an active run'], ['text', 'a run without a worktree'],
+    ['again', 'a run that finished again after its push'], ['released', 'a run that was committed to after its merge'], ['open', 'a run that was neither merged nor pushed']]) {
+    assert.ok(!('deliveredAt' in sent[id]), why);
+  }
+  // Only two ids, one time and one number are added.
+  const { deliveredAt, batch, combinedInto, costUsd, ...rest } = sent.pushed;
+  assert.deepEqual(Object.keys(rest).sort(), Object.keys(sent.open).filter(key => key !== 'costUsd').sort());
+});
+
 test('the payload carries runs, steps, the workflow, quotas, and audit actions, and nothing a worker was told', () => {
   const payload = observePayload(source());
   assert.equal(payload.v, 1);
@@ -146,11 +176,56 @@ test('the payload carries runs, steps, the workflow, quotas, and audit actions, 
   for (const secret of ['secret brief', 'private text', 'jane.doe', 'abcdef0123456789', 'abc123']) assert.ok(!text.includes(secret), secret);
 });
 
+test('a run with a deploy sends what it deployed and where to open it, never the health address, and a run without one sends none', () => {
+  const deployTime = now - 300_000, healthTime = now - 60_000;
+  const tree = (target, deploy) => ({ target, repo: `/w/${target}`, path: `/t/${target}`, branch: 'xdev/squad/d1', base: 'b', commit: 'c', ...(deploy ? { deploy } : {}) });
+  const health = { url: 'https://10.0.0.7/internal/healthz?token=hunter2', status: 200, time: healthTime };
+  const base = { prompt: 'Deploy it', time: now - 900_000, finished: now - 600_000, status: 'done', steps: [{ role: 'Implement', status: 'done', tests: 'ok' }] };
+  const mergedAt = now - 240_000, liveAt = now - 120_000, pipeline = 'https://gitlab.example.com/shop/api/-/pipelines/9';
+  const payload = observePayload(source({ runs: [
+    { ...base, id: 'd1', trees: [
+      tree('services/api', {
+        from: 'dev', to: 'build-dev', url: 'https://gitlab.example.com/shop/api/-/merge_requests/4', open: 'https://shop.dev.example.com', time: deployTime, health,
+        state: 'up', mergedAt, liveAt, pipeline: { status: 'success', url: pipeline }, reason: 'glab was not found at /home/jane.doe/bin/glab'
+      }),
+      tree('.', { from: 'main', time: deployTime, state: 'deploying', mergedAt, pipeline: { status: 'running', url: 'javascript:alert(1)' } }),
+      // A health check on a repository that was not deployed records no branch: it is no deploy.
+      tree('docs', { from: '', time: now, health: { ...health, status: 503 } }),
+      tree('web')
+    ] },
+    { ...base, id: 'd2', trees: [tree('services/api')] },
+    { ...base, id: 'd3' },
+    // A record kept by hand, or by an older version, with an address that is not one a person may open.
+    { ...base, id: 'd4', trees: [tree('services/api', { from: 'dev', open: 'https://deploy:hunter2@shop.dev.example.com', time: deployTime })] }
+  ] }));
+  assert.deepEqual(payload.runs[0].deploys, [
+    {
+      repo: 'services/api', from: 'dev', to: 'build-dev', mergeRequest: 'https://gitlab.example.com/shop/api/-/merge_requests/4', open: 'https://shop.dev.example.com',
+      time: new Date(deployTime).toISOString(), health: { status: 200, time: new Date(healthTime).toISOString() },
+      state: 'up', mergedAt: new Date(mergedAt).toISOString(), liveAt: new Date(liveAt).toISOString(), pipeline: { status: 'success', url: pipeline }
+    },
+    { repo: 'shop', from: 'main', time: new Date(deployTime).toISOString(), state: 'deploying', mergedAt: new Date(mergedAt).toISOString(), pipeline: { status: 'running' } }
+  ], 'the first folder is named by the project; a pipeline link that is not http is left out, and so is why a state is unknown');
+  assert.ok(!('deploys' in payload.runs[1]), 'a run without a deploy sends none');
+  assert.ok(!('deploys' in payload.runs[2]));
+  assert.deepEqual(payload.runs[3].deploys, [{ repo: 'services/api', from: 'dev', time: new Date(deployTime).toISOString() }]);
+  const text = JSON.stringify(payload);
+  for (const secret of ['10.0.0.7', 'healthz', 'hunter2', 'jane.doe', 'javascript']) assert.ok(!text.includes(secret), secret);
+  // The field is new and optional: the payload keeps its version, so a server from before this change reads the rest.
+  assert.equal(payload.v, 1);
+});
+
 test('the live log and stage documents go only when given, with secrets hidden in log lines', () => {
   const workflow = source().workflow;
   const documents = observeDocuments(workflow, '# Report');
   assert.deepEqual(documents.map(item => item.name), [...observePayload(source()).workflow.stages.slice(0, 2), 'Report']);
   assert.deepEqual(observeDocuments(undefined, 'x'), []);
+  // The evidence file goes beside the report, as the document Evidence, and only when it is given.
+  const withEvidence = observeDocuments(workflow, '# Report', '# Evidence file');
+  assert.deepEqual(withEvidence.map(item => item.name), [...documents.map(item => item.name), 'Evidence']);
+  assert.deepEqual(withEvidence.at(-1), { workflow: 'w1', name: 'Evidence', text: '# Evidence file' });
+  assert.deepEqual(observeDocuments(workflow, undefined, ' ').map(item => item.name), documents.slice(0, 2).map(item => item.name));
+  assert.deepEqual(observeDocuments(undefined, 'x', 'y'), []);
   const payload = observePayload(source({
     documents,
     live: [{ run: 'r1', step: 0, role: 'Implement', since: now - 5000, counts: { reads: 1, edits: 0, commands: 1, problems: 0 }, items: [
@@ -222,11 +297,102 @@ test('the sender skips an unchanged picture, sends only new log lines and docume
 test('the consent text says what goes and what never goes', () => {
   const plain = observeConsent({ activity: false, documents: false, library: false });
   assert.match(plain, /Never sent: API keys, sign-in data, source code, diffs, prompts, or chat text/);
+  assert.match(plain, /when it was merged or pushed after its last commit, the id of its parallel plan and of the run it was merged into, and its whole cost/, 'the fields of the value page are named');
   assert.doesNotMatch(plain, /live log|Squad memory/);
+  assert.match(plain, /the address of a deployed result, what GitLab says of the deploy with the link of its pipeline, and the status of its last health check, not the health address/);
   const all = observeConsent({ activity: true, documents: true, library: true });
   assert.match(all, /live log of working steps/);
   assert.match(all, /SDLC report/);
+  assert.match(all, /evidence file/);
+  assert.doesNotMatch(plain, /evidence file/);
   assert.match(all, /your agents receive those skills and notes as instructions/);
+});
+
+test('the consent text names approvals from the web, what they allow, and what the site then gets', () => {
+  const off = observeConsent({ activity: false, documents: false, library: false });
+  assert.doesNotMatch(off, /approve/i);
+  const on = observeConsent({ activity: false, documents: false, library: false, approvals: true, approvalKinds: ['plan', 'step', 'stage'] });
+  assert.ok(on.includes('People who may approve on that site can then start work on this computer, and, for the kinds you add, merge, push with your git sign-in, and ask for a deploy. So can someone who takes over that site.'));
+  assert.match(on, /plan, step, stage/);
+  assert.match(on, /not its brief/);
+  assert.match(on, /draft of a stage/);
+  assert.match(on, /VS Code or in the Lead session/);
+});
+
+/** A Squad picture with one of each thing a person can say yes to. */
+function approvable(extra = {}) {
+  const trees = [{ target: '.', repo: '/r', path: '/w', base: 'b0', branch: 'xdev/squad/r2', commit: 'c2', files: 3 }];
+  return {
+    kinds: ['plan', 'step', 'stage', 'merge', 'push', 'deploy'],
+    runs: [
+      { id: 'r1', prompt: 'Add /healthz', time: now - 9_000, status: 'active', steps: [
+        { role: 'Implement', status: 'done', brief: 'secret brief one' }, { role: 'Review', status: 'pending', brief: 'Review the change. Read secret brief two', model: 'sonnet', accountId: 'a2' }
+      ] },
+      { id: 'r2', prompt: 'Ship the probe', time: now - 9_000, finished: now - 1000, status: 'done', steps: [{ role: 'Implement', status: 'done', tests: '' }], trees },
+      { id: 'r3', prompt: 'Pushed', time: now - 9_000, finished: now - 1000, status: 'done', steps: [{ role: 'Implement', status: 'done', tests: '' }],
+        trees: [{ ...trees[0], branch: 'xdev/squad/r3', merged: now - 500, pushed: { remote: 'origin', target: 'main', mergeRequest: true, time: now - 400 } }] }
+    ],
+    busyRuns: [], currentStep: run => run.steps.findIndex(step => step.status !== 'done' && step.status !== 'skipped'),
+    workflow: { id: 'w1', brief: 'Readiness', approved: ['REQ-1: health'], version: 2, draft: 'Design: add a probe. token=abc123' },
+    plan: { id: 'p1', jobs: [
+      { role: 'Implement', brief: 'Add the health endpoint. Then secret brief three with token=abc123', repo: '.', model: 'opus', accountId: 'a1', profile: 'Max' },
+      { role: 'Review', brief: 'Review the change\nsecret brief four', model: 'sonnet', accountId: 'a2' }
+    ], preflight: [{ level: 'warn', code: 'no-verify', text: 'No verify command ran in api.' }] },
+    approver: 'human', pushes: { r2: { target: 'main', title: 'Ship the probe' } }, deploys: { r3: [{ repo: '.', from: 'main', to: 'production' }] },
+    ...extra
+  };
+}
+
+test('offers name what a person may say yes to on the web, sealed by what the yes depends on, and never carry a brief', () => {
+  const { observeOffers, offerSubject } = require('../dist/observe.js');
+  const offers = observeOffers(approvable());
+  assert.deepEqual(offers.map(offer => [offer.kind, offerSubject(offer)]), [['plan', 'p1'], ['stage', 'w1'], ['step', 'r1'], ['merge', 'r2'], ['push', 'r2'], ['deploy', 'r3']]);
+  for (const offer of offers) {
+    assert.match(offer.id, /^[0-9a-f]{16}$/);
+    assert.match(offer.seal, /^[0-9a-f]{64}$/);
+  }
+  const [plan, stage, step, merge, push, deploy] = offers;
+  assert.deepEqual(plan.shown.tasks, [{ role: 'Implement', title: 'Add the health endpoint', repo: '.', model: 'opus' }, { role: 'Review', title: 'Review the change', model: 'sonnet' }]);
+  assert.deepEqual(plan.shown.findings, [{ level: 'warn', text: 'No verify command ran in api.' }]);
+  assert.equal(plan.shown.approver, 'human');
+  assert.deepEqual(stage.shown.stage, { name: 'Design', index: 1, draft: 'Design: add a probe. token=***' });
+  assert.deepEqual(step.shown.step, { role: 'Review', title: 'Review the change', index: 1, count: 2, model: 'sonnet' });
+  assert.equal(merge.check.state, 'unchecked', 'a run that nothing checked says so');
+  assert.deepEqual(merge.shown.trees, [{ repo: '.', branch: 'xdev/squad/r2', files: 3 }]);
+  assert.equal(push.shown.target, 'main');
+  assert.equal(push.shown.title, 'Ship the probe');
+  assert.deepEqual(deploy.shown.deploys, [{ repo: '.', from: 'main', to: 'production' }]);
+  const text = JSON.stringify(offers);
+  for (const secret of ['secret brief', 'abc123']) assert.ok(!text.includes(secret), secret);
+
+  // The same state is the same offer; what the yes depends on changes its seal, and so its id.
+  assert.deepEqual(observeOffers(approvable()), offers);
+  const replaced = approvable();
+  replaced.plan.jobs[1].brief = 'Review the change\nand the tests';
+  const again = observeOffers(replaced)[0];
+  assert.notEqual(again.seal, plan.seal);
+  assert.notEqual(again.id, plan.id);
+  const edited = approvable({ workflow: { ...approvable().workflow, draft: 'Design: another probe.' } });
+  assert.notEqual(observeOffers(edited)[1].seal, stage.seal);
+
+  // Only the kinds this computer allows; a working run waits for no one; a run that is pushed is not offered for a push.
+  assert.deepEqual(observeOffers(approvable({ kinds: ['plan'] })).map(offer => offer.kind), ['plan']);
+  assert.deepEqual(observeOffers(approvable({ kinds: [] })), []);
+  assert.ok(!observeOffers(approvable({ busyRuns: ['r1'] })).some(offer => offer.kind === 'step'));
+  assert.ok(!observeOffers(approvable({ pushes: {} })).some(offer => offer.kind === 'push'), 'no push without the target the Squad view proposes');
+  assert.ok(!observeOffers(approvable()).some(offer => offer.kind === 'push' && offer.run === 'r3'));
+});
+
+test('the payload carries offers and the answers to decisions only when there are some', () => {
+  const { observeOffers } = require('../dist/observe.js');
+  const offers = observeOffers(approvable());
+  const decided = [{ id: 'd'.repeat(16), ok: false, message: 'The chat is busy.' }];
+  const payload = observePayload(source({ offers, decided }));
+  assert.deepEqual(payload.offers, offers);
+  assert.deepEqual(payload.decided, decided);
+  const plain = observePayload(source());
+  assert.equal(plain.offers, undefined);
+  assert.equal(plain.decided, undefined);
 });
 
 test('one item syncs by what changed since both sides agreed', () => {

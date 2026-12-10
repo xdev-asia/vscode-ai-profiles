@@ -15,6 +15,7 @@ import { registerXdevMcp } from './mcp';
 import { registerObserve } from './observe-command';
 import { registerOverview } from './overview-command';
 import { AuditLog } from './audit';
+import { GitBashHolder } from './git-bash-holder';
 import { chat, normalizeBaseUrl, providers, type ChatMessage, type ChatOptions, type Provider } from './core';
 
 export interface XDevAI {
@@ -170,13 +171,29 @@ async function removeAccount(accounts: Accounts, account: Account, fromMcp = fal
 }
 
 export function activate(context: vscode.ExtensionContext): XDevAI {
+  // Before anything here starts Git Bash (an AI terminal's status line, the team sync, a worker): the holder's own
+  // start must not run beside the starts that can break the table. Its state says why when nothing is started.
+  const gitBash = new GitBashHolder({
+    trusted: () => vscode.workspace.isTrusted,
+    // Of application scope: read from the user's settings, never from a workspace file.
+    enabled: () => vscode.workspace.getConfiguration('xdevAi').get<boolean>('gitBashHolder', true)
+  });
+  gitBash.start();
+  context.subscriptions.push(
+    vscode.workspace.onDidGrantWorkspaceTrust(() => gitBash.start()),
+    vscode.workspace.onDidChangeConfiguration(event => {
+      if (event.affectsConfiguration('xdevAi.gitBashHolder')) gitBash.start();
+    }),
+    // Closes the holder's standard input, so its bash ends by itself. It is never ended from here.
+    { dispose: () => gitBash.stop() }
+  );
   const accounts = new Accounts(context.secrets);
   const panel = new ChatPanel(context.extensionUri, accounts);
   const profiles = new TerminalProfiles(context.globalStorageUri.fsPath);
   const auditOutput = vscode.window.createOutputChannel('xDev AI Audit');
   const audit = new AuditLog(join(context.globalStorageUri.fsPath, 'audit', 'audit.jsonl'), auditOutput);
   const terminals = registerAiTerminals(context, profiles, audit);
-  const squad = registerSquad(context, accounts, profiles, terminals.onDidChange, terminals.usage, audit);
+  const squad = registerSquad(context, accounts, profiles, terminals.onDidChange, terminals.usage, audit, gitBash);
   registerRemoteReview(context, profiles, terminals, audit);
   registerSpecKit(context, squad, audit);
   registerNotion(context, squad, audit);
@@ -241,7 +258,7 @@ export function activate(context: vscode.ExtensionContext): XDevAI {
     })
   );
 
-  const overview = registerOverview(context, squad, accounts, profiles, terminals, audit);
+  const overview = registerOverview(context, squad, accounts, profiles, terminals, audit, gitBash);
   registerKnowledge(context, squad, audit);
   registerObserve(context, squad, audit, () => overview.data(), workspaceKnowledge);
   registerXdevMcp(context, squad, accounts, profiles, {

@@ -61,14 +61,14 @@ async function site(t) {
     artifacts: { upsert: [{ name: 'Design doc', kind: 'html', description: `About ${hostile}`, content: hostile }] }
   })).status, 200);
 
-  /** One browser window on the site. Scripts run as in a browser; requests go to the real server with the window's cookie. */
-  const open = async (query = '') => {
+  /** One browser window on the site. Scripts run as in a browser; requests go to the real server with the window's cookie. `setup` adds what a phone's browser has. */
+  const open = async (query = '', setup) => {
     const problems = [];
     const virtualConsole = new VirtualConsole();
     virtualConsole.on('jsdomError', error => problems.push(error.detail?.stack ?? error.message));
     virtualConsole.on('error', (...args) => problems.push(args.join(' ')));
     let jar = '';
-    const dom = new JSDOM(readFileSync(join(publicDir, 'index.html'), 'utf8').replace('<script src="/app.js"></script>', ''), {
+    const dom = new JSDOM(readFileSync(join(publicDir, 'index.html'), 'utf8').replace('<script src="/qr.js"></script>', '').replace('<script src="/app.js"></script>', ''), {
       url: `${base}/${query}`, runScripts: 'outside-only', pretendToBeVisual: true, virtualConsole,
       beforeParse(window) {
         // jsdom lays nothing out, so it has nowhere to scroll to.
@@ -78,9 +78,12 @@ async function site(t) {
           jar = response.headers.get('set-cookie')?.split(';')[0] ?? jar;
           return response;
         };
+        setup?.(window);
       }
     });
     windows.push(dom.window);
+    // In the order of the page's own script tags: the QR encoder, then the page.
+    dom.window.eval(readFileSync(join(publicDir, 'qr.js'), 'utf8'));
     dom.window.eval(readFileSync(join(publicDir, 'app.js'), 'utf8'));
     const { document } = dom.window;
     const until = async (check, what) => {
@@ -127,7 +130,7 @@ test('the page shows every view, and text a machine sent is never read as markup
   assert.equal(page.document.getElementById('title').textContent, 'Điều hành');
   assert.match(page.document.getElementById('who-name').textContent, /^Admin <img/, 'the name is shown as it was typed');
   const labels = [...page.document.querySelectorAll('#nav button')].map(item => item.firstChild.textContent);
-  assert.deepEqual(labels, ['Điều hành', 'Giám sát', 'Run', 'Chi phí', 'Thư viện', 'Lưu trữ', 'Audit', 'Quản trị']);
+  assert.deepEqual(labels, ['Điều hành', 'Giám sát', 'Run', 'Chi phí', 'Giá trị', 'Thư viện', 'Lưu trữ', 'Audit', 'Quản trị']);
   assert.match(page.text(), /2 run đang mở/);
   assert.match(page.text(), /Which\? <img/);
 
@@ -135,6 +138,7 @@ test('the page shows every view, and text a machine sent is never read as markup
   for (const label of labels) {
     await page.go(label);
     if (label === 'Thư viện') await page.until(() => /Skill <img/.test(page.text()), 'the library');
+    if (label === 'Giá trị') await page.until(() => /Cách tính/.test(page.text()), 'the value page');
     if (label === 'Quản trị') await page.until(() => /PC <i>1<\/i>/.test(page.text()), 'the admin lists');
     seen[label] = page.text();
     assert.ok(seen[label].length > 40, `${label} is empty`);
@@ -149,6 +153,7 @@ test('the page shows every view, and text a machine sent is never read as markup
   assert.match(seen['Điều hành'], /Acc <img[^·]*· max · Admin <img[^·]*· 1\.0K token/, 'the quota of an account names its tokens');
   assert.match(seen['Thư viện'], /Note <img/);
   assert.match(seen['Thư viện'], /Design doc/);
+  assert.match(seen['Giá trị'], /Flow <img/, 'a change is named by its workflow, as text');
   assert.match(seen['Lưu trữ'], /Flow <img/);
   assert.match(seen.Audit, /squad_run_step/);
   assert.match(seen['Quản trị'], /guest/);
@@ -175,6 +180,177 @@ test('the page shows every view, and text a machine sent is never read as markup
   // Signing out goes back to the form and forgets what was shown.
   page.document.getElementById('logout').click();
   await page.until(() => !page.document.getElementById('login').hidden && page.document.getElementById('app').hidden, 'signing out');
+});
+
+test('the owner of a machine approves on the page what it offers, read as text; a merge of an unchecked run says so; a viewer sees no button', { timeout: 60_000 }, async t => {
+  const { open, send } = await site(t);
+  const now = Date.now();
+  const offers = [
+    { id: '1'.repeat(16), kind: 'plan', plan: 'plan-1', title: `Plan ${hostile}`, seal: '1'.repeat(64), shown: {
+      tasks: [{ role: 'Implement', title: `Task ${hostile}`, repo: '.', model: 'opus' }], findings: [{ level: 'warn', text: `Warn ${hostile}` }], approver: 'human' } },
+    { id: '2'.repeat(16), kind: 'stage', workflow: 'wf-1', title: `Flow ${hostile}`, seal: '2'.repeat(64), shown: { stage: { name: 'Plan', index: 2, draft: `# Draft ${hostile}` } } },
+    { id: '3'.repeat(16), kind: 'merge', run: 'run-1', title: `Working ${hostile}`, seal: '3'.repeat(64), check: { state: 'unchecked', reasons: [`No verify ${hostile}`] },
+      shown: { trees: [{ repo: '.', branch: `b${hostile}`, files: 2 }] } }
+  ];
+  assert.equal((await send('/api/ingest', {
+    v: 1, extension: '0.39.0', project, planTasks: 1, offers,
+    runs: [{ id: 'run-1', title: `Working ${hostile}`, status: 'active', state: 'waiting', step: 0, startedAt: new Date(now - 600_000).toISOString(), steps: [{ role: 'Implement', status: 'pending' }] }]
+  })).status, 200);
+
+  const page = await open();
+  await page.signIn('admin');
+  const { document } = page, drawer = document.getElementById('drawer');
+  await page.until(() => document.querySelectorAll('#offers .decide').length === 3, 'the buttons of the offers');
+  assert.match(page.text(), /Chờ bạn duyệt · 3/);
+  assert.match(page.text(), /Duyệt plan: Plan <img/);
+  assert.deepEqual([...document.querySelectorAll('#offers .decide')].map(button => button.textContent), ['Duyệt', 'Duyệt', 'Merge']);
+
+  // A plan: its tasks and the findings of the check of the setup, as text; one press says yes.
+  document.querySelector(`#offers .decide[data-offer="${'1'.repeat(16)}"]`).click();
+  await page.until(() => !drawer.hidden && document.getElementById('offer-yes'), 'the plan to approve');
+  assert.match(drawer.textContent, /Task <img/);
+  assert.match(drawer.textContent, /Lưu ý: Warn <img/);
+  assert.match(drawer.textContent, /Brief đầy đủ/);
+  assert.equal(document.getElementById('offer-password'), null, 'a plan needs no password');
+  document.getElementById('offer-yes').click();
+  await page.until(() => /Chờ máy nhận/.test(document.getElementById('offer-state').textContent), 'the decision waiting for the machine');
+  assert.equal(document.getElementById('offer-yes'), null, 'a yes is sent once');
+
+  // A stage: its draft, as text.
+  page.document.querySelector('#drawer header .btn').click();
+  await page.until(() => document.querySelectorAll('#offers .decide').length === 2, 'the plan offer is decided');
+  document.querySelector(`#offers .decide[data-offer="${'2'.repeat(16)}"]`).click();
+  await page.until(() => !drawer.hidden && /# Draft <img/.test(drawer.textContent), 'the stage draft');
+  page.document.querySelector('#drawer header .btn').click();
+
+  // A merge of a run that nothing checked: the warning of VS Code, a button to go ahead, and the password when the server asks for it again.
+  document.querySelector(`#offers .decide[data-offer="${'3'.repeat(16)}"]`).click();
+  await page.until(() => !drawer.hidden && document.getElementById('offer-unchecked'), 'the warning of an unchecked run');
+  assert.match(document.getElementById('offer-unchecked').textContent, /Run này chưa được kiểm tra\.No verify <img/);
+  assert.equal(document.getElementById('offer-yes').textContent, 'Vẫn merge');
+  assert.ok(document.getElementById('offer-password'), 'a merge has a password field');
+  const real = page.window.fetch;
+  const bodies = [];
+  page.window.fetch = async (path, init = {}) => {
+    if (String(path).startsWith('/api/decide')) {
+      bodies.push(JSON.parse(init.body));
+      if (!bodies.at(-1).password) return { status: 401, ok: false, text: async () => JSON.stringify({ error: 'Nhập lại mật khẩu để duyệt việc này.', again: true }) };
+    }
+    return real(path, init);
+  };
+  document.getElementById('offer-yes').click();
+  await page.until(() => /Nhập lại mật khẩu/.test(drawer.textContent), 'the password asked again');
+  assert.equal(document.getElementById('app').hidden, false, 'asking for the password again does not sign out');
+  document.getElementById('offer-password').value = password;
+  document.getElementById('offer-yes').click();
+  await page.until(() => /Chờ máy nhận/.test(document.getElementById('offer-state').textContent), 'the merge waiting for the machine');
+  assert.deepEqual(bodies.map(body => [body.offer, body.unchecked, Boolean(body.password)]), [['3'.repeat(16), true, false], ['3'.repeat(16), true, true]]);
+  page.window.fetch = real;
+
+  // The audit view of an admin records both decisions, and from which address.
+  await page.go('Audit');
+  await page.until(() => /Quyết định trên web · 2/.test(page.text()), 'the record of decisions');
+  assert.match(page.text(), /Merge run · khi chưa kiểm/);
+  assert.match(page.text(), /127\.0\.0\.1/);
+  for (const selector of ['img', 'script:not([src])', 'i']) {
+    assert.deepEqual([...document.querySelectorAll(`#main ${selector}, #drawer ${selector}`)].filter(node => /pwned/.test(node.outerHTML)).map(node => node.outerHTML), [], selector);
+  }
+  assert.equal(page.window.pwned, undefined);
+  assert.deepEqual(page.problems, []);
+
+  // A viewer sees no button and no record.
+  const guest = await open();
+  await guest.signIn('guest');
+  await guest.until(() => /run đang mở/.test(guest.text()), 'the overview');
+  assert.equal(guest.document.querySelectorAll('.decide').length, 0);
+  assert.doesNotMatch(guest.text(), /Chờ bạn duyệt/);
+});
+
+/** What a phone's browser has for notifications: it counts the times the page asks for permission. */
+function phone(state) {
+  return window => {
+    window.Notification = { permission: 'default', requestPermission: async () => { state.asked++; window.Notification.permission = 'granted'; return 'granted'; } };
+    window.PushManager = function PushManager() {};
+    const endpoint = 'https://fcm.googleapis.com/fcm/send/phone-1';
+    const registration = { pushManager: {
+      getSubscription: async () => state.current,
+      subscribe: async options => {
+        state.options = options;
+        state.current = { endpoint, toJSON: () => ({ endpoint, expirationTime: null, keys: { p256dh: 'B'.repeat(87), auth: 'A'.repeat(22) } }), unsubscribe: async () => { state.current = null; return true; } };
+        return state.current;
+      }
+    } };
+    Object.defineProperty(window.navigator, 'serviceWorker', { configurable: true, value: { register: async path => { state.registered = path; return registration; }, ready: Promise.resolve(registration), addEventListener: () => {} } });
+  };
+}
+
+test('a link from a notification opens its run or workflow and leaves the address; the menu asks to notify only on a tap', { timeout: 60_000 }, async t => {
+  const { open } = await site(t);
+  const state = { asked: 0, current: null };
+  const page = await open('?open=run/run-2', phone(state));
+  await page.signIn('admin');
+  const { document } = page, drawer = document.getElementById('drawer');
+  await page.until(() => !drawer.hidden && /^Asks/.test(drawer.querySelector('h2')?.textContent ?? ''), 'the run the link names');
+  assert.equal(page.window.location.search, '', 'the link leaves the address bar');
+  assert.equal(state.registered, '/sw.js');
+  assert.equal(state.asked, 0, 'loading the page asks nothing');
+
+  document.getElementById('notify').click();
+  await page.until(() => document.getElementById('push-on'), 'the menu');
+  assert.equal(state.asked, 0, 'opening the menu asks nothing');
+  assert.equal(document.querySelectorAll('#push-kinds input[type=checkbox]:checked').length, 8);
+  assert.equal(document.getElementById('install'), null, 'no install button until the browser offers one');
+  document.getElementById('push-on').click();
+  await page.until(() => document.getElementById('push-off'), 'notifications turned on');
+  assert.equal(state.asked, 1);
+  assert.equal(state.options.userVisibleOnly, true);
+  assert.equal(state.options.applicationServerKey.length, 65, 'the server key as bytes');
+  const key = async () => (await (await page.window.fetch('/api/push/key')).json());
+  assert.equal((await key()).devices, 1);
+  const merge = [...document.querySelectorAll('#push-kinds input')].find(input => input.value === 'merge');
+  merge.click();
+  await page.until(() => document.getElementById('push-msg')?.textContent === 'Đã lưu.', 'the kinds saved');
+  assert.deepEqual((await key()).kinds, ['plan', 'stage', 'question', 'step', 'failed', 'push', 'deploy']);
+  document.getElementById('push-off').click();
+  await page.until(() => document.getElementById('push-on'), 'notifications turned off');
+  assert.equal((await key()).devices, 0);
+  assert.equal(state.asked, 1);
+
+  // The browser offers to install: the menu has the button, and it asks the browser.
+  let prompted = 0;
+  page.window.dispatchEvent(Object.assign(new page.window.Event('beforeinstallprompt', { cancelable: true }), { prompt: async () => { prompted++; }, userChoice: Promise.resolve({ outcome: 'accepted' }) }));
+  document.getElementById('notify').click();
+  await page.until(() => document.getElementById('install'), 'the install button');
+  assert.equal(document.getElementById('install').textContent, 'Cài ứng dụng');
+  document.getElementById('install').click();
+  await page.until(() => prompted === 1, 'the browser asked to install');
+
+  // A workflow opens with its title as text; an id that is not there says so.
+  const flow = await open('?open=flow/wf-1');
+  await flow.signIn('admin');
+  await flow.until(() => /^Flow <img/.test(flow.document.querySelector('#drawer h2')?.textContent ?? ''), 'the workflow the link names');
+  const lost = await open('?open=run/nope');
+  await lost.signIn('admin');
+  await lost.until(() => /Không còn việc này, hoặc bạn không được xem\./.test(lost.document.getElementById('drawer').textContent), 'the item that is not there');
+  assert.equal(lost.window.location.search, '');
+  for (const opened of [page, flow, lost]) {
+    assert.equal(opened.window.pwned, undefined);
+    assert.deepEqual(opened.problems, []);
+  }
+});
+
+test('on an iPhone that has not added the app, the menu says once how to add it', { timeout: 60_000 }, async t => {
+  const { open } = await site(t);
+  const page = await open('', window => Object.defineProperty(window.navigator, 'userAgent', { configurable: true, value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1' }));
+  await page.signIn('admin');
+  const drawer = page.document.getElementById('drawer');
+  page.document.getElementById('notify').click();
+  await page.until(() => !drawer.hidden && /Chia sẻ → Thêm vào MH chính/.test(drawer.textContent), 'the hint');
+  assert.equal(page.document.getElementById('push-on'), null, 'Safari outside the home screen cannot notify');
+  page.document.querySelector('#drawer header .btn').click();
+  page.document.getElementById('notify').click();
+  await page.until(() => !drawer.hidden && /Thông báo/.test(drawer.textContent), 'the menu again');
+  assert.doesNotMatch(drawer.textContent, /Chia sẻ → Thêm vào MH chính/);
 });
 
 test('a machine that asks to connect is allowed by its code on the page, and a viewer cannot allow one', { timeout: 60_000 }, async t => {
@@ -504,4 +680,202 @@ test('a run shows its check state in words with its reasons as text, and a run w
   assert.match((await show('Passed one')).textContent, /^Đạt/);
   assert.equal(await show('Old extension'), undefined, 'a run without a check has no row');
   assert.deepEqual(page.problems, []);
+});
+
+test('the value page shows what each change took as text, a saving once a project has a baseline, and only an admin or a lead sets it', { timeout: 60_000 }, async t => {
+  const { open, send } = await site(t);
+  const now = Date.now(), hour = 3_600_000, ago = hours => new Date(now - hours * hour).toISOString();
+  const run = (id, title, extra) => ({
+    id, title, status: 'done', state: 'done', step: 0, startedAt: ago(5), finishedAt: ago(4), branch: `xdev/squad/${id}`,
+    steps: [{ role: 'Implement', model: 'opus', effort: 'high', status: 'done', attempts: 1, costUsd: 1, tokens: 100, ms: hour }], ...extra
+  });
+  assert.equal((await send('/api/ingest', {
+    v: 1, extension: '0.41.0', project, planTasks: 0,
+    runs: [run('val-ok', `Delivered ${hostile}`, { deliveredAt: ago(3), costUsd: 1, check: { state: 'passed', reasons: [] } }), run('val-open', 'Not pushed yet', { check: { state: 'passed', reasons: [] } })]
+  })).status, 200);
+  const page = await open();
+  page.window.confirm = () => true;
+  await page.signIn('admin');
+  const { document } = page, drawer = document.getElementById('drawer'), projects = document.getElementById('f-project');
+  await page.go('Giá trị');
+  await page.until(() => /Delivered <img/.test(page.text()), 'the value page');
+  const tiles = () => [...document.querySelectorAll('#main .tile .label')].map(item => item.textContent);
+  assert.deepEqual(tiles(), ['Thay đổi được tính', 'Yêu cầu → MR (trung vị)', 'Chi phí AI', 'Chờ người (tối đa)', 'Giao khi chưa kiểm']);
+  assert.match(page.text(), /Not pushed yet/);
+  assert.match(page.text(), /Cách tính/);
+  assert.match(page.text(), /Chọn một dự án để xem tiết kiệm so với baseline\./, 'every project at once: no saving');
+  assert.equal(document.getElementById('value-baseline'), null);
+  const csv = document.getElementById('value-csv');
+  assert.equal(csv.textContent, 'Tải CSV');
+  assert.match(csv.getAttribute('href'), /^\/api\/value\.csv\?w=[^&]+&days=7&project=all&member=all$/);
+
+  // One project: an admin enters its baseline, and the saving of the delivered change shows.
+  projects.value = project.id;
+  projects.dispatchEvent(new page.window.Event('change', { bubbles: true }));
+  await page.until(() => /Chưa có baseline/.test(page.text()) && document.getElementById('value-baseline'), 'the project without a baseline');
+  document.getElementById('value-baseline').click();
+  await page.until(() => !drawer.hidden && drawer.querySelector('[name="hours"]'), 'the baseline form');
+  for (const [name, value] of Object.entries({ hours: '8', leadHours: '24', rate: '500000', currency: 'vnd', usdRate: '25000' })) drawer.querySelector(`[name="${name}"]`).value = value;
+  drawer.querySelector('form').dispatchEvent(new page.window.Event('submit', { bubbles: true, cancelable: true }));
+  await page.until(() => drawer.hidden && tiles().includes('Giờ tiết kiệm (tối thiểu, theo số đo)'), 'the saving');
+  assert.deepEqual(tiles().slice(5), ['Nhanh hơn baseline (trung vị)', 'Giờ tiết kiệm (tối thiểu, theo số đo)', 'Tiền tiết kiệm (theo số đo)']);
+  const text = page.text();
+  // Two hours from the plan to the push for one hour of work: 22 hours faster, 7 hours and 7 × 500,000 − 25,000 saved.
+  assert.match(text, /22\.0 giờ/);
+  assert.match(text, /7\.0 giờ/);
+  assert.match(text, /3,475,000 VND/);
+  assert.match(text, /Chưa gồm chi phí các lượt của Lead\./);
+  assert.match(text, /Chưa giao/, 'the change not pushed says why it has no saving');
+  assert.match(text, /Một baseline cho mọi thay đổi của dự án\./);
+  assert.match(text, /Người đặtAdmin <img/, 'who set it is shown as text');
+  assert.ok(document.getElementById('value-clear'));
+
+  // A viewer sees every figure, the rate included, and no button to change the baseline.
+  const guest = await open();
+  await guest.signIn('guest');
+  await guest.go('Giá trị');
+  const choose = guest.document.getElementById('f-project');
+  choose.value = project.id;
+  choose.dispatchEvent(new guest.window.Event('change', { bubbles: true }));
+  await guest.until(() => /3,475,000 VND/.test(guest.text()), 'the saving for a viewer');
+  assert.match(guest.text(), /500,000 VND/);
+  assert.equal(guest.document.getElementById('value-baseline'), null);
+  assert.equal(guest.document.getElementById('value-clear'), null);
+
+  for (const selector of ['img', 'script:not([src])', 'i']) assert.deepEqual([...document.querySelectorAll(`#main ${selector}, #drawer ${selector}`)].map(node => node.outerHTML), [], selector);
+  assert.equal(page.window.pwned, undefined);
+  assert.equal(guest.window.pwned, undefined);
+  assert.deepEqual([...page.problems, ...guest.problems], []);
+});
+
+test('a deployed run shows where to open it and what GitLab says of the deploy, and its QR code only once this run\'s version is live and answers 2xx', { timeout: 60_000 }, async t => {
+  const { open, send } = await site(t);
+  const now = Date.now(), iso = time => new Date(time).toISOString();
+  const deployed = now - 600_000, address = 'https://shop.dev.example.com/orders?tab=open';
+  const request = 'https://gitlab.example.com/shop/api/-/merge_requests/4', pipeline = 'https://gitlab.example.com/shop/api/-/pipelines/9';
+  const live = { mergedAt: iso(now - 420_000), liveAt: iso(now - 300_000), pipeline: { status: 'success', url: pipeline } };
+  const answered = status => ({ health: { status, time: iso(now - 120_000) } });
+  const deploy = extra => ({ repo: 'services/api', from: 'dev', to: 'build-dev', mergeRequest: request, open: address, time: iso(deployed), ...extra });
+  const run = (id, title, deploys) => ({
+    id, title, status: 'done', state: 'done', step: 0, startedAt: iso(now - 900_000), finishedAt: iso(now - 800_000), mergeRequest: 'https://gitlab.example.com/shop/api/-/merge_requests/3',
+    steps: [{ role: 'Implement', model: 'opus', effort: 'high', status: 'done', attempts: 1, costUsd: 1, tokens: 100, ms: 60_000 }], ...(deploys ? { deploys } : {})
+  });
+  const long = `https://shop.dev.example.com/${'a'.repeat(200)}`;
+  assert.equal((await send('/api/ingest', {
+    v: 1, extension: '0.40.0', project, planTasks: 0,
+    runs: [
+      run('dep-wait', 'Waits for its merge', [deploy({ state: 'waiting' })]),
+      // What this guards against: while the pipeline runs, the environment still runs the version before, and it answers 200.
+      run('dep-before', 'Still the version before', [deploy({ state: 'deploying', mergedAt: live.mergedAt, pipeline: { status: 'running', url: pipeline }, ...answered(200) })]),
+      run('dep-up', 'Answers', [deploy({ state: 'up', ...live, ...answered(200) })]),
+      run('dep-down', 'Does not answer', [deploy({ state: 'down', ...live, ...answered(503) })]),
+      run('dep-long', 'Too long for a code', [deploy({ open: long, state: 'up', ...live, ...answered(204) })]),
+      run('dep-merge', 'Deployed by its merge', [deploy({ state: 'up', mergedAt: live.mergedAt, liveAt: live.mergedAt, ...answered(200) })]),
+      run('dep-failed', 'Pipeline failed', [deploy({ state: 'pipelineFailed', mergedAt: live.mergedAt, pipeline: { status: 'failed', url: pipeline } })]),
+      run('dep-closed', 'Closed request', [deploy({ state: 'closed' })]),
+      run('dep-deployed', 'No health address', [deploy({ state: 'deployed', ...live })]),
+      run('dep-unknown', 'Not known', [deploy({ state: 'unknown', ...answered(200) })]),
+      // An older extension sends no state: its 2xx can come from the version before.
+      run('dep-old', 'Older extension', [deploy(answered(200))]),
+      run('dep-forged', 'Up without live', [deploy({ state: 'up', mergedAt: live.mergedAt, ...answered(200) })]),
+      run('dep-two', 'Two repositories', [
+        deploy({ repo: `api ${hostile}`, from: `dev${hostile}`, to: undefined, mergeRequest: 'javascript:window.pwned=4', state: 'down', ...live, health: { status: 0, time: iso(now - 60_000) } }),
+        deploy({ repo: 'web', open: 'https://deploy:hunter2@web.dev.example.com', state: 'up', ...live, health: { status: 200, time: iso(now - 60_000) } })
+      ]),
+      run('dep-none', 'Never deployed')
+    ]
+  })).status, 200);
+
+  for (const username of ['admin', 'guest']) {
+    const page = await open();
+    await page.signIn(username);
+    const drawer = page.document.getElementById('drawer');
+    const show = async title => {
+      await page.go('Run');
+      const row = [...page.document.querySelectorAll('#main tr')].find(item => item.textContent.includes(title));
+      assert.ok(row, `no row for ${title}`);
+      row.click();
+      await page.until(() => !drawer.hidden && drawer.textContent.includes(title), `the drawer of ${title}`);
+      const term = [...drawer.querySelectorAll('dt')].find(item => item.textContent === 'Bản đã deploy');
+      return term && { term, part: term.nextElementSibling, entries: [...term.nextElementSibling.querySelectorAll('.deploy')] };
+    };
+    const links = entry => [...entry.querySelectorAll('a')].map(link => [link.textContent, link.getAttribute('href'), link.getAttribute('target'), link.getAttribute('rel')]);
+    const sentence = 'Địa chỉ của môi trường build-dev: có cả các thay đổi khác đã merge vào đó.';
+
+    const waiting = await show('Waits for its merge');
+    assert.ok(waiting, `${username} sees what the run deployed`);
+    assert.equal(waiting.term.previousElementSibling.previousElementSibling.textContent, 'Merge request', 'the part is under the merge request');
+    assert.equal(waiting.entries.length, 1);
+    const [first] = waiting.entries;
+    assert.match(first.textContent, /services\/api · dev → build-dev/);
+    assert.deepEqual(links(first), [[address, address, '_blank', 'noopener noreferrer'], ['yêu cầu deploy', request, '_blank', 'noopener noreferrer']]);
+    assert.equal(first.querySelector('.deploy-state').textContent, 'Chờ merge yêu cầu deploy');
+    assert.ok(first.textContent.includes(sentence));
+    assert.equal(first.querySelector('svg'), null, 'no code before the request is merged');
+
+    const before = (await show('Still the version before')).entries[0];
+    assert.equal(before.querySelector('.deploy-state').textContent, 'Đang deploy · pipeline running', 'a 2xx while the pipeline runs is the version before');
+    assert.deepEqual(links(before), [[address, address, '_blank', 'noopener noreferrer'], ['pipeline running', pipeline, '_blank', 'noopener noreferrer']]);
+    assert.equal(before.querySelector('svg'), null);
+
+    const states = {
+      'Pipeline failed': ['Pipeline lỗi · failed', [['Pipeline lỗi', pipeline]]],
+      'Closed request': ['Yêu cầu deploy đã đóng, không merge', [['Yêu cầu deploy', request]]],
+      'No health address': ['Đã deploy · 5 phút trước', []],
+      'Not known': ['Chưa biết bản nào đang chạy trên môi trường', []],
+      'Older extension': ['Chưa biết bản nào đang chạy trên môi trường', []],
+      'Up without live': ['Chưa biết bản nào đang chạy trên môi trường', []]
+    };
+    for (const [title, [words, more]] of Object.entries(states)) {
+      const entry = (await show(title)).entries[0];
+      assert.equal(entry.querySelector('.deploy-state').textContent, words, title);
+      assert.deepEqual(links(entry).map(([text, href]) => [text, href]), [[address, address], ...more], `${title}: the address to open, without a code`);
+      assert.equal(entry.querySelector('svg'), null, title);
+    }
+
+    const merge = (await show('Deployed by its merge')).entries[0];
+    assert.equal(merge.querySelector('.deploy-state').textContent, 'Đang chạy · 200 · 2 phút trước');
+    assert.ok(merge.textContent.includes('Không thấy pipeline: tính từ lúc merge'));
+    assert.ok(merge.querySelector('svg.qr'));
+
+    const up = (await show('Answers')).entries[0];
+    assert.ok(!up.textContent.includes('Không thấy pipeline'));
+    assert.equal(up.querySelector('.deploy-state').textContent, 'Đang chạy · 200 · 2 phút trước');
+    assert.deepEqual(links(up), [[address, address, '_blank', 'noopener noreferrer']]);
+    assert.ok(up.textContent.includes(sentence));
+    const code = up.querySelector('svg.qr');
+    assert.ok(code, 'the code once the version is live and answers 2xx');
+    assert.equal(code.getAttribute('aria-label'), `Mã QR của ${address}`);
+    // The code drawn is the code of the address, module by module, inside the light border of four modules a reader needs.
+    const expected = page.window.QR.matrix(address);
+    assert.equal(code.getAttribute('viewBox'), `0 0 ${expected.size + 8} ${expected.size + 8}`);
+    const drawn = new Array(expected.size ** 2).fill(0);
+    for (const [, x, y, width] of code.querySelector('path').getAttribute('d').matchAll(/M(\d+) (\d+)h(\d+)v1h-\3z/g)) {
+      for (let at = 0; at < Number(width); at++) drawn[(Number(y) - 4) * expected.size + Number(x) - 4 + at] = 1;
+    }
+    assert.deepEqual(drawn, [...expected.modules]);
+
+    const down = (await show('Does not answer')).entries[0];
+    assert.equal(down.querySelector('.deploy-state').textContent, 'Không trả lời · 503 · 2 phút trước');
+    assert.equal(down.querySelector('svg'), null);
+
+    const tooLong = (await show('Too long for a code')).entries[0];
+    assert.equal(tooLong.querySelector('.deploy-state').textContent, 'Đang chạy · 204 · 2 phút trước');
+    assert.deepEqual(links(tooLong).map(([text]) => text), [long], 'an address longer than a code holds gets the link only');
+    assert.equal(tooLong.querySelector('svg'), null);
+
+    const [hostileEntry, web] = (await show('Two repositories')).entries;
+    assert.ok(hostileEntry.textContent.includes(`api ${hostile}`), 'a repository name is text');
+    assert.equal(hostileEntry.querySelector('.deploy-state').textContent, 'Không trả lời · 1 phút trước', 'no answer at all has no status');
+    assert.ok(hostileEntry.textContent.includes('Địa chỉ của môi trường dev'), 'without "to", the environment is "from"');
+    assert.deepEqual(links(web), [], 'the server dropped the address with a password, and a request that is not http is no link');
+    assert.equal(web.querySelector('.deploy-state').textContent, 'Đang chạy · 200 · 1 phút trước');
+    assert.equal(web.querySelector('svg'), null, 'no address, no code');
+    assert.equal(page.document.querySelector('#drawer img, #drawer [onerror], #drawer a[href^="javascript"]'), null);
+    assert.ok(!drawer.textContent.includes('hunter2'));
+
+    assert.equal(await show('Never deployed'), undefined, 'a run without a deploy has no part');
+    assert.equal(page.window.pwned, undefined);
+    assert.deepEqual(page.problems, []);
+  }
 });

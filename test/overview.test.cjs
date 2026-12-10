@@ -76,6 +76,15 @@ test('the overview gives each account, terminal, and run a state, and lists what
   assert.equal(overviewData(source({ quotaAlertPercent: 0 })).accounts[1].state, 'ok');
 });
 
+test('the overview carries the state of the Git Bash holder and since when, and says none without one', () => {
+  assert.deepEqual(overviewData(source()).gitBash, { holder: 'none' });
+  for (const holder of ['up', 'starting', 'stuck', 'off', 'none']) {
+    assert.deepEqual(overviewData(source({ gitBash: { holder, since: now - 5_000 } })).gitBash, { holder, since: new Date(now - 5_000).toISOString() });
+  }
+  // The state is read by a client; it is not one more thing that waits for the person.
+  assert.deepEqual(overviewData(source({ gitBash: { holder: 'stuck', since: now } })).attention, overviewData(source()).attention);
+});
+
 const member = (name, email) => ({ id: memberId(email), name });
 const boardOf = (who, extra, updated = now) => teamDoc({ runs: [], busyRuns: [], ...extra }, who, [], updated);
 

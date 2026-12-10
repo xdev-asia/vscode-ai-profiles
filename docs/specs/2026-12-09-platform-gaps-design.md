@@ -54,7 +54,7 @@ Grades: **A** unit tests and an e2e suite pass in a real VS Code window. **B** u
 Run `d7727634` (22 files, $5.92) and this review session, 2026-12-09:
 
 1. **A run ended "done" with tests that never ran.** The workers had no Postgres or Redis. The database tests and the smoke script were written and never executed; the last step was skipped and the run closed.
-2. **A worker's shell was broken** in one step (`bash.exe … add_item … failed, errno 1`): it could run nothing and still reported a result. Cause not found.
+2. **A worker's shell was broken** in one step (`bash.exe … add_item … failed, errno 1`): it could run nothing and still reported a result. The cause is a fault in the MSYS2 runtime of Git for Windows: a Git Bash program that is ended while it starts leaves the table all of them share half built (`docs/specs/2026-12-10-git-bash-holder-design.md`).
 3. **A worker stopped at its budget** in the middle of a task. 69% of the spend went to Implement steps on the default model.
 4. **Allowed commands were dropped silently** until the result of a run named them (Windows paths, PowerShell syntax).
 5. **Implement and Review were the same account**, so one account reviewed its own work.

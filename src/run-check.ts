@@ -109,10 +109,10 @@ const shownReasons = 8;
 
 /** What the guard of a merge or push is given to record with. */
 export interface DeliveryGuard {
-  /** Who asked for the change: the person in the Squad view, or an MCP client. */
-  source: 'user' | 'mcp';
+  /** Who asked for the change: the person in the Squad view, an MCP client, or a person on the operations web. */
+  source: 'user' | 'mcp' | 'web';
   /** Writes one entry to the audit log. */
-  record(source: 'user' | 'mcp', action: string, ok: boolean, details: Record<string, unknown>, error?: unknown): void;
+  record(source: 'user' | 'mcp' | 'web', action: string, ok: boolean, details: Record<string, unknown>, error?: unknown): void;
   /** Saves on the run that the person went ahead with this action. */
   override(action: 'merge' | 'push'): Promise<unknown>;
 }

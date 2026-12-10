@@ -68,10 +68,20 @@ async function main() {
     clock.back = back * day;
     const weight = 0.6 + ((back * 7) % 5) / 4;
     const firstTry = back % 3 !== 0;
+    // The Value page: the runs of the last nine days were sent by a version that says when each was pushed, with its
+    // check; one waited a night for its plan to be read, and one was pushed before anything checked it. Older runs
+    // have only their link, so the page cannot say when they were delivered.
+    const delivered = back <= 9 ? {
+      deliveredAt: new Date(now() - 2 * 60_000).toISOString(),
+      check: back === 5 ? { state: 'overridden', reasons: ['No verify command ran on this run.'], actions: ['push'] } : { state: 'passed', reasons: [] }
+    } : {};
     await machines.duy(`/api/ingest`, picture(projects.shop, [run(`d${back}`, titles[back % titles.length], 'done', 'done', [
       step('Implement', 'sonnet', 'medium', 'done', 1.35 * weight, 96_000 * weight, 14, firstTry ? 1 : 2),
       step('Review', 'opus', 'high', 'done', 0.58 * weight, 30_000 * weight, 5), step('Tests', 'haiku', 'low', 'done', 0.12 * weight, 22_000 * weight, 4)
-    ], { ago: 60 + back, verify: { at: new Date(now()).toISOString(), passed: 3, failed: 0 }, mergeRequest: `https://git.example.com/shop/shop-api/-/merge_requests/${140 - back}` })]));
+    ], {
+      ago: back === 4 ? 20 * 60 : 60 + back, ...(back === 5 ? {} : { verify: { at: new Date(now()).toISOString(), passed: 3, failed: 0 } }),
+      mergeRequest: `https://git.example.com/shop/shop-api/-/merge_requests/${140 - back}`, ...delivered
+    })]));
     if (back % 2) {
       await machines.linh('/api/ingest', picture(projects.web, [run(`l${back}`, titles[(back + 5) % titles.length], 'done', 'done', [
         step('Implement', 'sonnet', 'high', 'done', 0.95 * weight, 70_000 * weight, 11), step('Review', 'sonnet', 'medium', 'done', 0.31 * weight, 24_000 * weight, 4, back % 5 === 0 ? 2 : 1)
@@ -143,7 +153,15 @@ async function main() {
   }));
   await machines.khoa('/api/ingest', picture(projects.shop, [
     run('stock', 'Tối ưu truy vấn tồn kho', 'done', 'done', [step('Implement', 'gpt-5.2-codex', 'high', 'done', 0.81, 70_000, 9), step('Tests', 'haiku', 'low', 'done', 0.1, 16_000, 3)],
-      { ago: 180, verify: { at: new Date(now() - 20 * 60_000).toISOString(), passed: 4, failed: 0 }, mergeRequest: 'https://git.example.com/shop/shop-api/-/merge_requests/141' })
+      {
+        ago: 180, verify: { at: new Date(now() - 20 * 60_000).toISOString(), passed: 4, failed: 0 }, mergeRequest: 'https://git.example.com/shop/shop-api/-/merge_requests/141',
+        deliveredAt: new Date(now() - 2 * 60_000).toISOString(), costUsd: 0.91, check: { state: 'passed', reasons: [] },
+        // Deployed to dev, and it answers: the page shows the address with its QR code.
+        deploys: [{
+          repo: 'shop-api', from: 'dev', to: 'build-dev', mergeRequest: 'https://git.example.com/shop/shop-api/-/merge_requests/142', open: 'https://shop.dev.example.com', time: at(12),
+          state: 'up', mergedAt: at(11), liveAt: at(10), pipeline: { status: 'success', url: 'https://git.example.com/shop/shop-api/-/pipelines/981' }, health: { status: 200, time: at(9) }
+        }]
+      })
   ], { accounts: [{ name: 'Codex Team', provider: 'Codex', plan: 'team', state: 'signIn', windows: [] }] }));
 
   await machines.duy('/api/machine/library', {
@@ -168,6 +186,8 @@ async function main() {
   // The sample days above moved the clock two weeks on, which ended the session.
   const [{ id: first }] = (await page('/api/login', { username: 'admin', password })).workspaces;
   await page(`/api/admin/workspaces/${first}`, { name: 'Nền tảng' }, 'PUT');
+  // What a change of shop-api took before the tool, for the Value page: 6 person-hours, two days on the clock.
+  await page('/api/value/baseline', { project: projects.shop.id, hours: 6, leadHours: 48, rate: 450_000, currency: 'VND', usdRate: 26_000 }, 'PUT');
   await page('/api/library/shared', { document: { name: 'Quy ước review', kind: 'markdown', description: 'Áp dụng cho mọi dự án của workspace',
     content: '# Quy ước review\n\n1. Mỗi merge request một việc.\n2. Có test cho hành vi mới.\n3. Không merge khi CI đỏ.' } });
   await page('/api/library/shared', { add: { project: projects.shop.id, kind: 'skill', key: 'Quy ước API' } });

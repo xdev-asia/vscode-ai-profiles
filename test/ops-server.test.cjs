@@ -997,3 +997,541 @@ test('a hostile check is dropped or cut, never an error, and a state is matched 
   await pc.send('/api/ingest', sent);
   assert.equal((await admin('/api/state')).data.runs[0].check, undefined, 'a state in another letter case is dropped');
 });
+
+const hour = 3_600_000, minute = 60_000;
+/** A time `hours` before `now`, as a machine sends it. */
+const hoursAgo = (now, hours) => new Date(now - hours * hour).toISOString();
+const passedCheck = { state: 'passed', reasons: [] };
+/** A run of the value page as a machine sends it: started and finished hours ago, steps as [minutes, attempts, cost, tokens]. */
+const valueRun = (now, id, started, finished, steps, extra = {}) => ({
+  id, title: `Title of ${id}`, status: 'done', state: 'done', step: 0, startedAt: hoursAgo(now, started), finishedAt: hoursAgo(now, finished), branch: `xdev/squad/${id}`,
+  steps: steps.map(([minutes, attempts, costUsd, tokens = 100]) => ({ role: 'Implement', model: 'opus', effort: 'high', status: 'done', attempts, costUsd, tokens, ms: minutes * minute })),
+  ...extra
+});
+const valuePicture = (project, runs, workflow) => ({
+  v: 1, extension: '0.41.0', project: { id: project, name: project === projectA ? 'shop-api' : 'billing' }, planTasks: 0, runs, workflow: workflow ?? null, accounts: [], audit: []
+});
+const stagesSent = ['Requirements', 'Design', 'Plan', 'Build', 'Verify', 'Release'];
+
+test('a run carries when it was delivered, its plan, the run it went into and its cost; a wrong value is left out and the run stays', () => {
+  const now = Date.parse('2026-12-09T08:00:00Z'), base = picture(now, projectA), sent = base.runs[0];
+  const read = extra => readPayload({ ...base, runs: [{ ...sent, ...extra }] }, now).runs[0];
+  const good = read({ deliveredAt: hoursAgo(now, 1), batch: 'plan-1', combinedInto: 'run-0', costUsd: 1.2346 });
+  assert.deepEqual([good.delivered, good.batch, good.combinedInto, good.runCost], [now - hour, 'plan-1', 'run-0', 1.2346]);
+  assert.equal(read({ costUsd: 0 }).runCost, 0, 'a run that cost nothing says so');
+  assert.equal(read({ costUsd: 5e9 }).runCost, 1e6, 'a cost is cut to size');
+
+  // An older extension sends none of them: the run is read as before.
+  const older = read({});
+  const keys = Object.keys(older).sort();
+  for (const key of ['delivered', 'batch', 'combinedInto', 'runCost']) assert.ok(!(key in older), key);
+  const wrong = [
+    ['deliveredAt', 'yesterday'], ['deliveredAt', 5], ['deliveredAt', `${hoursAgo(now, 1)}${' '.repeat(40)}`], ['deliveredAt', hoursAgo(now, -48)], ['deliveredAt', ['2026-12-09T07:00:00Z']],
+    ['batch', ['plan-1']], ['batch', 5], ['batch', 'has a space'], ['batch', 'x'.repeat(81)], ['batch', ''],
+    ['combinedInto', { id: 'run-0' }], ['combinedInto', null], ['combinedInto', '../run-0'],
+    ['costUsd', -1], ['costUsd', '1.5'], ['costUsd', Number.NaN], ['costUsd', Infinity], ['costUsd', null], ['costUsd', [1]]
+  ];
+  for (const [field, value] of wrong) {
+    const kept = read({ [field]: value });
+    assert.deepEqual([kept.id, Object.keys(kept).sort()], ['run-1', keys], `${field}: ${String(value).slice(0, 30)}`);
+  }
+});
+
+test('the value page has one row per change: a workflow with its runs, the tasks of one plan, a run alone, each worked out by hand', async t => {
+  const { clock, admin, addMachine } = await withAdmin(t);
+  const now = clock.now, pc = await addMachine('admin', 'PC-1');
+  const runs = [
+    // The workflow, asked 10 hours ago: runs of 40 and 50 minutes, the last merged 3 hours ago.
+    valueRun(now, 'w1', 8, 6, [[30, 2, 1.2], [10, 1, 0.3]], { deliveredAt: hoursAgo(now, 5), costUsd: 1.75, check: passedCheck, mergeRequest: 'https://git.example.com/mr/1' }),
+    valueRun(now, 'w2', 7, 4, [[50, 1, 2]], { deliveredAt: hoursAgo(now, 3), costUsd: 1.5, check: passedCheck }),
+    // Three tasks of a plan approved 30 hours ago; the third was merged into the first and failed its own check.
+    valueRun(now, 'b1', 30, 28, [[20, 1, 0.5]], { batch: 'plan-9', deliveredAt: hoursAgo(now, 27), costUsd: 0.5, check: passedCheck }),
+    valueRun(now, 'b2', 30, 27, [[45, 3, 0.9]], { batch: 'plan-9', deliveredAt: hoursAgo(now, 26), costUsd: 0.9, check: passedCheck }),
+    valueRun(now, 'b3', 30, 29, [[5, 1, 0.1]], { batch: 'plan-9', combinedInto: 'b1', costUsd: 0.1, check: { state: 'failed', reasons: [] } }),
+    valueRun(now, 'r1', 2, 1, [[15, 1, 0.25]], { deliveredAt: hoursAgo(now, 0.5), costUsd: 0.25, check: passedCheck })
+  ];
+  const workflow = { id: 'wf-1', title: 'Readiness', stages: stagesSent, stage: 4, runs: ['w1', 'w2'], startedAt: hoursAgo(now, 10) };
+  assert.equal((await pc.send('/api/ingest', valuePicture(projectA, runs, workflow))).status, 200);
+  const { status, data } = await admin('/api/value');
+  assert.equal(status, 200);
+  assert.deepEqual([data.days, data.project, data.member, data.baseline, data.canSet], [7, 'all', 'all', null, true]);
+  assert.deepEqual(data.rows.map(row => [row.kind, row.id, row.title, row.runs]), [
+    ['run', 'r1', 'Title of r1', ['r1']], ['workflow', 'wf-1', 'Readiness', ['w1', 'w2']], ['run', 'b1', 'Title of b1', ['b1', 'b2', 'b3']]
+  ], 'the newest request first');
+  const figures = row => [row.requestedFrom, row.requestedAt, row.deliveredAt, row.leadMs, row.workerMs, row.waitMs, row.costUsd, row.tries, row.steps, row.check, row.counted, row.reason];
+  const [alone, flow, plan] = data.rows;
+  // Only the longer of the two runs is taken off the lead time; each run costs the larger of its own cost and its steps'.
+  assert.deepEqual(figures(flow), ['workflow', hoursAgo(now, 10), hoursAgo(now, 3), 7 * hour, 50 * minute, 7 * hour - 50 * minute, 3.75, 4, 3, 'passed', true, null]);
+  assert.deepEqual(figures(plan), ['plan', hoursAgo(now, 30), hoursAgo(now, 26), 4 * hour, 45 * minute, 4 * hour - 45 * minute, 1.5, 5, 3, 'passed', true, null]);
+  assert.deepEqual(figures(alone), ['plan', hoursAgo(now, 2), hoursAgo(now, 0.5), 90 * minute, 15 * minute, 75 * minute, 0.25, 1, 1, 'passed', true, null]);
+  assert.deepEqual([data.totals.changes, data.totals.counted, data.totals.leadMedianMs, data.totals.costUsd, data.totals.waitMs], [3, 3, 4 * hour, 5.5, 10 * hour + 40 * minute]);
+  assert.deepEqual((await admin('/api/value?days=1')).data.rows.map(row => row.id), ['r1', 'wf-1'], 'a change is in the period by its delivery');
+
+  // A workflow sent without its start is timed from the approval of the plan, never from when the server first saw it.
+  clock.now += 5 * minute;
+  const late = { id: 'wf-2', title: 'Old window', stages: stagesSent, stage: 3, runs: ['x1'] };
+  assert.equal((await pc.send('/api/ingest', valuePicture(projectB, [valueRun(now, 'x1', 3, 2, [[30, 1, 1]], { deliveredAt: hoursAgo(now, 1), check: passedCheck })], late))).status, 200);
+  const old = (await admin(`/api/value?project=${projectB}`)).data.rows;
+  assert.deepEqual(old.map(row => [row.kind, row.id, row.requestedFrom, row.requestedAt, row.leadMs]), [['workflow', 'wf-2', 'plan', hoursAgo(now, 3), 2 * hour]]);
+});
+
+test('only a delivered change whose check passed is set against the baseline; the others say why, and a saving below zero is kept', async t => {
+  const { clock, admin, addMachine } = await withAdmin(t);
+  const now = clock.now, pc = await addMachine('admin', 'PC-1');
+  const runs = [
+    valueRun(now, 'ok', 5, 4, [[60, 1, 1]], { deliveredAt: hoursAgo(now, 3), costUsd: 1, check: passedCheck }),
+    // It waited a night: 28 hours from the plan to the push, for 30 minutes of work.
+    valueRun(now, 'night', 30, 29, [[30, 1, 0.5]], { deliveredAt: hoursAgo(now, 2), costUsd: 0.5, check: passedCheck }),
+    // A step that reports tokens and no cost: its hours count, its money cannot be known.
+    valueRun(now, 'nocost', 3, 2, [[30, 1, 0, 1000]], { deliveredAt: hoursAgo(now, 1), check: passedCheck }),
+    { ...valueRun(now, 'active', 1, 0, [[5, 1, 0.1]]), status: 'active', state: 'working', finishedAt: undefined },
+    valueRun(now, 'open', 6, 5, [[10, 1, 0.1]], { check: passedCheck }),
+    // An older extension: a link and no time.
+    valueRun(now, 'linked', 7, 6, [[10, 1, 0.1]], { check: passedCheck, mergeRequest: 'https://git.example.com/mr/7' }),
+    valueRun(now, 'failed', 8, 7, [[10, 1, 0.1]], { deliveredAt: hoursAgo(now, 6), check: { state: 'failed', reasons: ['1 verify command failed.'] } }),
+    valueRun(now, 'unchecked', 9, 8, [[10, 1, 0.1]], { deliveredAt: hoursAgo(now, 7) }),
+    valueRun(now, 'overridden', 10, 9, [[10, 1, 0.1]], { deliveredAt: hoursAgo(now, 8), check: { state: 'overridden', reasons: [], actions: ['push'] } })
+  ];
+  assert.equal((await pc.send('/api/ingest', valuePicture(projectA, runs))).status, 200);
+  const value = async (query = `project=${projectA}`) => (await admin(`/api/value?${query}`)).data;
+  const byId = (rows, pick) => Object.fromEntries(rows.map(row => [row.id, pick(row)]));
+
+  const before = await value();
+  assert.equal(before.baseline, null);
+  assert.deepEqual(byId(before.rows, row => row.reason), {
+    active: 'active', nocost: null, ok: null, open: 'notDelivered', linked: 'unknownDelivery', failed: 'failed', unchecked: 'unchecked', overridden: 'overridden', night: null
+  });
+  assert.ok(before.rows.every(row => row.fasterHours === null && row.savedHours === null && row.savedMoney === null && row.saving === 'noBaseline'), 'no saving without a baseline');
+  assert.deepEqual(before.rows.find(row => row.id === 'overridden').actions, ['push']);
+  assert.deepEqual([before.totals.counted, before.totals.overridden, before.totals.savedHours, before.totals.savedMoney], [3, 1, null, null]);
+
+  const set = await admin('/api/value/baseline', { project: projectA, hours: 8, leadHours: 24, rate: 500_000, currency: 'VND', usdRate: 25_000 }, 'PUT');
+  assert.deepEqual([set.status, set.data.baseline], [200, { hours: 8, leadHours: 24, rate: 500_000, currency: 'VND', usdRate: 25_000, by: 'Quản trị', at: now }]);
+  const priced = await value();
+  assert.deepEqual(priced.baseline, set.data.baseline);
+  const none = why => [null, null, null, why];
+  assert.deepEqual(byId(priced.rows, row => [row.fasterHours, row.savedHours, row.savedMoney, row.saving]), {
+    // 24 − 2 hours faster; 8 − 1 hours saved; 7 × 500,000 − 1 × 25,000.
+    ok: [22, 7, 3_475_000, null],
+    // 24 − 28; 8 − 27.5; −19.5 × 500,000 − 0.5 × 25,000.
+    night: [-4, -19.5, -9_762_500, null],
+    nocost: [22, 6.5, null, null],
+    active: none('active'), open: none('notDelivered'), linked: none('unknownDelivery'), failed: none('failed'), unchecked: none('unchecked'), overridden: none('overridden')
+  });
+  const { totals } = priced;
+  assert.deepEqual([totals.counted, totals.leadMedianMs, totals.fasterMedianHours, totals.savedHours, totals.savedMoney, totals.moneyLeftOut], [3, 2 * hour, 22, -6, -6_287_500, 1], 'plain sums, a value below zero included');
+
+  // Every project at once: the measured figures, no saving.
+  const all = await value('project=all');
+  assert.ok(all.rows.length === 9 && all.rows.every(row => row.saving === 'allProjects' && row.savedHours === null));
+  assert.deepEqual([all.baseline, all.totals.savedHours, all.totals.savedMoney], [null, null, null]);
+
+  // Without the hours on the clock no change is faster or slower, and the rest stands.
+  assert.equal((await admin('/api/value/baseline', { project: projectA, hours: 8, rate: 500_000, currency: 'VND', usdRate: 25_000 }, 'PUT')).status, 200);
+  const plain = await value();
+  assert.equal('leadHours' in plain.baseline, false);
+  assert.deepEqual(byId(plain.rows.filter(row => row.counted), row => [row.fasterHours, row.savedHours]), { ok: [null, 7], nocost: [null, 6.5], night: [null, -19.5] });
+  assert.deepEqual([plain.totals.fasterMedianHours, plain.totals.savedHours], [null, -6]);
+
+  assert.equal((await admin('/api/value/baseline', { project: projectA, clear: true }, 'PUT')).status, 200);
+  assert.equal((await value()).baseline, null, 'a cleared baseline is gone');
+});
+
+test('every role reads the value page of the projects it may see; only an admin or a lead sets a baseline, and the CSV quotes a formula', async t => {
+  const site = await withAdmin(t), { clock, admin, addUser, addMachine, base } = site;
+  const now = clock.now, pc = await addMachine('admin', 'PC-1');
+  const runs = [
+    valueRun(now, 'f1', 3, 2, [[30, 2, 1.5]], { title: '=1+1', deliveredAt: hoursAgo(now, 1), costUsd: 1.5, check: passedCheck }),
+    valueRun(now, 'f2', 4, 3, [[20, 1, 0.5]], { title: '@SUM(A1)', check: passedCheck })
+  ];
+  assert.equal((await pc.send('/api/ingest', valuePicture(projectA, runs))).status, 200);
+  assert.equal((await pc.send('/api/ingest', valuePicture(projectB, [valueRun(now, 'g1', 3, 2, [[30, 1, 1]], { deliveredAt: hoursAgo(now, 1), check: passedCheck })]))).status, 200);
+  const member = await addUser('minh', 'Member'), viewer = await addUser('vy', 'Viewer'), other = await addUser('lan', 'Lead', [projectB]), lead = await addUser('long', 'Lead', [projectA]);
+  const baseline = { project: projectA, hours: 8, rate: 40, currency: 'USD', usdRate: 1 };
+
+  assert.equal((await member('/api/value/baseline', baseline, 'PUT')).status, 403);
+  assert.equal((await viewer('/api/value/baseline', baseline, 'PUT')).status, 403);
+  assert.equal((await other('/api/value/baseline', baseline, 'PUT')).status, 404, 'a lead of another project');
+  assert.equal((await other(`/api/value?project=${projectA}`)).status, 404);
+  assert.deepEqual((await other('/api/value')).data.rows.map(row => row.id), ['g1'], 'a lead sees the rows of its own projects');
+  const wrong = [
+    { hours: 0 }, { hours: -1 }, { hours: '8' }, { hours: 10_001 }, { hours: null }, { leadHours: 0 }, { leadHours: 'x' }, { leadHours: 100_001 },
+    { rate: -1 }, { rate: 2e9 }, { rate: undefined }, { currency: 'usd' }, { currency: 'US' }, { currency: ['USD'] }, { currency: 'VND', usdRate: 0 }, { usdRate: 2 }, { currency: 'VND', usdRate: 2e6 }
+  ];
+  for (const change of wrong) assert.equal((await lead('/api/value/baseline', { ...baseline, ...change }, 'PUT')).status, 400, JSON.stringify(change));
+  assert.equal((await lead('/api/value/baseline', { ...baseline, project: 'not-a-project' }, 'PUT')).status, 404);
+  assert.equal((await lead('/api/value/baseline', baseline, 'PUT', { 'X-Requested-With': 'other' })).status, 403, 'only from the page');
+  assert.equal((await lead(`/api/value?project=${projectA}`)).data.baseline, null, 'nothing was kept');
+  const set = await lead('/api/value/baseline', baseline, 'PUT');
+  assert.deepEqual([set.status, set.data.baseline.by], [200, 'LONG']);
+
+  // A viewer reads every figure, the rate and the money included, and sets nothing.
+  const seen = await viewer(`/api/value?project=${projectA}`);
+  assert.deepEqual([seen.status, seen.data.baseline.rate, seen.data.canSet], [200, 40, false]);
+  const counted = seen.data.rows.find(row => row.id === 'f1');
+  // 8 − 1.5 hours waited; 6.5 × 40 − 1.5 × 1.
+  assert.deepEqual([counted.leadMs, counted.workerMs, counted.waitMs, counted.savedHours, counted.savedMoney], [2 * hour, 30 * minute, 90 * minute, 6.5, 258.5]);
+
+  // A person of another workspace sees none of it.
+  const second = (await admin('/api/admin/workspaces', { name: 'Team B' })).data.workspace.id;
+  assert.equal((await admin(`/api/admin/users?w=${second}`, { username: 'bao', name: 'Bảo', role: 'Admin', password })).status, 200);
+  const bao = site.browser();
+  assert.equal((await bao('/api/login', { username: 'bao', password })).status, 200);
+  assert.deepEqual((await bao('/api/value')).data.rows, []);
+  assert.equal((await bao(`/api/value?project=${projectA}`)).status, 404);
+  assert.equal((await bao('/api/value/baseline', baseline, 'PUT')).status, 404);
+
+  // The CSV has the same numbers, one line per change, and a title that starts like a formula is quoted.
+  const response = await fetch(`${base}/api/value.csv?project=${projectA}&days=730`, { headers: { Cookie: viewer.jar.cookie } });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type'), /^text\/csv; charset=utf-8$/);
+  assert.equal(response.headers.get('content-disposition'), 'attachment; filename="xdev-value-2026-12-09.csv"');
+  const lines = (await response.text()).replace(/^﻿/, '').split('\r\n');
+  assert.equal(lines[0], 'project,member,kind,id,title,requested_at,delivered_at,lead_minutes,worker_minutes,wait_minutes_max,cost_usd,tries,steps,check,counted,reason,'
+    + 'baseline_lead_hours,faster_hours,baseline_hours,rate,currency,usd_rate,saved_hours,saved_money');
+  assert.deepEqual(lines.slice(1), [
+    `shop-api,Quản trị,run,f1,'=1+1,${hoursAgo(now, 3)},${hoursAgo(now, 1)},120,30,90,1.5,2,1,passed,yes,,,,8,40,USD,1,6.5,258.5`,
+    `shop-api,Quản trị,run,f2,'@SUM(A1),${hoursAgo(now, 4)},,,20,,0.5,1,1,passed,no,notDelivered,,,8,40,USD,1,,`,
+    ''
+  ]);
+  assert.equal((await fetch(`${base}/api/value.csv`)).status, 401, 'the CSV needs a session');
+});
+
+/* ---------- What a run deployed ---------- */
+test('the deploys of a run are read field by field: an address to open that is not a plain http address is dropped, and the rest is kept', async t => {
+  const now = Date.parse('2026-12-09T08:00:00Z'), iso = time => new Date(time).toISOString();
+  const deploy = {
+    repo: 'services/api', from: 'dev', to: 'build-dev', mergeRequest: 'https://gitlab.example.com/shop/api/-/merge_requests/4', open: 'https://shop.dev.example.com/orders?tab=open',
+    time: iso(now - 300_000), health: { status: 200, time: iso(now - 60_000), url: 'https://10.0.0.7/internal/healthz' }, secret: 'never kept'
+  };
+  const kept = {
+    repo: 'services/api', from: 'dev', to: 'build-dev', mr: 'https://gitlab.example.com/shop/api/-/merge_requests/4', open: 'https://shop.dev.example.com/orders?tab=open',
+    time: now - 300_000, health: { status: 200, time: now - 60_000 }
+  };
+  const read = deploys => readPayload({ ...picture(now, projectA), runs: [{ ...picture(now, projectA).runs[0], deploys }] }, now).runs[0];
+  const plain = value => JSON.parse(JSON.stringify(value));
+  assert.deepEqual(plain(read([deploy]).deploys), [kept]);
+  assert.ok(!JSON.stringify(read([deploy])).includes('10.0.0.7') && !JSON.stringify(read([deploy])).includes('never kept'), 'the address of the health check is not kept, whoever sends it');
+  assert.equal(plain(read([{ ...deploy, open: 'http://shop.dev.example.com:8080/' }]).deploys)[0].open, 'http://shop.dev.example.com:8080/', 'http is an address too');
+
+  const { open: _open, ...withoutOpen } = kept;
+  const bad = [
+    'javascript:alert(1)', 'ftp://shop.dev.example.com', 'data:text/html,<script>alert(1)</script>', 'shop.dev.example.com', '//shop.dev.example.com', 'https://',
+    'https://deploy:hunter2@shop.dev.example.com', 'https://deploy@shop.dev.example.com/', 'https://:hunter2@shop.dev.example.com', 'https://@shop.dev.example.com', 'HTTPS://deploy:hunter2@shop.dev.example.com', 'https://shop.dev.example.com\\@evil.example.com/',
+    `https://shop.dev.example.com/${'a'.repeat(272)}`, 'https://shop.dev.example.com/a b', 'https://shop.dev.example.com/"onclick="x', ' https://shop.dev.example.com', 7, null, true, ['https://shop.dev.example.com'], { href: 'https://shop.dev.example.com' }
+  ];
+  for (const open of bad) {
+    const run = read([{ ...deploy, open }]);
+    assert.deepEqual(plain(run.deploys), [withoutOpen], `${JSON.stringify(open).slice(0, 60)} is dropped and the deploy is kept`);
+    assert.deepEqual([run.id, run.title, run.branch, run.steps.length], ['run-1', 'Add /healthz', 'xdev/squad/run-1', 2], 'and so is the run');
+  }
+  assert.equal(plain(read([{ ...deploy, open: `https://shop.dev.example.com/${'a'.repeat(271)}` }]).deploys)[0].open.length, 300, '300 characters are kept, 301 are not');
+
+  // The other fields: cut to size, a wrong one left out, and an entry that names no repository or no branch dropped.
+  assert.deepEqual(plain(read([{ repo: 'web', from: 'main' }]).deploys), [{ repo: 'web', from: 'main' }], 'a deploy without a request, an address, or a health result');
+  const odd = plain(read([{ ...deploy, repo: `r${'x'.repeat(500)}`, from: ' dev\r\n', to: 7, mergeRequest: 'javascript:alert(1)', time: 'yesterday', health: { status: '200', time: iso(now) } }]).deploys)[0];
+  assert.deepEqual([odd.repo.length, odd.from, odd.to, odd.mr, odd.time, odd.health], [120, 'dev', undefined, undefined, undefined, { status: 0, time: now }]);
+  for (const health of [null, 'up', 200, [], { status: 200 }, { status: 200, time: 'now' }]) assert.equal(plain(read([{ ...deploy, health }]).deploys)[0].health, undefined, JSON.stringify(health));
+  assert.equal(plain(read([{ ...deploy, health: { status: 99_999, time: iso(now) } }]).deploys)[0].health.status, 999);
+  assert.deepEqual(plain(read([{ ...deploy, repo: '' }, { ...deploy, from: undefined }, null, 'deploy', [deploy], { ...deploy, repo: 'web' }]).deploys).map(item => item.repo), ['web']);
+  assert.equal(read(Array.from({ length: 500 }, (_, index) => ({ ...deploy, repo: `repo-${index}` }))).deploys.length, 20, 'a list of 500 is cut');
+  for (const none of [undefined, null, [], 'deploys', 7, { 0: deploy, length: 1 }, [{ open: 'https://shop.dev.example.com' }]]) assert.equal(read(none).deploys, undefined, `${JSON.stringify(none)} leaves the run without deploys`);
+
+  // Through the server: everyone who sees the run sees what it deployed, a viewer too, and a newer picture replaces it.
+  const { clock, admin, addUser, addMachine } = await withAdmin(t);
+  const guest = await addUser('guest', 'Viewer');
+  const pc = await addMachine('admin', 'PC-1');
+  const sent = picture(clock.now, projectA);
+  assert.equal((await pc.send('/api/ingest', sent)).status, 200);
+  assert.equal((await admin('/api/state')).data.runs[0].deploys, undefined, 'an older extension sends none, and the run is kept as before');
+  sent.runs[0].deploys = [deploy, { ...deploy, repo: 'web', open: 'https://deploy:hunter2@shop.dev.example.com' }];
+  assert.equal((await pc.send('/api/ingest', sent)).status, 200);
+  for (const page of [admin, guest]) {
+    const { data } = await page('/api/state');
+    assert.deepEqual(data.runs[0].deploys, [kept, { ...withoutOpen, repo: 'web' }]);
+    assert.ok(!JSON.stringify(data).includes('hunter2') && !JSON.stringify(data).includes('10.0.0.7'));
+    assert.equal(data.runs[0].title, 'Add /healthz');
+  }
+  delete sent.runs[0].deploys;
+  await pc.send('/api/ingest', sent);
+  assert.equal((await admin('/api/state')).data.runs[0].deploys, undefined, 'a newer picture without them removes them');
+});
+
+test('what GitLab says of a deploy is read from a fixed list of states, times, and a pipeline link, and anything else is left out', async t => {
+  const now = Date.parse('2026-12-10T08:00:00Z'), iso = time => new Date(time).toISOString();
+  const pipeline = 'https://gitlab.example.com/shop/api/-/pipelines/9';
+  const deploy = {
+    repo: 'services/api', from: 'dev', to: 'build-dev', time: iso(now - 600_000), state: 'up', mergedAt: iso(now - 420_000), liveAt: iso(now - 300_000),
+    pipeline: { status: 'success', url: pipeline, ref: 'never kept' }, reason: 'never kept', health: { status: 200, time: iso(now - 60_000) }
+  };
+  const read = deploys => JSON.parse(JSON.stringify(readPayload({ ...picture(now, projectA), runs: [{ ...picture(now, projectA).runs[0], deploys }] }, now).runs[0].deploys));
+  assert.deepEqual(read([deploy]), [{
+    repo: 'services/api', from: 'dev', to: 'build-dev', time: now - 600_000, state: 'up', mergedAt: now - 420_000, liveAt: now - 300_000,
+    pipeline: { status: 'success', url: pipeline }, health: { status: 200, time: now - 60_000 }
+  }]);
+  for (const state of ['waiting', 'closed', 'deploying', 'pipelineFailed', 'deployed', 'up', 'down', 'unknown']) assert.equal(read([{ ...deploy, state }])[0].state, state);
+  for (const state of ['Up', 'live', '<b>up</b>', 7, null, ['up'], { up: true }]) assert.equal(read([{ ...deploy, state }])[0].state, undefined, JSON.stringify(state));
+  for (const time of ['yesterday', 7, '', `${iso(now)}${' '.repeat(40)}`]) {
+    const [kept] = read([{ ...deploy, mergedAt: time, liveAt: time }]);
+    assert.deepEqual([kept.mergedAt, kept.liveAt, kept.repo], [undefined, undefined, 'services/api'], JSON.stringify(time));
+  }
+  // A pipeline keeps a GitLab status and an http link; with neither it is none.
+  for (const status of ['created', 'waiting_for_resource', 'preparing', 'pending', 'running', 'success', 'failed', 'canceled', 'skipped', 'manual', 'scheduled']) {
+    assert.deepEqual(read([{ ...deploy, pipeline: { status } }])[0].pipeline, { status });
+  }
+  assert.deepEqual(read([{ ...deploy, pipeline: { status: `running${'<img src=x onerror=alert(1)>'}`, url: 'javascript:alert(1)' } }])[0].pipeline, undefined);
+  assert.deepEqual(read([{ ...deploy, pipeline: { status: 'nope', url: pipeline } }])[0].pipeline, { url: pipeline });
+  for (const odd of [null, 'success', [pipeline], 7]) assert.equal(read([{ ...deploy, pipeline: odd }])[0].pipeline, undefined, JSON.stringify(odd));
+  // From an older extension: no state, and the rest as before.
+  const { state: _state, mergedAt: _merged, liveAt: _live, pipeline: _pipeline, ...older } = deploy;
+  assert.deepEqual(Object.keys(read([older])[0]).sort(), ['from', 'health', 'repo', 'time', 'to']);
+});
+
+test('the page gets its QR encoder from the server, under the same rule for scripts', async t => {
+  const { base } = await serve(t);
+  const script = await fetch(`${base}/qr.js`);
+  assert.equal(script.status, 200);
+  assert.match(script.headers.get('content-type'), /javascript/);
+  assert.equal(script.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(await script.text(), readFileSync(join(__dirname, '..', 'server', 'public', 'qr.js'), 'utf8'));
+  const index = await fetch(`${base}/`);
+  assert.match(index.headers.get('content-security-policy'), /^default-src 'none'; script-src 'self'; /, 'scripts still come from the server only');
+  const html = await index.text();
+  assert.ok(html.indexOf('<script src="/qr.js"></script>') > 0 && html.indexOf('<script src="/qr.js"></script>') < html.indexOf('<script src="/app.js"></script>'), 'the page loads the encoder before the script that uses it');
+  assert.match(readFileSync(join(__dirname, '..', 'server', 'kustomization.yaml'), 'utf8'), /^\s+- public\/qr\.js$/m, 'and the Kubernetes deploy carries the file');
+});
+
+/** What a machine with approvals on offers: one of each kind, each with an id of 16 and a seal of 64 hex digits. */
+function offerOf(digit, kind, extra = {}) {
+  const subject = kind === 'plan' ? { plan: 'plan-1', shown: { tasks: [{ role: 'Implement', title: 'Add <b>the</b> endpoint', repo: '.', model: 'opus' }], approver: 'human' } }
+    : kind === 'stage' ? { workflow: 'wf-1', shown: { stage: { name: 'Design', index: 1, draft: '# Design <script>x</script>' } } }
+      : kind === 'step' ? { run: 'run-1', shown: { step: { role: 'Review', title: 'Review it', index: 1, count: 2 } } }
+        : kind === 'deploy' ? { run: 'run-1', shown: { deploys: [{ repo: '.', from: 'main', to: 'production' }] } }
+          : { run: 'run-1', shown: { trees: [{ repo: '.', branch: 'xdev/squad/run-1', files: 2 }], ...(kind === 'push' ? { target: 'main', title: 'Add /healthz' } : {}) } };
+  return { id: digit.repeat(16), kind, title: 'Add /healthz', seal: digit.repeat(64), ...subject, ...extra };
+}
+const offered = () => [
+  offerOf('1', 'plan'), offerOf('2', 'step'), offerOf('3', 'stage'),
+  offerOf('4', 'merge', { check: { state: 'unchecked', reasons: ['No verify command ran on this run.'] } }),
+  offerOf('5', 'push', { check: { state: 'passed', reasons: [] } }), offerOf('6', 'deploy')
+];
+
+test('an offer is read strictly: a wrong id, seal, kind, or subject leaves it out, and the payload still stands', () => {
+  const now = Date.parse('2026-12-09T08:00:00Z');
+  const read = offers => readPayload({ ...picture(now, projectA), offers }, now).offers;
+  assert.deepEqual(read(undefined), [], 'a machine from before approvals offers nothing');
+  assert.deepEqual(read('everything'), []);
+  const good = read(offered());
+  assert.deepEqual(good.map(offer => offer.kind), ['plan', 'step', 'stage', 'merge', 'push', 'deploy']);
+  assert.equal(good[3].unchecked, true, 'a merge of a run that is not checked needs the person to go ahead');
+  assert.equal(good[4].unchecked, false);
+  assert.equal(good[2].shown.stage.draft, '# Design <script>x</script>', 'a draft is kept as text');
+  const bad = [
+    { ...offerOf('1', 'plan'), id: 'G'.repeat(16) }, { ...offerOf('1', 'plan'), id: ['1'.repeat(16)] }, { ...offerOf('1', 'plan'), seal: 'short' },
+    { ...offerOf('1', 'plan'), kind: 'delete' }, { ...offerOf('1', 'plan'), kind: 'Plan' }, { ...offerOf('1', 'plan'), plan: undefined },
+    { ...offerOf('2', 'step'), run: ['run-1'] }, { ...offerOf('3', 'stage'), workflow: 7 }, null, 'offer', 7
+  ];
+  assert.deepEqual(read(bad), []);
+  const huge = read([{ ...offerOf('1', 'plan'), title: 'x'.repeat(5000), shown: { tasks: Array.from({ length: 500 }, () => ({ role: 'Implement', title: 't'.repeat(900), brief: 'never kept' })), findings: 'x' } }]);
+  assert.ok(huge[0].title.length <= 200 && huge[0].shown.tasks.length <= 20 && huge[0].shown.tasks.every(task => task.title.length <= 200));
+  assert.ok(!JSON.stringify(huge).includes('never kept'));
+  const decided = readPayload({ ...picture(now, projectA), decided: [{ id: 'a'.repeat(16), ok: true, message: 'm'.repeat(900) }, { id: 'nope', ok: true }, { id: ['a'.repeat(16)] }] }, now).decided;
+  assert.deepEqual(decided.map(item => [item.id, item.ok, item.message.length <= 200]), [['a'.repeat(16), true, true]]);
+});
+
+test('a person who may decide says yes once on the web, and the machine that offered it fetches the decision and answers', async t => {
+  const site = await withAdmin(t), { clock, admin, addUser, addMachine } = site;
+  const linh = await addUser('linh', 'Member'), khoa = await addUser('khoa', 'Member'), lead = await addUser('lan', 'Lead'), guest = await addUser('guest', 'Viewer');
+  const mine = await addMachine('linh'), theirs = await addMachine('khoa');
+  const offers = offered();
+  assert.equal((await mine.send('/api/ingest', picture(clock.now, projectA, { offers }))).status, 200);
+  assert.equal((await theirs.send('/api/ingest', picture(clock.now, projectA))).status, 200);
+
+  const kinds = async page => ((await page('/api/state')).data.offers ?? []).map(item => item.kind);
+  assert.deepEqual(await kinds(linh), ['plan', 'step', 'stage', 'merge', 'push', 'deploy'], 'the owner of the machine may press every kind');
+  assert.deepEqual(await kinds(lead), ['plan', 'step', 'stage'], 'a lead presses plan, step, and stage for any machine of the workspace');
+  assert.deepEqual(await kinds(admin), ['plan', 'step', 'stage']);
+  assert.deepEqual(await kinds(khoa), [], 'a member sees the buttons of their own machines only');
+  assert.deepEqual(await kinds(guest), [], 'a viewer sees none');
+  const shown = (await linh('/api/state')).data.offers[0];
+  assert.deepEqual([shown.machine, shown.m, shown.p, shown.key], ['linh-pc', 'linh', projectA, `${projectA}/linh/plan-1`]);
+
+  const decide = (page, index, body = {}) => page('/api/decide', { offer: offers[index].id, seal: offers[index].seal, ...body });
+  assert.equal((await decide(guest, 0)).status, 403);
+  assert.equal((await decide(khoa, 0)).status, 403);
+  assert.equal((await decide(lead, 3, { unchecked: true })).status, 403, 'a merge uses the owner\'s git sign-in and stays with the owner');
+  for (const index of [4, 5]) assert.equal((await decide(lead, index)).status, 403);
+  // As every change: the page's own header and the same origin.
+  assert.equal((await linh('/api/decide', { offer: offers[0].id, seal: offers[0].seal }, 'POST', { 'X-Requested-With': 'other' })).status, 403);
+  assert.equal((await linh('/api/decide', { offer: offers[0].id, seal: offers[0].seal }, 'POST', { Origin: 'https://evil.example' })).status, 403);
+  assert.equal((await site.browser()('/api/decide', { offer: offers[0].id, seal: offers[0].seal })).status, 401, 'a session is needed');
+  for (const body of [{ offer: 'x', seal: offers[0].seal }, { offer: [offers[0].id], seal: offers[0].seal }, { offer: offers[0].id, seal: [offers[0].seal] }, {}]) {
+    assert.equal((await linh('/api/decide', body)).status, 400, JSON.stringify(body));
+  }
+  assert.equal((await linh('/api/decide', { offer: 'f'.repeat(16), seal: 'f'.repeat(64) })).status, 404, 'an offer the machine never made');
+  assert.equal((await linh('/api/decide', { offer: offers[0].id, seal: 'f'.repeat(64) })).status, 409, 'a seal that is not the one the machine sent');
+
+  // The first yes wins.
+  const yes = await decide(lead, 0);
+  assert.equal(yes.status, 200);
+  assert.match(yes.data.decision.id, /^[0-9a-f]{16}$/);
+  assert.equal((await decide(linh, 0)).status, 409);
+
+  // The machine that offered it fetches it, with its age by the server's clock; another machine gets nothing.
+  clock.now += 2000;
+  const asked = await mine.send(`/api/machine/decisions?project=${projectA}`);
+  assert.equal(asked.status, 200);
+  assert.equal(asked.data.next, 3, 'a machine asks every three seconds');
+  assert.deepEqual(asked.data.decisions, [{ id: yes.data.decision.id, offer: offers[0].id, kind: 'plan', seal: offers[0].seal, unchecked: false, by: 'LAN', user: 'lan', age: 2000 }]);
+  assert.deepEqual((await theirs.send(`/api/machine/decisions?project=${projectA}`)).data.decisions, []);
+  assert.equal((await mine.send('/api/machine/decisions?project=nope')).status, 400);
+  assert.equal((await mine.send('/api/machine/decisions')).status, 400);
+
+  // The machine answers with its next picture; the plan no longer waits, so its offer is gone.
+  assert.equal((await mine.send('/api/ingest', picture(clock.now, projectA, { offers: offers.slice(1), decided: [{ id: yes.data.decision.id, ok: true, message: 'Plan approved.' }] }))).status, 200);
+  const record = (await lead('/api/state')).data.decisions;
+  assert.deepEqual(record.map(item => [item.kind, item.by, item.byName, item.state, item.result.message, item.machine, item.title]), [['plan', 'lan', 'LAN', 'done', 'Plan approved.', 'linh-pc', 'Add /healthz']]);
+  assert.match(record[0].from, /127\.0\.0\.1/, 'a lead and an admin see from which address');
+  assert.deepEqual(await kinds(lead), ['step', 'stage']);
+  assert.equal((await decide(linh, 0)).status, 409, 'an offer that is no longer the newest one is refused');
+  assert.deepEqual((await mine.send(`/api/machine/decisions?project=${projectA}`)).data.decisions, [], 'a decision is answered once');
+  // A member sees the decisions on their own machines, without the address; a viewer sees none.
+  const own = (await linh('/api/state')).data.decisions;
+  assert.deepEqual([own.length, own[0].from], [1, undefined]);
+  assert.deepEqual((await guest('/api/state')).data.decisions, []);
+  assert.deepEqual((await khoa('/api/state')).data.decisions, []);
+
+  // A machine that a revoked token belonged to offers nothing any more.
+  assert.equal((await admin(`/api/admin/machines/${mine.id}`, undefined, 'DELETE')).status, 200);
+  assert.deepEqual(await kinds(linh), []);
+  assert.equal((await decide(linh, 1)).status, 404);
+});
+
+test('merge, push, and deploy need a password typed in the last ten minutes, and a run that is not checked needs a yes to go ahead', async t => {
+  const { clock, addUser, addMachine } = await withAdmin(t);
+  const linh = await addUser('linh', 'Member'), pc = await addMachine('linh');
+  const offers = offered();
+  await pc.send('/api/ingest', picture(clock.now, projectA, { offers }));
+  const decide = (index, body = {}) => linh('/api/decide', { offer: offers[index].id, seal: offers[index].seal, ...body });
+
+  // Ten minutes after signing in, a merge asks for the password again; a step does not.
+  clock.now += 11 * 60_000;
+  await pc.send('/api/ingest', picture(clock.now, projectA, { offers }));
+  for (const index of [3, 4, 5]) {
+    const asked = await decide(index, { unchecked: true });
+    assert.equal(asked.status, 401, offers[index].kind);
+    assert.equal(asked.data.again, true, 'the page asks for the password; the session stays');
+  }
+  assert.equal((await linh('/api/state')).status, 200, 'still signed in');
+  assert.equal((await decide(3, { unchecked: true, password: 'not the password' })).status, 401);
+  assert.equal((await decide(3, { unchecked: true, password: ['x'] })).status, 401);
+
+  // With the password, a run that is not checked still needs the person to say they go ahead.
+  assert.equal((await decide(3, { password })).status, 400);
+  const merged = await decide(3, { unchecked: true });
+  assert.equal(merged.status, 200, 'the password was typed a moment ago');
+  assert.equal((await decide(4)).status, 200, 'a checked run needs no more');
+  assert.equal((await decide(1)).status, 200);
+  const record = (await linh('/api/state')).data.decisions;
+  assert.deepEqual(record.map(item => [item.kind, item.unchecked]), [['step', false], ['push', false], ['merge', true]]);
+  const asked = (await pc.send(`/api/machine/decisions?project=${projectA}`)).data.decisions;
+  assert.deepEqual(asked.map(item => [item.kind, item.unchecked]), [['merge', true], ['push', false], ['step', false]]);
+
+  // Five wrong passwords lock it for a quarter of an hour, as at sign-in.
+  clock.now += 11 * 60_000;
+  await pc.send('/api/ingest', picture(clock.now, projectA, { offers: offers.map(offer => ({ ...offer, id: offer.id.replace(/./, 'a'), seal: offer.seal.replace(/./, 'a') })) }));
+  const fresh = (await linh('/api/state')).data.offers.find(offer => offer.kind === 'deploy');
+  for (let attempt = 0; attempt < 5; attempt++) assert.equal((await linh('/api/decide', { offer: fresh.id, seal: fresh.seal, password: 'wrong wrong' })).status, 401);
+  assert.equal((await linh('/api/decide', { offer: fresh.id, seal: fresh.seal, password })).status, 429);
+});
+
+test('a decision waits ten minutes; the record of decisions is kept with the audit and survives a restart', async t => {
+  const site = await withAdmin(t), { clock, addUser, addMachine } = site;
+  const linh = await addUser('linh', 'Member'), pc = await addMachine('linh');
+  const offers = offered();
+  await pc.send('/api/ingest', picture(clock.now, projectA, { offers }));
+  const yes = await linh('/api/decide', { offer: offers[1].id, seal: offers[1].seal });
+  assert.equal(yes.status, 200);
+  clock.now += 10 * 60_000 + 1000;
+  assert.deepEqual((await pc.send(`/api/machine/decisions?project=${projectA}`)).data.decisions, [], 'a yes does not fire the next morning');
+  assert.equal((await linh('/api/state')).data.decisions[0].state, 'expired');
+  // An answer that comes anyway is kept: the machine knows what it did.
+  await pc.send('/api/ingest', picture(clock.now, projectA, { offers, decided: [{ id: yes.data.decision.id, ok: false, message: 'Older than ten minutes.' }] }));
+  assert.equal((await linh('/api/state')).data.decisions[0].state, 'refused');
+  // A decision that expired does not hold the offer: the person may say yes again.
+  assert.equal((await linh('/api/decide', { offer: offers[1].id, seal: offers[1].seal })).status, 200);
+  await site.stop();
+  const again = await withAdmin2(t, site.dataDir);
+  assert.deepEqual((await again('/api/state')).data.decisions.map(item => [item.kind, item.state]), [['step', 'waiting'], ['step', 'refused']]);
+  await again.site.stop();
+});
+
+test('a user of another workspace sees no offer and cannot decide one', async t => {
+  const site = await withAdmin(t), { admin, clock } = site;
+  const second = (await admin('/api/admin/workspaces', { name: 'Team B' })).data.workspace.id;
+  assert.equal((await admin(`/api/admin/users?w=${second}`, { username: 'bao', name: 'Bảo', role: 'Admin', password })).status, 200);
+  const bao = site.browser();
+  await bao('/api/login', { username: 'bao', password });
+  const pc = await site.addMachine('admin');
+  const offers = offered();
+  await pc.send('/api/ingest', picture(clock.now, projectA, { offers }));
+  assert.equal((await admin('/api/state')).data.offers.length, 6, 'the owner of the machine');
+  assert.deepEqual((await bao('/api/state')).data.offers, []);
+  assert.equal((await bao('/api/decide', { offer: offers[0].id, seal: offers[0].seal })).status, 404);
+  assert.deepEqual((await admin(`/api/state?w=${second}`)).data.offers, [], 'even an owner of the server decides in the workspace it has open');
+  assert.equal((await admin(`/api/decide?w=${second}`, { offer: offers[0].id, seal: offers[0].seal })).status, 404);
+});
+
+test('a machine is told to ask every five seconds when more than fifty machines send', async t => {
+  const { clock, addMachine } = await withAdmin(t);
+  const pcs = [];
+  for (let index = 0; index < 51; index++) pcs.push(await addMachine('admin', `PC-${index}`));
+  for (const pc of pcs.slice(0, 50)) await pc.send('/api/ingest', picture(clock.now, projectA));
+  assert.equal((await pcs[0].send(`/api/machine/decisions?project=${projectA}`)).data.next, 3);
+  await pcs[50].send('/api/ingest', picture(clock.now, projectA));
+  assert.equal((await pcs[0].send(`/api/machine/decisions?project=${projectA}`)).data.next, 5);
+});
+
+test('the site installs as an app: the manifest, the worker, and the icons are served with their types, and the policy lets only those in', async t => {
+  const { base } = await serve(t);
+  const policy = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+  const sizes = { '/icon-192.png': 192, '/icon-512.png': 512, '/icon-maskable-512.png': 512, '/apple-touch-icon.png': 180 };
+  for (const [path, type] of [
+    ['/', 'text/html; charset=utf-8'], ['/manifest.webmanifest', 'application/manifest+json'], ['/sw.js', 'text/javascript; charset=utf-8'], ['/offline.html', 'text/html; charset=utf-8'],
+    ['/icon-192.png', 'image/png'], ['/icon-512.png', 'image/png'], ['/icon-maskable-512.png', 'image/png'], ['/apple-touch-icon.png', 'image/png']
+  ]) {
+    const response = await fetch(base + path);
+    assert.equal(response.status, 200, path);
+    assert.equal(response.headers.get('content-type'), type, path);
+    assert.equal(response.headers.get('cache-control'), 'no-cache', path);
+    assert.equal(response.headers.get('content-security-policy'), policy, path);
+    const body = Buffer.from(await response.arrayBuffer());
+    if (sizes[path]) {
+      assert.equal(body.subarray(1, 4).toString(), 'PNG', path);
+      assert.deepEqual([body.readUInt32BE(16), body.readUInt32BE(20)], [sizes[path], sizes[path]], path);
+    }
+  }
+  const manifest = await (await fetch(`${base}/manifest.webmanifest`)).json();
+  assert.equal(manifest.name, 'xDev AI');
+  assert.equal(manifest.short_name, 'xDev AI');
+  assert.equal(manifest.start_url, '/');
+  assert.equal(manifest.scope, '/');
+  assert.equal(manifest.display, 'standalone');
+  assert.equal(manifest.background_color, '#03103a');
+  assert.equal(manifest.theme_color, '#03103a');
+  assert.deepEqual(manifest.icons.map(icon => [icon.src, icon.purpose ?? 'any']), [['/icon.svg', 'any'], ['/icon-192.png', 'any'], ['/icon-512.png', 'any'], ['/icon-maskable-512.png', 'maskable']]);
+  const index = await (await fetch(`${base}/`)).text();
+  for (const tag of ['<link rel="manifest" href="/manifest.webmanifest">', '<meta name="theme-color" content="#03103a">', '<meta name="apple-mobile-web-app-capable" content="yes">', '<link rel="apple-touch-icon" href="/apple-touch-icon.png">']) {
+    assert.ok(index.includes(tag), tag);
+  }
+  // The worker keeps one page and asks the server for nothing but what waits.
+  const worker = await (await fetch(`${base}/sw.js`)).text();
+  assert.doesNotMatch(worker, /\.put\(/);
+  assert.match(worker, /cache\.add\(OFFLINE\)/);
+
+  // Kubernetes gets every file the site serves, and the server's push module.
+  const kustomization = readFileSync(join(__dirname, '..', 'server', 'kustomization.yaml'), 'utf8');
+  // A checkout on Windows may end the lines with \r\n.
+  for (const name of readdirSync(join(__dirname, '..', 'server', 'public'))) assert.match(kustomization, new RegExp(`- public/${name.replace('.', '\\.')}\\r?\\n`), name);
+  assert.match(kustomization, /- push\.cjs\r?\n/);
+});

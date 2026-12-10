@@ -3,9 +3,11 @@
 /**
  * The shared operations web of xDev AI: people sign in with a user name and a password and see the runs, workflows,
  * cost and kept documents of the whole team. Each machine sends its data with a token that an admin issues here.
- * The web only shows: approving, merging and deploying stay in VS Code and MCP. No dependencies; Node 20 or newer.
+ * The web shows, and says yes only to what a machine with approvals turned on offers; that machine carries it out.
+ * On a phone it installs as an app, and push notifications without a payload say that something waits.
+ * No dependencies; Node 20 or newer.
  *
- *   node server/ops-server.cjs [--port 8787] [--host 127.0.0.1] [--data ops-data] [--cert file --key file] [--trust-proxy]
+ *   node server/ops-server.cjs [--port 8787] [--host 127.0.0.1] [--data ops-data] [--cert file --key file] [--trust-proxy] [--push-subject mailto:…]
  *   node server/ops-server.cjs reset-password <username> [--data ops-data]
  */
 const { createHash, randomBytes, scrypt, timingSafeEqual } = require('node:crypto');
@@ -15,6 +17,14 @@ const https = require('node:https');
 const { join, resolve } = require('node:path');
 const { Library } = require('./library.cjs');
 const { PayloadError, Store, readPayload } = require('./store.cjs');
+const { readBaseline, valueCsv, valueRows } = require('./value.cjs');
+const { isHex, mayDecide, staleMs } = require('./store.cjs');
+const { Push, PUSH_KINDS, OWNER_KINDS, PUSH_HOSTS, limits: pushLimits, endpointOf, readSubscription, subjectOf } = require('./push.cjs');
+/** A merge, a push, and a deploy need the password typed this recently; they use the git sign-in of the machine's owner. */
+const strongKinds = ['merge', 'push', 'deploy'];
+const freshPasswordMs = 10 * 60_000;
+/** A machine with offers asks for decisions this often, in seconds; more slowly when many machines send. */
+const asking = { seconds: 3, busySeconds: 5, busyMachines: 50 };
 
 const roles = ['Admin', 'Lead', 'Member', 'Viewer'];
 const usernamePattern = /^[a-z0-9][a-z0-9._-]{1,31}$/;
@@ -34,10 +44,14 @@ const connect = { ms: 10 * 60_000, waiting: 200, perAddress: 20, perOwner: 30, a
 const streaming = { all: 400, perUser: 8, beatMs: 20_000 };
 const files = {
   '/': ['index.html', 'text/html; charset=utf-8'], '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
-  '/app.css': ['app.css', 'text/css; charset=utf-8'], '/icon.svg': ['icon.svg', 'image/svg+xml']
+  '/app.css': ['app.css', 'text/css; charset=utf-8'], '/icon.svg': ['icon.svg', 'image/svg+xml'], '/qr.js': ['qr.js', 'text/javascript; charset=utf-8'],
+  // The site as an app on a phone: its manifest and icons, and the service worker with the one page it keeps.
+  '/manifest.webmanifest': ['manifest.webmanifest', 'application/manifest+json'], '/sw.js': ['sw.js', 'text/javascript; charset=utf-8'],
+  '/offline.html': ['offline.html', 'text/html; charset=utf-8'], '/icon-192.png': ['icon-192.png', 'image/png'], '/icon-512.png': ['icon-512.png', 'image/png'],
+  '/icon-maskable-512.png': ['icon-maskable-512.png', 'image/png'], '/apple-touch-icon.png': ['apple-touch-icon.png', 'image/png']
 };
 const headers = {
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
   'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer'
 };
 
@@ -86,9 +100,12 @@ function readBody(req, limit) {
 
 function createOps({
   dataDir, now = Date.now, log = () => {}, scryptN = 32768, secureCookies = false, trustProxy = false,
-  publicDir = join(__dirname, 'public'), keepEventsDays, keepAuditDays
+  publicDir = join(__dirname, 'public'), keepEventsDays, keepAuditDays,
+  // Who sends the pushes. `pushHosts` and `pushHttp` let a stand-in push service on this machine in: for tests only.
+  pushSubject, pushHosts = PUSH_HOSTS, pushHttp = false
 } = {}) {
   if (!dataDir) throw new Error('Name the data folder.');
+  const subject = subjectOf(pushSubject);
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const store = new Store(dataDir, { now, keepEventsDays, keepAuditDays });
   const library = new Library(dataDir, now);
@@ -139,6 +156,21 @@ function createOps({
   const requests = new Map();
   /** Browsers that are told when something they may see changed. */
   const streams = new Set();
+  /** Push notifications. A person's phones are kept with the person (`user.push.subs`), with the kinds that notify them. */
+  const push = new Push(dataDir, {
+    now, log, subject, hosts: pushHosts, insecure: pushHttp,
+    subscriptionsOf: username => {
+      const user = users.get(username);
+      return user && !user.disabled ? user.push?.subs ?? [] : [];
+    },
+    gone: (username, endpoint) => {
+      const user = users.get(username);
+      if (!user?.push?.subs) return;
+      user.push.subs = user.push.subs.filter(item => item.endpoint !== endpoint);
+      saveUsers();
+    }
+  });
+  const kindsOf = user => user.push?.kinds ?? PUSH_KINDS;
 
   function saveUsers() {
     writeFileSync(`${usersFile}.tmp`, JSON.stringify({ users: [...users.values()], machines: [...machines.values()], workspaces: [...spaces.values()] }, null, 1), { mode: 0o600 });
@@ -311,7 +343,66 @@ function createOps({
     machines.delete(machine.id);
     byToken.delete(machine.hash);
     store.forgetMachine(machine.id);
+    push.forgetMachine(machine.id);
     if (library.forgetMachine(machine.id)) announce(undefined, 'library', machine.w);
+  }
+
+  /**
+   * Who is told that an item of `kind` started to wait on the machine of `owner` in project `p` of workspace `w`: the
+   * owner, and the Leads and Admins of the workspace; of a merge, a push, or a deploy the owner only. Each of them may
+   * see the project, is not a Viewer, has a phone that takes notifications, and keeps that kind on.
+   */
+  function audience(w, p, owner, kind) {
+    return [...users.values()].filter(user => {
+      if (user.disabled || !user.push?.subs?.length || !kindsOf(user).includes(kind)) return false;
+      const role = roleIn(user, w);
+      if (!role || role === 'Viewer') return false;
+      if (user.username !== owner && (OWNER_KINDS.includes(kind) || (role !== 'Admin' && role !== 'Lead'))) return false;
+      return store.scope(actorIn(user, w)).project(p);
+    }).map(user => user.username);
+  }
+
+  /** A phone of the person signed in: the server's key, subscribing and unsubscribing, the kinds that notify, and what waits. */
+  async function pushRoute(req, res, route, account) {
+    if (route === 'GET /api/push/key') return send(res, 200, { key: push.publicKey, kinds: kindsOf(account), devices: account.push?.subs?.length ?? 0 });
+    if (route === 'GET /api/push/pending') {
+      // Only what the person may still see, in a workspace where they still are more than a Viewer.
+      const may = event => {
+        const role = roleIn(account, event.w);
+        return Boolean(role) && role !== 'Viewer' && store.scope(actorIn(account, event.w)).project(event.p);
+      };
+      return send(res, 200, { events: push.pending(account.username, may) });
+    }
+    if (route === 'POST /api/push/subscribe') {
+      const subscription = readSubscription(await readBody(req, bodyLimit.form), pushHosts, pushHttp);
+      if (!subscription) throw new HttpError(400, 'Địa chỉ nhận thông báo không hợp lệ: chỉ nhận địa chỉ https của dịch vụ đẩy của Google, Mozilla, Apple hoặc Microsoft.');
+      // A phone belongs to the person signed in on it: whoever had it before no longer gets its pushes.
+      for (const other of users.values()) {
+        if (other !== account && other.push?.subs?.some(item => item.endpoint === subscription.endpoint)) other.push.subs = other.push.subs.filter(item => item.endpoint !== subscription.endpoint);
+      }
+      const mine = (account.push ??= {}), rest = (mine.subs ?? []).filter(item => item.endpoint !== subscription.endpoint);
+      if (rest.length >= pushLimits.subscriptions) throw new HttpError(400, `Đã có ${pushLimits.subscriptions} máy nhận thông báo của bạn. Tắt thông báo trên một máy cũ trước.`);
+      mine.subs = [...rest, { ...subscription, at: now() }];
+      saveUsers();
+      return send(res, 200, { ok: true, devices: mine.subs.length });
+    }
+    if (route === 'DELETE /api/push/subscribe') {
+      const input = await readBody(req, bodyLimit.form), endpoint = endpointOf(input.endpoint, pushHosts, pushHttp);
+      if (!endpoint) throw new HttpError(400, 'Yêu cầu không nêu máy nào.');
+      if (account.push?.subs?.some(item => item.endpoint === endpoint)) {
+        account.push.subs = account.push.subs.filter(item => item.endpoint !== endpoint);
+        saveUsers();
+      }
+      return send(res, 200, { ok: true, devices: account.push?.subs?.length ?? 0 });
+    }
+    if (route === 'POST /api/push/kinds') {
+      const input = await readBody(req, bodyLimit.form);
+      if (!Array.isArray(input.kinds) || input.kinds.length > PUSH_KINDS.length || !input.kinds.every(kind => PUSH_KINDS.includes(kind))) throw new HttpError(400, 'Danh sách loại thông báo không hợp lệ.');
+      (account.push ??= {}).kinds = PUSH_KINDS.filter(kind => input.kinds.includes(kind));
+      saveUsers();
+      return send(res, 200, { ok: true, kinds: account.push.kinds });
+    }
+    throw new HttpError(404, 'Not found.');
   }
 
   /**
@@ -426,6 +517,14 @@ function createOps({
     const payload = readPayload(await readBody(req, bodyLimit.ingest), now());
     ownProject(payload.project.id, machine);
     const kept = store.ingest({ id: machine.id, owner: machine.owner, w: machine.w }, payload);
+    // What started to wait is told to the people who decide it, but not to whoever's yes on the web this picture answers.
+    const actors = new Set(payload.decided.map(item => store.decisions.find(decision => decision.id === item.id && decision.machine === machine.id)?.by).filter(Boolean));
+    try {
+      push.picture({ machine: machine.id, w: machine.w, p: payload.project.id, m: machine.owner, project: payload.project.name, payload, actors },
+        kind => audience(machine.w, payload.project.id, machine.owner, kind));
+    } catch (error) {
+      log(`push: ${error?.stack ?? error}`);
+    }
     announce(payload.project.id, 'state');
     return send(res, 200, { ok: true, ...kept });
   }
@@ -464,6 +563,59 @@ function createOps({
     const artifact = library.artifact(project, url.searchParams.get('name') ?? '') ?? library.artifact(shelfOf(machine.w), url.searchParams.get('name') ?? '');
     if (!artifact) throw new HttpError(404, 'The library has no document of that name.');
     return send(res, 200, { ok: true, artifact });
+  }
+
+  /** A machine fetches the decisions people made on what it offered, and is told when to ask again. */
+  function machineDecisions(req, res, url) {
+    const { machine } = machineOf(req);
+    const project = url.searchParams.get('project') ?? '';
+    if (req.method !== 'GET' || !projectPattern.test(project)) throw new HttpError(400, 'Name the project.');
+    ownProject(project, machine);
+    const fresh = store.decisions.some(decision => decision.machine === machine.id && decision.p === project && decision.state === 'waiting');
+    const decisions = store.decisionsFor(machine.id, project);
+    if (fresh) announce(project, 'state');
+    return send(res, 200, { ok: true, decisions, next: store.sending() > asking.busyMachines ? asking.busySeconds : asking.seconds });
+  }
+
+  /**
+   * A person says yes to something a machine offers. The offer is looked for among the newest offers of the machines
+   * this person may see in the workspace open; then the right to press it, its seal, the machine still sending, one
+   * decision per offer, a password typed in the last ten minutes for a merge, a push, or a deploy, and the person's
+   * yes to go ahead with a run that is not checked. The machine that made the offer fetches the decision and checks it again.
+   */
+  async function decide(req, res, user, account) {
+    const input = await readBody(req, bodyLimit.form);
+    if (!isHex(input.offer, 16) || !isHex(input.seal, 64)) throw new HttpError(400, 'Yêu cầu không nêu việc cần duyệt.');
+    const found = store.findOffer(user, input.offer);
+    if (!found) throw new HttpError(404, 'Không có việc chờ duyệt này, hoặc bạn không được xem.');
+    const kind = found.offer?.kind ?? found.gone.kind;
+    if (!mayDecide(user, found.entry.m, kind)) {
+      throw new HttpError(403, user.role === 'Viewer' ? 'Vai trò Viewer chỉ xem, không duyệt.'
+        : strongKinds.includes(kind) && found.entry.m !== user.username ? 'Merge, push và deploy dùng tài khoản git của chủ máy: chỉ chủ máy duyệt được.' : 'Bạn chỉ duyệt được việc trên máy của mình.');
+    }
+    if (!found.offer || found.offer.seal !== input.seal) throw new HttpError(409, 'Việc này đã đổi trên máy sau khi bạn mở nó. Xem lại bản mới rồi duyệt.');
+    if (now() - found.last > staleMs) throw new HttpError(409, 'Máy này không gửi dữ liệu đã hơn 15 phút, nên không nhận được quyết định.');
+    if (store.decided(input.offer)) throw new HttpError(409, 'Việc này đã có người duyệt.');
+    if (strongKinds.includes(kind)) {
+      const session = sessions.get(cookie(req)), byUser = `u:${account.username}`;
+      if (now() - (session.typed ?? session.created) > freshPasswordMs) {
+        if (typeof input.password !== 'string' || !input.password) return send(res, 401, { error: 'Nhập lại mật khẩu để duyệt việc này.', again: true });
+        if (blocked(byUser)) throw new HttpError(429, 'Sai quá nhiều lần. Thử lại sau ít phút.');
+        if (!await passwordFits(account, input.password.slice(0, 200))) {
+          failed(byUser, throttle.user);
+          return send(res, 401, { error: 'Mật khẩu không đúng.', again: true });
+        }
+        failures.delete(byUser);
+        session.typed = now();
+      }
+    }
+    if (found.offer.unchecked && input.unchecked !== true) {
+      throw new HttpError(400, 'Run này chưa được kiểm tra, hoặc kiểm tra thất bại. Xác nhận vẫn tiếp tục thì mới gửi được.');
+    }
+    const decision = store.decide(randomBytes(8).toString('hex'), user, found, { from: address(req), unchecked: input.unchecked === true });
+    log(`decision ${decision.id}: ${user.username} said yes to ${kind} on machine ${found.entry.machine}`);
+    announce(found.entry.p, 'state');
+    return send(res, 200, { ok: true, decision: { id: decision.id, state: decision.state } });
   }
 
   /** The administration of one workspace. `me` is an Admin of it; the owners of the server also make and remove workspaces. */
@@ -532,6 +684,8 @@ function createOps({
         Object.assign(user, { name, disabled, owner });
         user.spaces[w] = next;
         if (disabled) endSessions(id);
+        // A locked person's phones stop getting pushes; they turn notifications on again after the lock.
+        if (disabled && user.push?.subs) user.push.subs = [];
         saveUsers();
         return send(res, 200, { user: view(user, w) });
       }
@@ -553,6 +707,7 @@ function createOps({
     if (kind === 'projects' && id && req.method === 'DELETE') {
       if (store.projects.get(id)?.w !== w) throw new HttpError(404, 'Không có dự án này.');
       store.forgetProject(id);
+      push.forgetProject(id);
       library.forget(id);
       for (const user of users.values()) {
         const mine = user.spaces?.[w]?.projects;
@@ -624,11 +779,48 @@ function createOps({
     return send(res, 200, { ok: true, applied });
   }
 
+  /**
+   * The value page: the changes of the projects a user may see, with their measured figures and the saving against the
+   * project's baseline, as JSON or as CSV. Every role reads it, the money and the rate included: a figure whose inputs
+   * are hidden cannot be checked. Only an Admin, or a Lead who may see the project, sets or clears the baseline.
+   */
+  async function value(req, res, url, user) {
+    const scope = store.scope(user), unknown = () => new HttpError(404, 'Không có dự án này, hoặc bạn không được xem.');
+    if (url.pathname === '/api/value/baseline') {
+      if (user.role !== 'Admin' && user.role !== 'Lead') throw new HttpError(403, 'Chỉ Admin và Lead đặt được baseline.');
+      const input = await readBody(req, bodyLimit.form), project = typeof input.project === 'string' ? input.project : '';
+      if (!projectPattern.test(project) || !scope.project(project)) throw unknown();
+      const read = input.clear === true ? { baseline: undefined } : readBaseline(input);
+      if (read.error) throw new HttpError(400, read.error);
+      store.setBaseline(project, read.baseline, user);
+      log(`baseline of project ${project} ${read.baseline ? 'set' : 'cleared'} by ${user.username}`);
+      announce(project, 'state');
+      return send(res, 200, { ok: true, baseline: store.projects.get(project)?.baseline ?? null });
+    }
+    const project = url.searchParams.get('project') || 'all', member = url.searchParams.get('member') || 'all';
+    if (project !== 'all' && !scope.project(project)) throw unknown();
+    const days = Math.min(730, Math.max(1, Math.floor(Number(url.searchParams.get('days'))) || 7));
+    const visible = [...store.projects.values()].filter(item => scope.project(item.id));
+    const result = valueRows(
+      [...store.runs.values()].filter(run => scope.project(run.p)), [...store.workflows.values()].filter(workflow => scope.project(workflow.p)),
+      new Map(visible.filter(item => item.baseline).map(item => [item.id, item.baseline])), { days, project, member }, now()
+    );
+    if (url.pathname === '/api/value') return send(res, 200, { ...result, canSet: user.role === 'Admin' || user.role === 'Lead' });
+    const names = new Map(directory(user.w).users.map(item => [item.username, item.name])), projects = new Map(visible.map(item => [item.id, item.name]));
+    const data = Buffer.from(valueCsv(result.rows.map(row => ({ ...row, project: projects.get(row.p) ?? row.p, member: names.get(row.m) ?? row.m })), result.baseline));
+    res.writeHead(200, {
+      ...headers, 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="xdev-value-${new Date(now()).toISOString().slice(0, 10)}.csv"`,
+      'Content-Length': data.length, 'Cache-Control': 'no-store'
+    });
+    res.end(data);
+  }
+
   async function api(req, res, url) {
     const path = url.pathname, route = `${req.method} ${path}`;
     if (path === '/api/ingest') return ingest(req, res);
     if (path === '/api/machine/library' || path === '/api/machine/artifact') return machineLibrary(req, res, url);
     if (path === '/api/machine/knowledge') return machineKnowledge(req, res);
+    if (path === '/api/machine/decisions') return machineDecisions(req, res, url);
     if (path === '/api/connect' || path === '/api/connect/poll') return connectMachine(req, res, path);
     if (req.method !== 'GET') ownPage(req);
     if (route === 'GET /api/session') {
@@ -693,6 +885,7 @@ function createOps({
       saveUsers();
       return send(res, 200, { ok: true });
     }
+    if (path.startsWith('/api/push/')) return pushRoute(req, res, route, account);
     // Everything below is seen from one workspace: the one the page names with `w`, else the person's first.
     const user = actorIn(account, url.searchParams.get('w') ?? undefined);
     if (route === 'GET /api/events') return events(req, res, user);
@@ -721,6 +914,7 @@ function createOps({
       });
     }
     if (route === 'POST /api/library/shared') return shareLibrary(req, res, user);
+    if (route === 'POST /api/decide') return decide(req, res, user, account);
     if (route === 'POST /api/library/knowledge/forget') {
       if (user.role !== 'Admin' && user.role !== 'Lead') throw new HttpError(403, 'Chỉ Admin hoặc Lead bỏ được danh mục tri thức.');
       library.forgetKnowledge(shelfOf(user.w));
@@ -733,6 +927,7 @@ function createOps({
       if (!artifact) throw new HttpError(404, 'Không có tài liệu này, hoặc bạn không được xem.');
       return send(res, 200, { artifact });
     }
+    if (route === 'GET /api/value' || route === 'GET /api/value.csv' || route === 'PUT /api/value/baseline') return value(req, res, url, user);
     if (route === 'GET /api/document') {
       const content = store.document(user, url.searchParams.get('workflow') ?? '', url.searchParams.get('name') ?? '');
       if (content === undefined) throw new HttpError(404, 'Không có tài liệu này, hoặc bạn không được xem.');
@@ -785,7 +980,7 @@ function createOps({
   }, streaming.beatMs);
   beating.unref?.();
   return {
-    handle, store, library, createUser, resetPassword,
+    handle, store, library, push, createUser, resetPassword,
     setupCode: () => setupCode,
     close() {
       clearInterval(pruning);
@@ -793,6 +988,7 @@ function createOps({
       for (const stream of streams) stream.res.end();
       streams.clear();
       store.close();
+      push.close();
     }
   };
 }
@@ -803,6 +999,7 @@ function options(args) {
     const arg = args[index];
     if (arg === '--trust-proxy') read.trustProxy = true;
     else if (['--port', '--host', '--data', '--cert', '--key'].includes(arg)) read[arg.slice(2)] = args[++index];
+    else if (arg === '--push-subject') read.pushSubject = args[++index];
     else if (arg.startsWith('--')) throw new Error(`Unknown option ${arg}.`);
     else read.rest.push(arg);
   }
@@ -814,7 +1011,7 @@ function options(args) {
 
 async function main(args) {
   const read = options(args), dataDir = resolve(read.data);
-  const ops = createOps({ dataDir, log: console.error, trustProxy: read.trustProxy });
+  const ops = createOps({ dataDir, log: console.error, trustProxy: read.trustProxy, pushSubject: read.pushSubject ?? (process.env.XDEV_OPS_PUSH_SUBJECT || undefined) });
   if (read.rest[0] === 'reset-password') {
     const fresh = await ops.resetPassword(String(read.rest[1] ?? '').toLowerCase());
     ops.close();

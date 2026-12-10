@@ -519,8 +519,13 @@ function mountSquadWorkspace(vscode) {
       ...(project.envFiles ?? []).map(file => [`Env · ${file.repo}`, file.problem
         ? `${file.file}: ${file.problem}`
         : `${file.file}: ${file.names.length} variable${file.names.length === 1 ? '' : 's'}${file.skipped.length ? `, ${file.skipped.length} skipped` : ''}`, 'workerEnvFiles', file]),
-      ...Object.entries(project.deploy ?? {}).map(([repo, target]) => [`Deploy · ${repo}`,
-        `${target.to ? `${target.from} → ${target.to}` : `on ${target.from}`}${target.health ? ` · health ${target.health}` : ''}`, 'deployTargets'])
+      // An address to open that is not a plain http or https address is ignored; the reason is shown, not the value.
+      ...Object.entries(project.deploy ?? {}).map(([repo, target]) => {
+        const ignored = project.deployOpenIgnored?.[repo];
+        return [`Deploy · ${repo}`,
+          `${target.to ? `${target.from} → ${target.to}` : `on ${target.from}`}${target.health ? ` · health ${target.health}` : ''}${target.open ? ` · open ${target.open}` : ''}${ignored ? ` · "open" is ignored: ${ignored}` : ''}`,
+          'deployTargets', ignored ? { problem: ignored } : undefined];
+      })
     ];
     byId('project-settings').replaceChildren(...rows.flatMap(([label, value, setting, file]) => {
       const term = element('dt', label);

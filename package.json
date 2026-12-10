@@ -106,6 +106,11 @@
         "category": "xDev AI"
       },
       {
+        "command": "xdevAi.sdlc.exportEvidence",
+        "title": "Export Evidence File",
+        "category": "xDev AI"
+      },
+      {
         "command": "xdevAi.squad.customizations",
         "title": "Manage Skills and Tools",
         "category": "xDev AI"
@@ -802,6 +807,12 @@
           "default": true,
           "markdownDescription": "Open the AI terminals of this workspace again when VS Code starts, if they were open when it closed. Claude Code continues the same session, Codex continues the most recent session of the folder, and Gemini CLI starts a new one. A bypass session asks for confirmation again."
         },
+        "xdevAi.gitBashHolder": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "markdownDescription": "On Windows, keep one idle Git Bash process (`bash.exe`) running while a trusted window is open. Git Bash can stop starting for minutes after one of its programs was ended while it started (`fatal error - add_item … errno 1`); with one of them already running, this does not happen. The process uses no processor time and ends with the window. **xDev AI: Check Setup** and `xdev_overview` show when it could not start. Set only in user settings, not by a workspace."
+        },
         "xdevAi.quotaAlertPercent": {
           "type": "number",
           "default": 90,
@@ -1426,13 +1437,18 @@
               "health": {
                 "type": "string",
                 "description": "An http(s) address that answers when the deployed app is up."
+              },
+              "open": {
+                "type": "string",
+                "maxLength": 300,
+                "description": "The http(s) address a person opens for the deployed app, without a user name or password, at most 300 characters. The operations web shows it with a QR code."
               }
             },
             "required": [
               "from"
             ]
           },
-          "markdownDescription": "How each repository deploys, for **Deploy** on a pushed Squad run, for example `{ \"services/api\": { \"from\": \"dev\", \"to\": \"build-dev\", \"health\": \"https://api.dev.example.com/healthz\" } }`. Deploy opens a GitLab merge request from → to after you confirm; merging it is up to you. **Check health** calls the health address."
+          "markdownDescription": "How each repository deploys, for **Deploy** on a pushed Squad run, for example `{ \"services/api\": { \"from\": \"dev\", \"to\": \"build-dev\", \"health\": \"https://api.dev.example.com/healthz\", \"open\": \"https://shop.dev.example.com\" } }`. Deploy opens a GitLab merge request from → to after you confirm; merging it is up to you. **Check health** calls the health address. For 2 hours after a deploy, the window that asked for it follows it in GitLab with `glab` (`xdevAi.sdlc.gitlabCli`) once a minute: the merge request, then its pipeline, and once this run's version is live, the health address. With `open`, the operations web shows that address with the run, and a QR code of it only when the version is live and the health address answers 2xx. `open` is the address of the environment, so it also shows what else was merged there."
         },
         "xdevAi.squad.cleanupAfterDays": {
           "type": "number",
@@ -1492,12 +1508,38 @@
         "xdevAi.observe.documents": {
           "type": "boolean",
           "default": false,
-          "markdownDescription": "Also send the approved result of each workflow stage and the SDLC report, which the operations web keeps after this machine cleans up."
+          "markdownDescription": "Also send the approved result of each workflow stage, the SDLC report, and the evidence file, which the operations web keeps after this machine cleans up."
         },
         "xdevAi.observe.library": {
           "type": "boolean",
           "default": false,
           "markdownDescription": "Keep this project's skills, Squad memory, and shared artifacts in step with the operations web: what changes here goes up, and teammates' changes come down to this machine about once a minute. Skills and notes that come down are given to your agents as instructions, so turn this on only for a server and a team you trust. When you and a teammate both changed a skill, yours is kept and theirs is added as a disabled “(sync copy)”."
+        },
+        "xdevAi.observe.approvals": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Let people who may approve on the operations web say yes to what waits on this computer, of the kinds in `xdevAi.observe.approvalKinds`: a plan, the next step of a run, a workflow stage and, when you add them, a merge, a push with your git sign-in, or a deploy request. So can someone who takes over that site. The site gets the tasks of a waiting plan (role, title, repository, model; not the brief) and the draft of a stage. This computer checks each yes against what it offered, carries it out as its VS Code button does, shows a notice, and writes the audit log. Turned on only by **xDev AI: Connect Operations Web** on this computer; MCP clients cannot change it."
+        },
+        "xdevAi.observe.approvalKinds": {
+          "type": "array",
+          "default": [
+            "plan",
+            "step",
+            "stage"
+          ],
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "plan",
+              "step",
+              "stage",
+              "merge",
+              "push",
+              "deploy"
+            ]
+          },
+          "markdownDescription": "What a yes on the operations web may do on this computer when `xdevAi.observe.approvals` is on. `merge`, `push`, and `deploy` use your git sign-in and are added by you, at this computer, in **xDev AI: Connect Operations Web**: a kind counts only when it is also agreed to there."
         },
         "xdevAi.knowledge.repository": {
           "type": "object",

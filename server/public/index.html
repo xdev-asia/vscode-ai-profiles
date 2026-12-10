@@ -5,6 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>xDev AI · Trung tâm điều hành</title>
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#03103a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="xDev AI">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
@@ -21,7 +27,8 @@
       <li>Log trực tiếp của từng task đang chạy</li>
       <li>Chi phí theo role, model, effort, người và dự án</li>
       <li>Skills, bộ nhớ và tài liệu dự án dùng chung, tự đồng bộ về từng máy</li>
-      <li>Chỉ xem: duyệt, merge, deploy vẫn ở VS Code và MCP</li>
+      <li>Duyệt ngay trên web những gì máy cho phép; máy kiểm lại rồi mới làm</li>
+      <li>Cài lên điện thoại như một ứng dụng, có thông báo khi việc chờ bạn</li>
     </ul>
   </div>
   <div class="signin">
@@ -65,6 +72,7 @@
       </div>
       <span class="live" id="live"><span class="pulse"></span><span id="clock"></span></span>
       <span class="who"><span class="avatar" id="avatar"></span><span><b id="who-name"></b> · <span class="sub" id="who-role"></span></span>
+        <button class="btn" id="notify" type="button" title="Thông báo trên máy này và cài ứng dụng">Thông báo</button>
         <button class="btn" id="logout" type="button">Đăng xuất</button></span>
     </header>
     <main id="main"></main>
@@ -73,6 +81,7 @@
 <aside id="drawer" hidden aria-label="Chi tiết"></aside>
 <div id="tip" hidden role="status"></div>
 <noscript>Trang này cần JavaScript.</noscript>
+<script src="/qr.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>
