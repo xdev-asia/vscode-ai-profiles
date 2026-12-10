@@ -1,6 +1,6 @@
 # Git Bash holder design (S8)
 
-Status: proposed on 2026-12-10, not approved. No code is written before the reviewer approves this spec and answers the open questions at its end.
+Status: approved by the reviewer on 2026-12-10, with the recommended answer to each open question at its end.
 
 Roadmap line S8, approved on 2026-12-10. It closes finding 2 of `docs/specs/2026-12-09-platform-gaps-design.md` ("A worker's shell was broken … Cause not found").
 
