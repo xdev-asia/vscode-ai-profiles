@@ -1,6 +1,6 @@
 # xDev AI operations web
 
-One site where a team sees the work of every member's xDev AI: runs that are open or wait for a person, the log of a task while it works, the SDLC stage of each workflow, cost by role, model, effort, member and project, account quotas, and the audit log. It also keeps the project's skills, Squad memory and shared artifacts, and brings them to every member's machine.
+One site where a team sees the work of every member's xDev AI: runs that are open or wait for a person, the log of a task while it works, the SDLC stage of each workflow, cost by role, model, effort, member and project, account quotas, and the audit log. It also keeps the project's skills, Squad memory and shared artifacts, and brings them to every member's machine. On a phone it installs as an app and notifies a member when something waits for them (below).
 
 The site says yes only to what a member's computer offers, and only when that member turned on approvals from the web at that computer (below). The computer checks the yes again and carries it out, as its own buttons in VS Code would. Answering a worker, rejecting a plan, and asking for changes stay in VS Code and MCP, on the machine of the run's owner.
 
@@ -29,6 +29,7 @@ Needs Node.js 20 or newer.
 | `--data` | `XDEV_OPS_DATA` | `ops-data` | Folder for everything the server keeps. |
 | `--cert`, `--key` | | | Certificate and key files, to serve HTTPS itself. |
 | `--trust-proxy` | | off | Set it when a reverse proxy in front adds HTTPS. The server then reads the client address, host and protocol from `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto`, and marks the session cookie `Secure` when the protocol is `https`. Use it only behind a proxy that sets these headers itself. |
+| `--push-subject` | `XDEV_OPS_PUSH_SUBJECT` | `https://github.com/xdev-asia/vscode-ai-sdlc` | Who sends the push notifications, as the push services are told: a `mailto:` address or an `https` address. Set it to the team's address. |
 
 Passwords, session cookies and machine tokens travel in every request. Outside a network you trust, use HTTPS: `--cert` and `--key`, or a reverse proxy with `--trust-proxy`. Serve the site at the root of its host name (`https://ops.example.com`), not under a path.
 
@@ -41,6 +42,8 @@ Passwords, session cookies and machine tokens travel in every request. Outside a
 3. Read the setup code from the pod: `kubectl -n xdev-ops logs deploy/xdev-ops`
 
 Applying again after a change to the server's files starts a new pod with them. Signed-in users sign in again; the data and the machine tokens stay. Keep it at one replica: the server holds its data in files and its sessions in memory.
+
+The PNG icons go into the ConfigMap's `binaryData`; kustomize does that for a file that is not UTF-8, and the pod gets the same bytes. For push notifications, the pod must reach the push services over HTTPS (port 443): `fcm.googleapis.com`, `*.push.services.mozilla.com`, `*.push.apple.com`, and `*.notify.windows.com`. `server/deploy/k8s.yaml` has no network policy that stops it; a policy or a firewall of the cluster may.
 
 ### First admin
 
@@ -123,6 +126,27 @@ With approvals on, a computer sends what waits for a person and what it would ta
 - A decision that no computer picks up within 10 minutes expires; the person may then say yes again.
 - A server from before this change ignores the offers; a computer from before it never sends any, so the page shows no button for it.
 
+## On a phone
+
+The site installs as an app: in Chrome on Android, **Cài ứng dụng** in the menu **Thông báo** (shown when the browser offers it) or **Install app** in Chrome's menu; on an iPhone (iOS 16.4 or newer), **Chia sẻ → Thêm vào MH chính** in Safari, which the menu says once. It opens full screen and keeps its own sign-in, apart from the browser. Without a network it shows one page that says so; nothing the site shows is kept on the phone.
+
+In **Thông báo**, **Bật thông báo trên máy này** asks the phone for permission (only then, never when a page loads) and subscribes it; **Tắt thông báo trên máy này** ends it. Below that, each person picks what notifies them. A person has at most 10 phones; a phone that someone else turns notifications on for becomes theirs. Locking or removing a person ends their subscriptions.
+
+| Kind | When | Who is notified |
+| --- | --- | --- |
+| Plan | A plan starts to wait | The owner of the machine, and the Leads and Admins of the workspace |
+| Stage | A stage gets a draft | The same |
+| Question | A step asks a question | The same |
+| Step | A run waits for a person to start its next step | The same |
+| Failed | A step of a run fails | The same |
+| Merge, push, deploy | The machine offers it on the web | The owner of the machine only |
+
+- Only people who may see the project, never a Viewer, and nobody of another workspace. A person is not notified of what their own yes on the web started.
+- The first picture of a machine is what already waits: it notifies nothing.
+- At most one push to a person every 30 seconds. A tap opens the app at the run or the workflow, where the buttons of **Approve on the web** are.
+- A push carries nothing: no title, no project. The phone's app then asks this server what waits, with the person's sign-in, and gets at most 5 items, each once. When that fails (signed out, no network) it shows "Có việc chờ bạn trên xDev AI". So the push services (Google, Mozilla, Apple, Microsoft) learn only that a push was sent and when.
+- The server sends only to those four services over HTTPS. A subscription to any other address is refused, so the server cannot be made to call an address inside the network. A send waits at most 10 seconds; a service that says the phone is gone (404 or 410) ends that subscription.
+
 ## What is sent
 
 Always, for a connected project:
@@ -193,6 +217,9 @@ Everything is in the data folder. Back it up as files; stop the server or copy `
 | Audit entries | 36 months |
 | Decisions on the site | 36 months, with the person, the address, and the computer's answer |
 | Offers | Until the computer sends its next picture |
+| Notification events (`push.json`) | 7 days |
+| The key that signs pushes (`vapid.json`) | Until the folder is cleared; a new key means every phone turns notifications on again |
+| Phones that take notifications | With the person, in `users.json` |
 | Step logs | 3 months, 4,000 lines per run |
 | Stage documents | Until the folder is cleared |
 | Library | Until a member deletes the item in VS Code, or an Admin or a Lead takes a shared item back |
@@ -216,4 +243,6 @@ For a computer with approvals on, and only for the kinds it allows: say yes to w
 
 ## Tests
 
-`npm test` at the repository root runs them with the extension's tests: `test/ops-server.test.cjs` (HTTP, roles, storage), `test/ops-web.test.cjs` (the pages in jsdom), and `test/observe-command.test.cjs` (the extension against a real server).
+`npm test` at the repository root runs them with the extension's tests: `test/ops-server.test.cjs` (HTTP, roles, storage), `test/ops-web.test.cjs` (the pages in jsdom), `test/ops-push.test.cjs` (push notifications against a stand-in push service, and the service worker), and `test/observe-command.test.cjs` (the extension against a real server).
+
+The PNG icons are made from `public/icon.svg` by `node server/tools/icons.cjs`; run it again after a change to the SVG.
