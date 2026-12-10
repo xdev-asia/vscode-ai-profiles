@@ -1217,6 +1217,46 @@
           "default": {},
           "markdownDescription": "Extra command prefixes per repository, added to `xdevAi.squad.workerAllowedCommands` for steps in that repository: the two lists are merged, and neither replaces the other. Key by the repository's path in the workspace or by its folder name, for example `{ \"services/billing-api\": [\"dotnet build\", \"dotnet test\"], \"web-portal\": [\"npx vitest run\", \"npx tsc\"] }`."
         },
+        "xdevAi.squad.services": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "start": {
+                "type": "string",
+                "description": "Command that starts the service, run once in the repository's worktree before the first step of a run, such as docker compose up -d db."
+              },
+              "ready": {
+                "type": "string",
+                "description": "Command that exits 0 when the service answers. It is run every 2 seconds until it passes or readySeconds are over."
+              },
+              "stop": {
+                "type": "string",
+                "description": "Command that stops the service. It runs once when the run is finished or removed."
+              },
+              "env": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Variables every worker of the run gets in this repository, such as DATABASE_URL. They win over a .env value of the same name."
+              },
+              "readySeconds": {
+                "type": "number",
+                "default": 60,
+                "minimum": 1,
+                "maximum": 600,
+                "description": "How long to wait for the ready command to pass."
+              }
+            },
+            "required": [
+              "start"
+            ],
+            "additionalProperties": false
+          },
+          "default": {},
+          "markdownDescription": "A service the tests of a repository need, started for each run, such as a database. Key by the repository's path in the workspace or by its folder name (`\".\"` is the workspace's first folder), for example `{ \"services/api\": { \"start\": \"docker compose up -d db\", \"ready\": \"docker compose exec -T db pg_isready\", \"stop\": \"docker compose rm -sf db\", \"env\": { \"DATABASE_URL\": \"postgres://localhost/app_${runId}\" } } }`. `${runId}` is replaced by the first 8 characters of the run's id in `start`, `ready`, `stop` and `env`, so a name can be unique per run. `start`, `ready` and `stop` follow the rules of the allowed commands (one command, no pipes or quotes) and run in the repository's worktree; the setting is yours, so workers and plans cannot change it. A name in `env` that would change the worker's account or paths (`ANTHROPIC_*`, `CLAUDE_*`, `PATH`, `HOME`, `USERPROFILE`, `NODE_OPTIONS`, …) leaves the whole entry unused. Nothing runs in an untrusted workspace."
+        },
         "xdevAi.squad.mergeRequests": {
           "type": "string",
           "enum": [

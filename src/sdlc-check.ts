@@ -35,13 +35,18 @@ export function runCheck(cwd: string, command: string, signal: AbortSignal, time
       stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32'
     });
     let grace: ReturnType<typeof setTimeout> | undefined;
+    /** Set when the command itself ended; a process it left behind may still hold the pipes, and `close` waits for them. */
+    let exited: { code: number | null } | undefined;
+    let afterExit: ReturnType<typeof setTimeout> | undefined;
     /**
      * Ends the shell and every process under it. The shell starts its own children: ending only cmd.exe leaves the
      * command running, and `close` waits for the pipes that command holds. So the result does not wait for `close`
      * longer than the grace period: a command that will not end must not keep the run busy.
      */
     const stop = () => {
-      if (grace || child.exitCode !== null) return;
+      if (grace) return;
+      // The command ended by itself, such as a start command that left a service running: that is its result, and what it left is not ours to end.
+      if (exited) return finish(exited.code);
       grace = setTimeout(() => finish(null), stopGraceMs);
       try {
         if (process.platform === 'win32' && child.pid) {
@@ -53,11 +58,12 @@ export function runCheck(cwd: string, command: string, signal: AbortSignal, time
       }
     };
     const timer = setTimeout(() => {
+      if (exited) return;
       output += `\n[xDev] Stopped after ${Math.round(timeoutMs / 1000)} seconds.`;
       stop();
     }, timeoutMs);
     const abort = () => {
-      output += '\n[xDev] Stopped.';
+      if (!exited) output += '\n[xDev] Stopped.';
       stop();
     };
     signal.addEventListener('abort', abort, { once: true });
@@ -66,6 +72,7 @@ export function runCheck(cwd: string, command: string, signal: AbortSignal, time
       settled = true;
       clearTimeout(timer);
       clearTimeout(grace);
+      clearTimeout(afterExit);
       signal.removeEventListener('abort', abort);
       // A command that was stopped has no exit code of its own, whatever the way it was ended left behind.
       resolve({ code: grace ? null : code, output: checkOutput(output), ms: Date.now() - started });
@@ -75,6 +82,12 @@ export function runCheck(cwd: string, command: string, signal: AbortSignal, time
     child.on('error', error => {
       output += `\n${error.message}`;
       finish(null);
+    });
+    // The result does not wait for pipes that a process left behind holds, longer than the grace period.
+    child.on('exit', (code, killedBy) => {
+      if (grace || settled) return;
+      exited = { code: killedBy ? null : code };
+      afterExit = setTimeout(() => finish(exited!.code), stopGraceMs);
     });
     child.on('close', (code, killedBy) => finish(killedBy ? null : code));
     if (signal.aborted) abort();

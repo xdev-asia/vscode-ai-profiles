@@ -18,6 +18,7 @@ import { artifactContentLimit, artifactDescriptionLimit, artifactKinds, artifact
 import { approvers, chatPromptLimit, poolModes, workerCli, workerProviders, type LiveActivity, type PoolMode, type DeliveryPlan, type RunRecord, type RunStep, type SquadChat, type SquadChatEntry, type SquadLeftover, type SquadStorage } from './squad-chat';
 import { formatBytes } from './squad-storage';
 import type { DroppedCommand } from './squad-worker';
+import { commandBlock, maskServicesSetting } from './squad-services';
 import {
   maxNoteLength, maxTags, terminalProfileId, terminalProviderIds, type TerminalProfile, type TerminalProfiles, type TerminalProvider
 } from './terminal-profiles';
@@ -249,6 +250,9 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
   const requireManage = () => {
     if (level() !== 'manage') throw new Error('Account changes are turned off. The user can set xdevAi.mcp.accountControl to manage.');
   };
+  /** What the audit log gets of a call: the values of a service's variables are not written, only their names. */
+  const auditArgs = (name: string, args: Record<string, unknown>): Record<string, unknown> =>
+    name === 'settings_set' && args.key === 'xdevAi.squad.services' ? { ...args, value: maskServicesSetting(args.value) } : args;
   /** A tool that changes accounts: needs the manage level and is written to the audit log. */
   const manageTool = (name: string, description: string, destructive: boolean, properties: Properties,
     run: McpTool['run'], required?: string[]): McpTool =>
@@ -258,11 +262,11 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
         const result = await run(args, signal);
         // A change the user declined did not happen; a request that waits for an answer is recorded when it is answered.
         const outcome = result as { done?: unknown; needsConfirmation?: unknown } | undefined;
-        if (outcome?.done === false && !outcome.needsConfirmation) host?.audit?.(name, false, args, new Error('Declined by the user.'));
-        else host?.audit?.(name, true, args);
+        if (outcome?.done === false && !outcome.needsConfirmation) host?.audit?.(name, false, auditArgs(name, args), new Error('Declined by the user.'));
+        else host?.audit?.(name, true, auditArgs(name, args));
         return result;
       } catch (error) {
-        host?.audit?.(name, false, args, error);
+        host?.audit?.(name, false, auditArgs(name, args), error);
         throw error;
       }
     }, required);
@@ -589,8 +593,13 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
       value: { description: 'The new value, of the type the setting has. null puts the default back.' }
     }, async ({ key, value }, signal) => {
       const change = needs(host?.setting)(String(key), value);
-      const show = (item: unknown) => clip(item === undefined ? '(default)' : JSON.stringify(item, null, 2), 1_500);
-      return afterYes('settings_set', { key, value }, `Change the setting ${String(key)}?`, `From:\n${show(change.from)}\n\nTo:\n${show(value ?? undefined)}`, 'Change Setting', signal,
+      // A setting that holds commands shows them first, one to a line, so that they cannot sit beyond the cut of the JSON.
+      const commands = commandBlock(String(key), value ?? undefined);
+      if (commands.tooMany) throw new Error('Too many commands to show for a confirmation. Change the setting in VS Code.');
+      // The client sees the first 4,000 characters: what is cut is the JSON after the commands and the sentence that says they run.
+      const room = Math.max(200, Math.min(1_500, Math.floor((3_900 - commands.text.length) / 2)));
+      const showCut = (item: unknown) => clip(item === undefined ? '(default)' : JSON.stringify(item, null, 2), room);
+      return afterYes('settings_set', auditArgs('settings_set', { key, value }), `Change the setting ${String(key)}?`, `${commands.text}From:\n${showCut(change.from)}\n\nTo:\n${showCut(value ?? undefined)}`, 'Change Setting', signal,
         async () => {
           // Checked again: the user may have changed things while this waited.
           await needs(host?.setting)(String(key), value).apply();
@@ -755,6 +764,11 @@ ${item.entry}`, item);
           done: tree.setup.done,
           commands: tree.setup.checks.map(check => ({ command: check.command, exitCode: check.code, ok: check.ok, seconds: Math.round(check.ms / 100) / 10, output: clip(check.output, check.ok ? 300 : 2_000) }))
         }
+      })),
+      // xdevAi.squad.services: what this run started for the tests, and a service that is not used with the reason.
+      services: record.services?.map(item => ({
+        repo: item.repo, started: item.started ? iso(item.started) : undefined, ready: item.ready, stopped: item.stopped ? iso(item.stopped) : undefined,
+        problem: item.problem && clip(item.problem, 500)
       })),
       // The Claude Code session of each headless step, which the user can continue from the run in VS Code.
       sessions: record.sessions.map(({ role, profile, sessionId, repo }) => ({ role, account: profile, sessionId, repo }))

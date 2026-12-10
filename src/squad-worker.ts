@@ -511,14 +511,18 @@ export function terminalArguments(step: { system: string; prompt: string }, syst
     : { args: ['--append-system-prompt-file', systemFile, step.prompt], system: step.system };
 }
 
-export function workerEnvironment(profile: TerminalProfile, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+export function workerEnvironment(profile: TerminalProfile, base: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
+  // Windows reads a name without regard to case, so "anthropic_base_url" is the same variable as "ANTHROPIC_BASE_URL"; elsewhere it is another one.
+  const drop = (name: string) => {
+    for (const key of Object.keys(env)) if (platform === 'win32' ? key.toUpperCase() === name.toUpperCase() : key === name) delete env[key];
+  };
   for (const [key, value] of Object.entries(terminalProfileEnv(profile))) {
-    if (value === null) delete env[key];
-    else env[key] = value;
+    drop(key);
+    if (value !== null) env[key] = value;
   }
-  delete env.CLAUDECODE;
-  delete env.CLAUDE_CODE_ENTRYPOINT;
+  drop('CLAUDECODE');
+  drop('CLAUDE_CODE_ENTRYPOINT');
   return env;
 }
 

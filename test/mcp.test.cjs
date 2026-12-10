@@ -125,7 +125,8 @@ test('MCP account tools follow the access level, confirm risky changes, and neve
   const transcript = [{ kind: 'prompt', text: 'fix the bug' }, { kind: 'text', text: 'Looking.' }];
   const settingSchemas = {
     'xdevAi.squad.maxParallelRuns': { type: 'integer', minimum: 1, maximum: 8 }, 'xdevAi.squad.approver': { type: 'string', enum: ['human', 'ai'] },
-    'xdevAi.mcp.squadControl': { type: 'string' }, 'xdevAi.claudeExecutable': { type: 'string' }
+    'xdevAi.mcp.squadControl': { type: 'string' }, 'xdevAi.claudeExecutable': { type: 'string' },
+    'xdevAi.squad.services': { type: 'object' }
   };
   const settingValues = { 'xdevAi.squad.maxParallelRuns': 2, 'xdevAi.squad.approver': 'human', 'xdevAi.mcp.squadControl': 'off', 'xdevAi.claudeExecutable': '' };
   let pool;
@@ -258,6 +259,32 @@ test('MCP account tools follow the access level, confirm risky changes, and neve
   assert.deepEqual(await call('settings_set', { key: 'xdevAi.squad.maxParallelRuns', value: 4 }), { done: true });
   assert.equal(settingValues['xdevAi.squad.maxParallelRuns'], 4);
   await call('settings_set', { key: 'xdevAi.squad.maxParallelRuns', value: null });
+  // A setting that holds commands shows them first, so that they cannot sit beyond the cut of the JSON, and its audit entry has no variable value.
+  const some = count => Object.fromEntries(Array.from({ length: count }, (_, at) => [`repo${at}`, { start: `docker compose -p x${at} up -d db`, env: { DATABASE_URL: `postgres://user:hunter2-${at}@db/app` } }]));
+  const sentence = 'xDev AI runs these commands on this computer when a run starts.';
+  const services = some(20);
+  await call('settings_set', { key: 'xdevAi.squad.services', value: services });
+  const shown = confirmations.at(-1).detail;
+  assert.ok(JSON.stringify(services, null, 2).length > 1_500, 'the value is longer than the cut');
+  assert.match(shown, /"repo0" start: "docker compose -p x0 up -d db"\n"repo0" env: DATABASE_URL\n"repo1" start:/);
+  assert.ok(shown.indexOf('"repo19" start: "docker compose -p x19 up -d db"') < shown.indexOf(sentence));
+  assert.ok(shown.indexOf(sentence) < shown.indexOf('From:'));
+  assert.doesNotMatch(JSON.stringify(audited), /hunter2/);
+  assert.match(JSON.stringify(audited.filter(entry => entry.action.startsWith('settings_set'))), /<DATABASE_URL>/);
+  // More command lines than a confirmation shows: not confirmed through MCP, and nothing asked.
+  const asked = confirmations.length;
+  const refused = await invoke('settings_set', { key: 'xdevAi.squad.services', value: some(40) });
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /Too many commands to show for a confirmation\. Change the setting in VS Code\./);
+  assert.equal(confirmations.length, asked);
+  // What the client reads is cut at 4,000 characters: the JSON after the commands is cut, not the commands or the sentence.
+  await call('settings_set', { key: 'xdevAi.squad.services', value: some(25) });
+  await call('settings_set', { key: 'xdevAi.squad.services', value: some(26) });
+  const cut = confirmations.at(-1).detail;
+  assert.ok(cut.length <= 4_000, `the text has ${cut.length} characters`);
+  assert.ok(cut.includes('"repo25" start: "docker compose -p x25 up -d db"') && cut.includes(sentence));
+  assert.match(cut, /From:\n[\s\S]*…[\s\S]*To:\n/);
+  await call('settings_set', { key: 'xdevAi.squad.services', value: null });
   assert.equal(settingValues['xdevAi.squad.maxParallelRuns'], undefined);
   for (const [key, value] of [['xdevAi.mcp.squadControl', 'run'], ['xdevAi.claudeExecutable', 'C:/x.exe'], ['xdevAi.nope', 1],
     ['xdevAi.squad.maxParallelRuns', 99], ['xdevAi.squad.maxParallelRuns', 'two'], ['xdevAi.squad.approver', 'nobody']]) {

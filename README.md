@@ -298,6 +298,20 @@ Assign a **Claude Code** terminal account (instead of an API profile) to a role 
   ```
 
   The run shows each command's exit code and the end of its output. A failing command fails the step, with the command and its output in the step's summary, and no worker starts. Fix the command and run the step again. Setup commands do not run in an untrusted workspace.
+- **Give the tests a service.** Tests that need a database cannot run in a worktree that has none. `xdevAi.squad.services` starts a service for each run, keyed by the repository's path or folder name (`"."` is the workspace's first folder):
+
+  ```json
+  "xdevAi.squad.services": {
+    "ai-studio": {
+      "start": "docker compose -p xdev-${runId} up -d db",
+      "ready": "docker compose -p xdev-${runId} exec -T db pg_isready",
+      "stop": "docker compose -p xdev-${runId} rm -sf db",
+      "env": { "DATABASE_URL": "postgres://app@localhost:5432/test_${runId}" }
+    }
+  }
+  ```
+
+  `start` runs once in the repository's worktree before the first step of the run; `ready` runs every 2 seconds until it exits 0 or `readySeconds` (60 by default, at most 600) are over; `stop` runs when the run is finished or removed. If `start` fails or `ready` never passes, the step does not start and its summary names the command and the end of its output. `env` is given to every worker of the run in that repository, over a `.env` value of the same name, and the worker is told the names, never the values. The verify commands (**Run Checks**, `xdev_squad_verify`, the Verify stage) get the service as well: one that the run has running is used, otherwise it is started for the checks and stopped after them. In all four, `${runId}` is the first 8 characters of the run's id, so a database name can be unique per run; nothing else is expanded. The commands follow the rules of the allowed commands (one command, no pipes, quotes or redirects) and come from your settings: a trusted workspace's own settings file can supply them too, as it can the verify commands. `stop` and a later `start` run files of the worktree, which a worker may have changed. Give each run its own Compose project with `-p xdev-${runId}`: without it Compose names the project after the folder, and runs that use alike-named folders would share one database. A service that is still running is asked with its `ready` command before each step and before the checks, and is started again when it does not answer. The commands, the time limit and Stop end `start` as they end any check, but a process that `start` left running is not ended with it. Finish, Remove and the other changes to a run wait while its checks run. On Windows, names of variables are compared without regard to case. A service should run detached with a log of its own (a wrapper script, or `docker compose up -d`): the record of a started service survives a window reload, but a service that writes to the output it got from `start` can end when the window reloads, and `ready` then starts it again at the next step. A start that its time limit ends gets one `stop`, a `stop` that fails is kept as the problem of the service on the run, and the values of `env` that are 4 characters or longer are hidden as `<NAME>` wherever the output of a service command is kept or shown. A name such as `PATH`, `HOME`, `NODE_OPTIONS`, `ANTHROPIC_*` or `CLAUDE_*` in `env` leaves the whole entry unused, and the chat says why. xDev AI does not start containers itself, and nothing runs in an untrusted workspace.
 - **Commit messages.** Implement writes the commit message of its change. It follows `xdevAi.squad.commitConvention` (for example `Conventional Commits: type(scope): subject`), else the repository's `CLAUDE.md`, `CONTRIBUTING.md`, or `git log`. A run without one is committed with its title. xDev adds the lines of `xdevAi.squad.commitTrailers`, such as `Co-Authored-By: Name <mail>`, to the commit of each run and to the release commit, without repeating a line that is already there. Merge commits get no trailers.
 
 **Spend fewer tokens.**
@@ -394,6 +408,7 @@ The reviewer is the account assigned to Lead and must differ from the account th
 | `xdevAi.squad.workerAllowedCommands` | `npm test`, `npm run build`, `npm run lint` | Command prefixes Implement and Tests may run, as text or `{ "cwd", "command" }`. Read-only git is always allowed. |
 | `xdevAi.squad.repositoryAllowedCommands` | `{}` | Commands per repository, added to `workerAllowedCommands`. |
 | `xdevAi.squad.worktreeSetupCommands` | `[]` | Commands that run once in each new worktree before its first worker, such as `uv sync` or `npm ci`. A failure fails the step. |
+| `xdevAi.squad.services` | `{}` | A service per repository for the tests of a run, such as a database: `start`, `ready`, `stop`, `env`, `readySeconds`. See **Give the tests a service**. |
 | `xdevAi.squad.commitConvention` | `""` | How Implement writes commit messages. Empty: the repository's own convention. |
 | `xdevAi.squad.commitTrailers` | `[]` | Lines added to each run's commit and the release commit, such as `Co-Authored-By: Name <mail>`. |
 | `xdevAi.squad.workerBudgetUsd` | `1` | `--max-budget-usd` for each worker run. `0` turns the cap off. |

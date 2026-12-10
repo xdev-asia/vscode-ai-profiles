@@ -561,6 +561,74 @@ exports.run = async () => {
     }
   });
 
+  await commandsStep('a declared service starts in the worktree before the worker, the worker gets its variable with the run\'s short id, and the end of the run stops it once', async () => {
+    // The stop command writes outside the worktree, to a file the step can read after the run is gone. Plain commands only:
+    // the allowed-command rules refuse quotes, so the stand-in is a script of the project and not a node one-liner.
+    const outside = join(require('node:path').dirname(process.env.XDEV_E2E_WORKER_LOG), 'service-stopped-${runId}.txt').replace(/\\/g, '/');
+    await squadSettings({
+      services: { '.': { start: 'node api/service.cjs start', ready: 'node api/service.cjs ready', stop: `node api/service.cjs stop ${outside}`, readySeconds: 20, env: { E2E_SERVICE_URL: 'stand-in://${runId}' } } }
+    });
+    const { client: session, call } = await client();
+    try {
+      const { plan } = await call('xdev_squad_submit_plan', {
+        request: 'Trial: a service the tests need', summary: 'Two tasks, so that the run is still open after the first',
+        tasks: [{ role: 'Implement', brief: 'Create SERVICE.md.', account }, { role: 'Implement', brief: 'Create SERVICE2.md.', account }]
+      });
+      const { run } = await within(call('xdev_squad_approve_plan', { planId: plan.id }), 60_000, 'Approving the plan');
+      const short = run.id.slice(0, 8).toLowerCase();
+      const stopped = outside.replace('${runId}', short);
+      if (existsSync(stopped)) throw new Error('the stop marker exists before the run');
+      const state = await within(call('xdev_squad_run_step', { runId: run.id, waitSeconds: 60 }), 70_000, 'The step');
+      if (state.run.steps[0].status !== 'done') throw new Error(`the step did not finish: ${JSON.stringify(state.run.steps[0])}`);
+      const [received] = workerRuns('SERVICE.md');
+      if (!received) throw new Error('the worker did not run');
+      if (received.serviceUrl !== `stand-in://${short}`) throw new Error(`the worker's E2E_SERVICE_URL is ${JSON.stringify(received.serviceUrl)}, not stand-in://${short}`);
+      if (!received.serviceUp) throw new Error('the start command had not run in the worktree when the worker started');
+      if (!/E2E_SERVICE_URL/.test(received.system) || received.system.includes(short)) throw new Error(`the worker's instructions: ${received.system.slice(-300)}`);
+      const running = await call('xdev_squad_run', { runId: run.id });
+      const service = running.services?.[0];
+      // The run has a second task, so it is open: the service runs and has not been stopped.
+      if (running.status !== 'active') throw new Error(`the run closed after its first task: ${running.status}`);
+      if (!service?.started || service.ready !== true || service.stopped) throw new Error(`the run's services: ${JSON.stringify(running.services)}`);
+      if (!existsSync(join(running.repositories[0].worktree, '.service-up'))) throw new Error('the start marker is not in the worktree');
+      if (existsSync(stopped)) throw new Error('the service was stopped before the run ended');
+
+      // The second task runs with the same service; the run ends with it, and that stops the service.
+      const second = await within(call('xdev_squad_run_step', { runId: run.id, waitSeconds: 60 }), 70_000, 'The second step');
+      if (second.run.steps[1].status !== 'done') throw new Error(`the second step did not finish: ${JSON.stringify(second.run.steps[1])}`);
+      const [again] = workerRuns('SERVICE2.md');
+      if (!again || again.serviceUrl !== `stand-in://${short}` || !again.serviceUp) throw new Error(`the second worker: ${JSON.stringify(again && { url: again.serviceUrl, up: again.serviceUp })}`);
+      const closed = second.run.status === 'active' ? (await within(call('xdev_squad_finish_run', { runId: run.id }), 60_000, 'Finishing the run')).run : second.run;
+      const lines = () => (existsSync(stopped) ? readFileSync(stopped, 'utf8') : '').split('\n').filter(Boolean);
+      await until(() => lines().length >= 1, 10_000, 'The stop marker');
+      if (lines().length !== 1) throw new Error(`stop ran ${lines().length} times`);
+      const after = await call('xdev_squad_run', { runId: closed.id });
+      if (!after.services?.[0]?.stopped) throw new Error(`the run's services after Finish: ${JSON.stringify(after.services)}`);
+
+      // The checks of the finished run start the service again, give the verify command its variable, and stop it afterwards.
+      const sdlc = vscode.workspace.getConfiguration('xdevAi.sdlc');
+      await sdlc.update('verifyCommands', ['node api/service.cjs verify'], vscode.ConfigurationTarget.Global);
+      try {
+        const verified = await within(call('xdev_squad_verify', { runId: run.id, waitSeconds: 60 }), 70_000, 'The checks');
+        if (!verified.finished || verified.passed !== true) throw new Error(`the check did not pass with the service: ${JSON.stringify(verified).slice(0, 400)}`);
+      } finally {
+        await sdlc.update('verifyCommands', undefined, vscode.ConfigurationTarget.Global);
+      }
+      await until(() => lines().length >= 2, 10_000, 'The second stop marker');
+      if (lines().length !== 2) throw new Error(`stop ran ${lines().length} times after the checks`);
+
+      const removal = await within(call('xdev_squad_remove_run', { runId: run.id }), 30_000, 'xdev_squad_remove_run');
+      if (removal.needsConfirmation !== true) throw new Error(`removing the run did not ask: ${JSON.stringify(removal)}`);
+      const removed = await within(call('xdev_confirm', { confirmId: removal.confirmId, approve: true }), 60_000, 'Removing the run');
+      if (removed.done === false) throw new Error(`the run was not removed: ${JSON.stringify(removed)}`);
+      if (lines().length !== 2) throw new Error(`stop ran ${lines().length} times after Remove`);
+      return `the worker got stand-in://${short}`;
+    } finally {
+      await squadSettings({ services: undefined });
+      await session.close();
+    }
+  });
+
   await commandsStep('xdev_squad_wait takes waitSeconds, and a wrong argument is named with the valid ones', async () => {
     if (!monorepoRun) throw new Error('the run of the earlier step is missing');
     const { client: session, call } = await client();

@@ -43,7 +43,17 @@ for (const key of Object.keys(process.env)) if (/^(VSCODE_|ELECTRON_|CLAUDE|ANTH
     writeFileSync(join(folder, 'api', 'setup.cjs'), "require('node:fs').writeFileSync('.setup-ran', process.cwd());\nconsole.log('set up in ' + process.cwd());\n");
     writeFileSync(join(folder, 'api', 'check.cjs'), "console.log('checked in ' + process.cwd());\n");
     writeFileSync(join(folder, 'api', 'broken.cjs'), "console.error('the setup is broken');\nprocess.exit(3);\n");
-    writeFileSync(join(folder, '.gitignore'), '.setup-ran\n');
+    // A stand-in service: `start` leaves a marker in its folder, `ready` passes while the marker is there, `verify` passes while it is there and the service variable is set, `stop` appends a line to the file it is given.
+    writeFileSync(join(folder, 'api', 'service.cjs'), [
+      "const { appendFileSync, existsSync, writeFileSync } = require('node:fs');",
+      "const [action, target] = process.argv.slice(2);",
+      "if (action === 'start') writeFileSync('.service-up', process.cwd());",
+      "else if (action === 'ready') process.exit(existsSync('.service-up') ? 0 : 1);",
+      "else if (action === 'verify') process.exit(process.env.E2E_SERVICE_URL && existsSync('.service-up') ? 0 : 1);",
+      "else if (action === 'stop') appendFileSync(target, 'stopped from ' + process.cwd() + '\\n');",
+      "else process.exit(2);",
+      ''].join('\n'));
+    writeFileSync(join(folder, '.gitignore'), '.setup-ran\n.service-up\n');
   }
   git('add', '.');
   git('config', 'user.name', 'xDev e2e');
