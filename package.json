@@ -1432,7 +1432,7 @@
               "from"
             ]
           },
-          "markdownDescription": "How each repository deploys, for **Deploy** on a pushed Squad run, for example `{ \"services/api\": { \"from\": \"dev\", \"to\": \"build-dev\", \"health\": \"https://api.dev.example.com/healthz\", \"open\": \"https://shop.dev.example.com\" } }`. Deploy opens a GitLab merge request from → to after you confirm; merging it is up to you. **Check health** calls the health address. With `open`, the operations web shows that address with the run, and a QR code of it once the health address answers 2xx after the deploy; for 30 minutes after a deploy, the window that asked for it calls the health address once a minute until it does. `open` is the address of the environment, so it also shows what else was merged there."
+          "markdownDescription": "How each repository deploys, for **Deploy** on a pushed Squad run, for example `{ \"services/api\": { \"from\": \"dev\", \"to\": \"build-dev\", \"health\": \"https://api.dev.example.com/healthz\", \"open\": \"https://shop.dev.example.com\" } }`. Deploy opens a GitLab merge request from → to after you confirm; merging it is up to you. **Check health** calls the health address. For 2 hours after a deploy, the window that asked for it follows it in GitLab with `glab` (`xdevAi.sdlc.gitlabCli`) once a minute: the merge request, then its pipeline, and once this run's version is live, the health address. With `open`, the operations web shows that address with the run, and a QR code of it only when the version is live and the health address answers 2xx. `open` is the address of the environment, so it also shows what else was merged there."
         },
         "xdevAi.squad.cleanupAfterDays": {
           "type": "number",

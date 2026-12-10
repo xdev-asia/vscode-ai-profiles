@@ -759,10 +759,12 @@ ${item.entry}`, item);
       repositories: record.trees?.map(tree => ({
         repo: tree.target, branch: tree.branch, worktree: tree.path, commit: tree.commit, stat: tree.stat, filesChanged: tree.files,
         pushed: Boolean(tree.pushed), merged: Boolean(tree.merged),
-        // xdev_squad_deploy's merge request, the address that opens what it deployed, and the last health status.
+        // xdev_squad_deploy's merge request, the address that opens what it deployed, the last health status, and what GitLab
+        // says of the deploy: its state, when it was merged and went live, its pipeline, and why the state is unknown.
         deploy: tree.deploy?.from ? {
           from: tree.deploy.from, to: tree.deploy.to, mergeRequest: tree.deploy.url, open: tree.deploy.open, at: iso(tree.deploy.time),
-          health: tree.deploy.health && { status: tree.deploy.health.status, at: iso(tree.deploy.health.time) }
+          health: tree.deploy.health && { status: tree.deploy.health.status, at: iso(tree.deploy.health.time) },
+          state: tree.deploy.state, mergedAt: iso(tree.deploy.mergedAt), liveAt: iso(tree.deploy.liveAt), pipeline: tree.deploy.pipeline, reason: tree.deploy.reason
         } : undefined,
         // xdevAi.squad.worktreeSetupCommands run before the first worker; a failed one stops the step.
         setup: tree.setup && {
@@ -940,7 +942,7 @@ ${item.entry}`, item);
         runs: snapshot.runs.map(record => runView(record, true))
       };
     }),
-    squadReadTool('squad_run', 'Read one Squad run: each step’s brief, account, status, result summary, changed files and AI review, the branch and worktree of each repository and its deploy (merge request, the address to open, last health status), the Claude Code session id of each headless step, and the latest messages. Set changes to true for the file diffs.', {
+    squadReadTool('squad_run', 'Read one Squad run: each step’s brief, account, status, result summary, changed files and AI review, the branch and worktree of each repository and its deploy (merge request, the address to open, last health status, and its state from GitLab: waiting, closed, deploying, pipelineFailed, deployed, up, down or unknown), the Claude Code session id of each headless step, and the latest messages. Set changes to true for the file diffs.', {
       ...runArg, changes: { type: 'boolean', description: 'Also return the changed files with their diffs.' }
     }, async ({ runId, changes }) => {
       const record = findRun(runId);
@@ -1216,7 +1218,7 @@ ${item.entry}`, item);
     }, async ({ runId, target, title }, signal) => deliver('squad_push', { runId, target, title }, await delivery().push(findRun(runId).id, {
       target: typeof target === 'string' && target.trim() ? target : undefined, title: typeof title === 'string' && title.trim() ? title : undefined
     }), signal), ['runId']),
-    squadRunTool('squad_deploy', 'Ask for a deploy of a pushed run: for each repository with a deploy target (xdevAi.squad.deployTargets), opens a GitLab merge request from → to and checks health. Merging that request, which starts the pipeline, stays with people in GitLab. Always asks the user first.', runArg,
+    squadRunTool('squad_deploy', 'Ask for a deploy of a pushed run: for each repository with a deploy target (xdevAi.squad.deployTargets), opens a GitLab merge request from → to and checks health. Merging that request, which starts the pipeline, stays with people in GitLab; this window then follows the request and its pipeline with glab for 2 hours (see xdev_squad_run). Always asks the user first.', runArg,
       async ({ runId }, signal) => deliver('squad_deploy', { runId }, await delivery().deploy(findRun(runId).id), signal), ['runId']),
     squadRunTool('squad_team_answer', 'Answer a teammate\'s request from xdev_squad_team_requests: apply runs it on this machine (approving a plan or a stage, or answering a step), decline tells the teammate no. Always asks the user first; never answer for them.', {
       requestId: { type: 'string', maxLength: 80 },
@@ -1399,7 +1401,7 @@ ${item.entry}`, item);
         return { freedBytes, removedRuns, removedFolders, removedTranscriptFolders: transcriptFolders, keptBranches };
       }, squadStillRuns);
     }, []),
-    squadRunTool('squad_health','Call the health address of each deployed repository of a run (xdevAi.squad.deployTargets) and record the HTTP status.', runArg, async ({ runId }) => {
+    squadRunTool('squad_health','Call the health address of each deployed repository of a run (xdevAi.squad.deployTargets) and record the HTTP status. A deploy whose watch in GitLab had stopped is followed again for 2 hours.', runArg, async ({ runId }) => {
       const results = await needs(delivery().health)(findRun(runId).id);
       return { health: results, run: runView(findRun(runId)) };
     }),

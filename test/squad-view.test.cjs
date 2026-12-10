@@ -246,50 +246,96 @@ test('Stop of the Squad view ends the checks of a run with their command, and re
   assert.equal(chat.snapshot().runs[0].check.state, 'unchecked');
 });
 
-test('a deploy with an address to open keeps the address, and the window calls the health address each minute until it answers 2xx', { timeout: 60_000 }, async t => {
+/** Waits, without the timers a test may stand in for, until `done` holds; fails with `what` after 10 seconds. */
+async function settle(done, what) {
+  const end = Date.now() + 10_000;
+  while (!done() && Date.now() < end) await new Promise(resolve => setImmediate(resolve));
+  assert.ok(done(), `waited 10 seconds for ${what}`);
+}
+const pause = () => settle((end => () => Date.now() > end)(Date.now() + 200), 'a pause');
+
+test('after a deploy the window follows it with glab, in the repository, on the host of the run\'s merge request, until this run\'s version answers; Check health starts it again', { timeout: 60_000 }, async t => {
   const http = require('node:http');
+  const { readFileSync } = require('node:fs');
   let status = 503, calls = 0;
   const server = http.createServer((_request, response) => { calls++; response.writeHead(status).end(); });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
   const health = `http://127.0.0.1:${server.address().port}/healthz`;
   const deployTargets = { '.': { from: 'main', health, open: 'https://shop.dev.example.com/' } };
-  const { chat, repo, sh } = squadWithRun(t, undefined, { deployTargets }, { pushed: { remote: 'origin', target: 'main', time: 3 } });
+  const request = 'https://gitlab.example.com/shop/api/-/merge_requests/7';
+  // glab is the setting xdevAi.sdlc.gitlabCli: here Node, which runs the file "api" of the folder it starts in.
+  const { chat, repo, sh } = squadWithRun(t, undefined, { deployTargets, gitlabCli: process.execPath },
+    { pushed: { remote: 'origin', target: 'main', url: request, mergeRequest: true, time: 3 } });
   // The run's work is on main, and merging into main is this repository's deploy.
   sh(repo, 'push', '--quiet', 'origin', 'xdev/squad/1:main');
+  const merge = sh(repo, 'rev-parse', 'xdev/squad/1');
+  const pipeline = { id: 5, status: 'running', web_url: 'https://gitlab.example.com/shop/api/-/pipelines/5', updated_at: '2026-12-10T08:00:00.000Z' };
+  const gitlab = { request: { state: 'merged', target_branch: 'main', merged_at: new Date().toISOString(), merge_commit_sha: merge }, pipelines: [pipeline] };
+  const answer = () => writeFileSync(join(repo, 'answers.json'), JSON.stringify(gitlab));
+  answer();
+  writeFileSync(join(repo, 'api'), [
+    "const { appendFileSync, readFileSync } = require('node:fs');",
+    "const { join } = require('node:path');",
+    "appendFileSync(join(__dirname, 'calls.log'), JSON.stringify(process.argv.slice(2)) + '\\n');",
+    "const answers = JSON.parse(readFileSync(join(__dirname, 'answers.json'), 'utf8'));",
+    "process.stdout.write(JSON.stringify(process.argv.at(-1).includes('/pipelines?') ? answers.pipelines : answers.request));"
+  ].join('\n'));
+  const glab = () => readFileSync(join(repo, 'calls.log'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
   const plan = await chat.delivery.deploy('r1');
   assert.equal(plan.label, 'Check health');
 
   // A minute passes when the test says so. setImmediate is left as it is, for waiting on what a call does.
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const settle = async done => {
-    const end = Date.now() + 10_000;
-    while (!done() && Date.now() < end) await new Promise(resolve => setImmediate(resolve));
+  const minute = async (done, what) => {
+    t.mock.timers.tick(60_000);
+    if (done) await settle(done, what);
+    // The watch sets its next minute once it recorded this one.
+    await pause();
   };
   await plan.apply();
   const deploy = () => chat.run('r1').trees[0].deploy;
   assert.equal(deploy().open, 'https://shop.dev.example.com/');
-  assert.deepEqual([calls, deploy().health.status, deploy().health.url], [1, 503, health], 'the check right after the deploy');
+  await settle(() => deploy().state === 'deploying', 'the first look, right after the deploy');
+  assert.deepEqual(glab(), [['--hostname', 'gitlab.example.com', 'projects/shop%2Fapi/merge_requests/7'], ['--hostname', 'gitlab.example.com', `projects/shop%2Fapi/pipelines?sha=${merge}&ref=main`]]);
+  assert.deepEqual([deploy().pipeline, deploy().liveAt], [{ status: 'running', url: pipeline.web_url }, undefined]);
+  assert.deepEqual([calls, deploy().health.status], [1, 503], 'the check right after the deploy is about the version before: it makes no state');
+  await pause();
 
-  // A minute passes once the watch waits for it: after it recorded what the call before answered.
-  const minute = async () => {
-    const recorded = deploy().health.time;
-    t.mock.timers.tick(60_000);
-    await settle(() => deploy().health.time !== recorded);
-    const end = Date.now() + 200;
-    await settle(() => Date.now() > end);
-  };
-  await minute();
-  assert.deepEqual([calls, deploy().health.status], [2, 503], 'a minute later');
+  pipeline.status = 'success';
+  answer();
+  await minute(() => deploy().state === 'down', 'the pipeline passing');
+  assert.deepEqual([deploy().liveAt, deploy().pipeline.status, deploy().health.status, calls, glab().length], [Date.parse(pipeline.updated_at), 'success', 503, 2, 3]);
   status = 200;
-  await minute();
-  assert.equal(deploy().health.status, 200);
-  assert.ok(deploy().health.time >= deploy().time, 'the answer is from after the deploy');
-  for (let count = 0; count < 5; count++) {
-    t.mock.timers.tick(60_000);
-    const end = Date.now() + 200;
-    await settle(() => Date.now() > end);
-  }
-  assert.equal(calls, 3, 'no call after the first 2xx');
+  await minute(() => deploy().state === 'up', 'a 2xx');
+  assert.deepEqual([deploy().health.status, calls], [200, 3]);
+  for (let count = 0; count < 5; count++) await minute();
+  assert.deepEqual([calls, glab().length], [3, 3], 'nothing after the first 2xx');
+
+  // Check health calls the address and starts the watch again: the version is live, so its next look is a minute later, at the health address only.
+  assert.deepEqual(await chat.delivery.health('r1'), ['.: 200']);
+  assert.deepEqual([calls, deploy().state], [4, 'up']);
+  await minute(() => calls === 5, 'the watch started again');
+  for (let count = 0; count < 3; count++) await minute();
+  assert.deepEqual([calls, glab().length, deploy().state], [5, 3, 'up']);
   t.mock.timers.reset();
+});
+
+test('with a deploy branch the deploy merge request is followed, not the run\'s own: one GitLab gave no link for makes the version unknown, and glab is not asked', { timeout: 60_000 }, async t => {
+  const { existsSync } = require('node:fs');
+  const deployTargets = { '.': { from: 'main', to: 'build', open: 'https://shop.dev.example.com/' } };
+  const { chat, repo, sh } = squadWithRun(t, undefined, { deployTargets, mergeRequests: 'gitlab', gitlabCli: process.execPath },
+    { pushed: { remote: 'origin', target: 'main', url: 'https://gitlab.example.com/shop/api/-/merge_requests/7', mergeRequest: true, time: 3 } });
+  sh(sh(repo, 'remote', 'get-url', 'origin'), 'config', 'receive.advertisePushOptions', 'true');
+  sh(repo, 'push', '--quiet', 'origin', 'main:build', 'xdev/squad/1:main');
+  writeFileSync(join(repo, 'api'), "require('node:fs').appendFileSync(require('node:path').join(__dirname, 'calls.log'), 'called\\n');");
+  const plan = await chat.delivery.deploy('r1');
+  assert.equal(plan.label, 'Open deploy merge request');
+  await plan.apply();
+  const deploy = () => chat.run('r1').trees[0].deploy;
+  await settle(() => deploy().state, 'the first look');
+  // A local remote prints no merge request link; GitLab does.
+  assert.deepEqual([deploy().to, deploy().url, deploy().state, deploy().reason], ['build', undefined, 'unknown', 'The link of the merge request cannot be read.']);
+  await pause();
+  assert.equal(existsSync(join(repo, 'calls.log')), false);
 });

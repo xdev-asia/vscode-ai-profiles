@@ -42,7 +42,7 @@ import { defaultSkills } from './default-skills';
 import { execCli, runCheck, writeChangelog } from './sdlc-check';
 import { commentIssue, fetchIssue, parseIssueRef, type IssueClis, type IssueRef } from './sdlc-issues';
 import { readSpecFile } from './spec-kit';
-import { HealthWatches, healthy, readOpen } from './deploy-link';
+import { DeployWatches, GlabMissing, readOpen } from './deploy-link';
 
 const viewId = 'xdevAi.squad';
 type SquadTab = 'chat' | 'workflow' | 'customizations' | 'memory' | 'project' | 'mcp';
@@ -342,14 +342,14 @@ function issueClis(): IssueClis {
   return { github: config.get<string>('githubCli', 'gh').trim() || 'gh', gitlab: config.get<string>('gitlabCli', 'glab').trim() || 'glab' };
 }
 
-/** Runs gh or glab in the workspace folder, and says how to fix a missing CLI or a missing sign-in. */
-function issueExec(provider: IssueRef['provider']) {
+/** Runs gh or glab in a folder (the workspace folder by default), and says how to fix a missing CLI or a missing sign-in. */
+function issueExec(provider: IssueRef['provider'], folder?: string) {
   const cli = provider === 'github' ? 'GitHub CLI (gh)' : 'GitLab CLI (glab)';
   const setting = provider === 'github' ? 'xdevAi.sdlc.githubCli' : 'xdevAi.sdlc.gitlabCli';
   return async (command: string, args: readonly string[], input?: string) => {
     if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace to read or comment on issues.');
     try {
-      return await execCli(command, args, { cwd: workspaceFolder(), input, timeoutMs: 30_000, product: { name: cli, setting } });
+      return await execCli(command, args, { cwd: folder ?? workspaceFolder(), input, timeoutMs: 30_000, product: { name: cli, setting } });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (/was not found/.test(message)) throw new Error(`${message} Install the ${cli} on the workspace host, or set ${setting} to its path.`);
@@ -357,6 +357,20 @@ function issueExec(provider: IssueRef['provider']) {
       throw new Error(message);
     }
   };
+}
+
+/**
+ * `glab api <endpoint>` on a GitLab host, with the glab and the sign-in that read issues (xdevAi.sdlc.gitlabCli), in the
+ * repository's folder. A glab that cannot run here is a GlabMissing: asking again would not help.
+ */
+async function glabApi(folder: string, host: string, endpoint: string): Promise<string> {
+  try {
+    return await issueExec('gitlab', folder)(issueClis().gitlab, ['api', '--hostname', host, endpoint]);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/was not found|\.cmd script|Trust this workspace/.test(message)) throw new GlabMissing(message);
+    throw error;
+  }
 }
 
 function checkTimeoutMs(): number {
@@ -487,8 +501,8 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
   private ready = false;
   private refreshId = 0;
   private actions = Promise.resolve();
-  /** Health calls after a deploy that this window recorded. */
-  private readonly healthWatches = new HealthWatches();
+  /** The deploys this window follows in GitLab: the ones it recorded, and the ones Check health started again. */
+  private readonly deployWatches = new DeployWatches();
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -1274,7 +1288,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     clearTimeout(this.remotePoll);
     clearTimeout(this.pruneTimer);
     clearInterval(this.pruneTimer);
-    this.healthWatches.dispose();
+    this.deployWatches.dispose();
     this.stateWatch?.dispose();
     this.view = undefined;
     this.board?.dispose();
@@ -2309,8 +2323,8 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
             recorded.push(plan.tree.target);
           }
         }
+        for (const repo of recorded) this.watchDeploy(run.id, repo);
         await this.checkHealth(run.id, false);
-        for (const repo of recorded) this.watchHealth(run.id, repo);
         const record = this.teamChat.run(run.id);
         const links = record?.trees?.flatMap(tree => tree.deploy?.url ? [tree.deploy.url] : []) ?? [];
         const health = record?.trees?.flatMap(tree => tree.deploy?.health ? [`${tree.target === '.' ? '' : `${tree.target}: `}health ${tree.deploy.health.status}`] : []) ?? [];
@@ -2319,13 +2333,17 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     };
   }
 
-  /** Calls each deployed repository's health address and records the HTTP status (0 when it does not answer). */
+  /**
+   * Calls each deployed repository's health address and records the HTTP status (0 when it does not answer). A deploy
+   * whose watch had stopped is followed again.
+   */
   private async checkHealth(id: unknown, report: boolean, required = report): Promise<string[]> {
     const run = this.requireRun(id);
     const checks = (run.trees ?? []).flatMap(tree => {
       const health = deployFor(tree.target)?.health;
       return health ? [{ tree, health }] : [];
     });
+    for (const tree of run.trees ?? []) this.watchDeploy(run.id, tree.target, true);
     if (!checks.length) {
       if (required) throw new Error('Set a "health" address for this repository in xdevAi.squad.deployTargets.');
       return [];
@@ -2341,22 +2359,31 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
   }
 
   /**
-   * After a deploy of a repository whose target has an address to open, calls its health address once a minute until
-   * it answers 2xx, for 30 minutes, so the operations web shows the deploy as running without anyone asking. Only this
-   * window watches: the one that recorded the deploy. A newer deploy of the run, or its removal, ends the watch.
+   * Follows a deploy of a repository in GitLab with glab, once a minute for 2 hours, so the operations web knows when this
+   * run's version is live and answers (DeployWatches). The merge request that carries the run to the environment is the
+   * deploy merge request with `to`, else the run's own merge request into `from`. Only this window watches: the one that
+   * recorded the deploy, or where Check health started the watch again (`again`: only when none runs; a minute later
+   * when the version is already live, since the check just called the health address). A newer deploy replaces it.
    */
-  private watchHealth(id: string, repo: string): void {
-    const deploy = this.teamChat.run(id)?.trees?.find(tree => tree.target === repo)?.deploy;
-    if (!deploy?.open || !deployFor(repo)?.health) return;
-    // The check right after the deploy already answered.
-    if (deploy.health && deploy.health.time >= deploy.time && healthy(deploy.health.status)) return;
-    this.healthWatches.watch(`${id}\n${repo}`, async () => {
-      const current = this.teamChat.run(id)?.trees?.find(tree => tree.target === repo)?.deploy;
-      const health = deployFor(repo)?.health;
-      if (current?.time !== deploy.time || !health) return undefined;
-      const status = await callHealth(health);
-      await this.teamChat.recordHealth(id, repo, { url: health, status });
-      return status;
+  private watchDeploy(id: string, repo: string, again = false): void {
+    const key = `${id}\n${repo}`;
+    const tree = this.teamChat.run(id)?.trees?.find(candidate => candidate.target === repo);
+    const deploy = tree?.deploy;
+    if (!tree || !deploy?.from || (again && this.deployWatches.watching(key))) return;
+    const since = deploy.time;
+    this.deployWatches.watch(key, {
+      request: deploy.to ? deploy.url : tree.pushed?.url,
+      // A deploy merge request is always opened on GitLab; a run's own one only when its push opened it there.
+      gitlab: deploy.to ? true : tree.pushed?.mergeRequest === true,
+      branch: deploy.to ?? deploy.from,
+      known: { mergedAt: deploy.mergedAt, liveAt: deploy.liveAt, pipeline: deploy.pipeline },
+      wait: again && deploy.liveAt !== undefined && Boolean(deployFor(repo)?.health),
+      api: (host, endpoint) => glabApi(tree.repo, host, endpoint),
+      health: async () => {
+        const health = deployFor(repo)?.health;
+        return health ? { url: health, status: await callHealth(health) } : undefined;
+      },
+      save: progress => this.teamChat.recordDeployProgress(id, repo, since, progress)
     });
   }
 

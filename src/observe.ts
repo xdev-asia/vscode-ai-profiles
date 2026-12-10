@@ -50,10 +50,14 @@ export interface ObservePayload {
     check?: { state: string; reasons: string[]; actions?: ('merge' | 'push')[] };
     /**
      * What the run deployed, one entry per repository: its branches, the deploy merge request, the address a person
-     * opens, and the last health status. The health address is not sent: it can name an internal path. Not sent for a
-     * run without a deploy.
+     * opens, the last health status, and what GitLab says of the deploy (`state`, when it was merged and went live, and
+     * its pipeline). The health address is not sent: it can name an internal path; nor why a state is unknown. Not sent
+     * for a run without a deploy.
      */
-    deploys?: { repo: string; from: string; to?: string; mergeRequest?: string; open?: string; time?: string; health?: { status: number; time: string } }[];
+    deploys?: {
+      repo: string; from: string; to?: string; mergeRequest?: string; open?: string; time?: string; health?: { status: number; time: string };
+      state?: string; mergedAt?: string; liveAt?: string; pipeline?: { status: string; url?: string };
+    }[];
     /** `account` is the AI account the step ran on, with an email address in its name shortened. */
     steps: { role: string; model: string; effort: string; status: string; attempts: number; costUsd: number; tokens: number; ms: number; account?: string }[];
   }[];
@@ -191,10 +195,13 @@ export function observePayload(source: ObserveSource): ObservePayload {
       // A health check of a repository that was not deployed records no branch: it is no deploy.
       if (!deploy?.from) return [];
       const open = readOpen(deploy.open).open;
+      const pipeline = readOpen(deploy.pipeline?.url).open;
       return [{
         repo: tree.target === '.' ? source.project.name : tree.target, from: deploy.from, ...(deploy.to ? { to: deploy.to } : {}),
         ...(deploy.url ? { mergeRequest: deploy.url } : {}), ...(open ? { open } : {}), time: iso(deploy.time),
-        ...(deploy.health && iso(deploy.health.time) ? { health: { status: deploy.health.status, time: iso(deploy.health.time)! } } : {})
+        ...(deploy.health && iso(deploy.health.time) ? { health: { status: deploy.health.status, time: iso(deploy.health.time)! } } : {}),
+        ...(deploy.state ? { state: deploy.state } : {}), ...(iso(deploy.mergedAt) ? { mergedAt: iso(deploy.mergedAt) } : {}), ...(iso(deploy.liveAt) ? { liveAt: iso(deploy.liveAt) } : {}),
+        ...(deploy.pipeline ? { pipeline: { status: deploy.pipeline.status, ...(pipeline ? { url: pipeline } : {}) } } : {})
       }];
     });
     return {
@@ -314,7 +321,7 @@ export class ObserveSender {
 export function observeConsent(options: { activity: boolean; documents: boolean; library: boolean }): string {
   return [
     'Sent for this project: run titles; each step’s role, model, effort, state, tokens, cost, time and the name of the account it ran on; the question of a blocked step and the summary of a failed one; '
-      + 'branch names and merge request links; for a deploy, its branches, the address of a deployed result and the status of its last health check, not the health address; '
+      + 'branch names and merge request links; for a deploy, its branches, the address of a deployed result, what GitLab says of the deploy with the link of its pipeline, and the status of its last health check, not the health address; '
       + 'the workflow’s title and stage; account names with their quota percentages; and the audit log’s actions without their details.',
     options.activity ? 'Also the live log of working steps: the files a worker reads and edits, its searches, and the commands it runs, with common secret shapes hidden.' : '',
     options.documents ? 'Also the approved result of each workflow stage and the SDLC report.' : '',

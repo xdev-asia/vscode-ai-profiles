@@ -151,10 +151,14 @@ test('a run with a deploy sends what it deployed and where to open it, never the
   const tree = (target, deploy) => ({ target, repo: `/w/${target}`, path: `/t/${target}`, branch: 'xdev/squad/d1', base: 'b', commit: 'c', ...(deploy ? { deploy } : {}) });
   const health = { url: 'https://10.0.0.7/internal/healthz?token=hunter2', status: 200, time: healthTime };
   const base = { prompt: 'Deploy it', time: now - 900_000, finished: now - 600_000, status: 'done', steps: [{ role: 'Implement', status: 'done', tests: 'ok' }] };
+  const mergedAt = now - 240_000, liveAt = now - 120_000, pipeline = 'https://gitlab.example.com/shop/api/-/pipelines/9';
   const payload = observePayload(source({ runs: [
     { ...base, id: 'd1', trees: [
-      tree('services/api', { from: 'dev', to: 'build-dev', url: 'https://gitlab.example.com/shop/api/-/merge_requests/4', open: 'https://shop.dev.example.com', time: deployTime, health }),
-      tree('.', { from: 'main', time: deployTime }),
+      tree('services/api', {
+        from: 'dev', to: 'build-dev', url: 'https://gitlab.example.com/shop/api/-/merge_requests/4', open: 'https://shop.dev.example.com', time: deployTime, health,
+        state: 'up', mergedAt, liveAt, pipeline: { status: 'success', url: pipeline }, reason: 'glab was not found at /home/jane.doe/bin/glab'
+      }),
+      tree('.', { from: 'main', time: deployTime, state: 'deploying', mergedAt, pipeline: { status: 'running', url: 'javascript:alert(1)' } }),
       // A health check on a repository that was not deployed records no branch: it is no deploy.
       tree('docs', { from: '', time: now, health: { ...health, status: 503 } }),
       tree('web')
@@ -167,15 +171,16 @@ test('a run with a deploy sends what it deployed and where to open it, never the
   assert.deepEqual(payload.runs[0].deploys, [
     {
       repo: 'services/api', from: 'dev', to: 'build-dev', mergeRequest: 'https://gitlab.example.com/shop/api/-/merge_requests/4', open: 'https://shop.dev.example.com',
-      time: new Date(deployTime).toISOString(), health: { status: 200, time: new Date(healthTime).toISOString() }
+      time: new Date(deployTime).toISOString(), health: { status: 200, time: new Date(healthTime).toISOString() },
+      state: 'up', mergedAt: new Date(mergedAt).toISOString(), liveAt: new Date(liveAt).toISOString(), pipeline: { status: 'success', url: pipeline }
     },
-    { repo: 'shop', from: 'main', time: new Date(deployTime).toISOString() }
-  ], 'the first folder is named by the project');
+    { repo: 'shop', from: 'main', time: new Date(deployTime).toISOString(), state: 'deploying', mergedAt: new Date(mergedAt).toISOString(), pipeline: { status: 'running' } }
+  ], 'the first folder is named by the project; a pipeline link that is not http is left out, and so is why a state is unknown');
   assert.ok(!('deploys' in payload.runs[1]), 'a run without a deploy sends none');
   assert.ok(!('deploys' in payload.runs[2]));
   assert.deepEqual(payload.runs[3].deploys, [{ repo: 'services/api', from: 'dev', time: new Date(deployTime).toISOString() }]);
   const text = JSON.stringify(payload);
-  for (const secret of ['10.0.0.7', 'healthz', 'hunter2']) assert.ok(!text.includes(secret), secret);
+  for (const secret of ['10.0.0.7', 'healthz', 'hunter2', 'jane.doe', 'javascript']) assert.ok(!text.includes(secret), secret);
   // The field is new and optional: the payload keeps its version, so a server from before this change reads the rest.
   assert.equal(payload.v, 1);
 });
@@ -257,7 +262,7 @@ test('the consent text says what goes and what never goes', () => {
   const plain = observeConsent({ activity: false, documents: false, library: false });
   assert.match(plain, /Never sent: API keys, sign-in data, source code, diffs, prompts, or chat text/);
   assert.doesNotMatch(plain, /live log|Squad memory/);
-  assert.match(plain, /the address of a deployed result and the status of its last health check, not the health address/);
+  assert.match(plain, /the address of a deployed result, what GitLab says of the deploy with the link of its pipeline, and the status of its last health check, not the health address/);
   const all = observeConsent({ activity: true, documents: true, library: true });
   assert.match(all, /live log of working steps/);
   assert.match(all, /SDLC report/);
