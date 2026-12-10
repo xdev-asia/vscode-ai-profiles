@@ -369,6 +369,7 @@ export function registerSquad(
     vscode.commands.registerCommand('xdevAi.squad.board', () => view.openBoard()),
     vscode.commands.registerCommand('xdevAi.squad.approvePlan', (planId?: unknown) => view.approvePlan(planId)),
     vscode.commands.registerCommand('xdevAi.sdlc.report', () => view.openWorkflowReport()),
+    vscode.commands.registerCommand('xdevAi.sdlc.exportEvidence', () => view.exportEvidence()),
     vscode.commands.registerCommand('xdevAi.squad.customizations', () => view.open('customizations')),
     vscode.commands.registerCommand('xdevAi.squad.memory', () => view.open('memory')),
     vscode.commands.registerCommand('xdevAi.squad.project', () => view.open('project')),
@@ -1233,6 +1234,41 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       await vscode.window.showTextDocument(document, { preview: false });
     } catch (error) {
       void vscode.window.showWarningMessage(error instanceof Error ? error.message : 'Could not build the SDLC report.');
+    }
+  }
+
+  /**
+   * Saves the evidence file of the current workflow to a folder the person picks, as Markdown and as JSON, at any
+   * stage. It is built after the folder is picked, from the records as they are then; before Release it says it is a draft.
+   */
+  async exportEvidence(): Promise<void> {
+    if (!this.teamChat.snapshot().workflow) {
+      void vscode.window.showWarningMessage('Start a workflow in xDev Squad → Workflow.');
+      return;
+    }
+    const picked = await vscode.window.showOpenDialog({
+      title: 'Export Evidence File', openLabel: 'Save Here', canSelectFiles: false, canSelectFolders: true, canSelectMany: false
+    });
+    const folder = picked?.[0];
+    if (!folder) return;
+    try {
+      const file = this.teamChat.evidenceFile();
+      const { workflow } = JSON.parse(file.json) as { workflow: { id: string; releasedAt?: string } };
+      const name = `evidence-${workflow.id.replace(/[^\w-]/g, '').slice(0, 8) || 'workflow'}-${workflow.releasedAt?.slice(0, 10) ?? 'draft'}`;
+      const [markdown, json] = ['md', 'json'].map(extension => join(folder.fsPath, `${name}.${extension}`));
+      const names = `${basename(markdown)} and ${basename(json)}`;
+      if ((existsSync(markdown) || existsSync(json)) && await vscode.window.showWarningMessage(`Replace ${names}?`, {
+        modal: true, detail: 'An evidence file of this workflow is already in that folder.'
+      }, 'Replace') !== 'Replace') return;
+      // The JSON is written as it was hashed, so the SHA-256 at the end of the Markdown matches the file.
+      writeFileSync(markdown, file.markdown, 'utf8');
+      writeFileSync(json, file.json, 'utf8');
+      const open = 'Open';
+      if (await vscode.window.showInformationMessage(`Evidence file saved: ${names}. SHA-256 of the JSON: ${file.sha256}`, open) === open) {
+        await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(markdown), { preview: false });
+      }
+    } catch (error) {
+      void vscode.window.showErrorMessage(error instanceof Error ? error.message : 'Could not save the evidence file.');
     }
   }
 

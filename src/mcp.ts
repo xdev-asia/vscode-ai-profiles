@@ -439,6 +439,13 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
     }, ['workflowId', 'step']),
     workflowTool('workflow_report', 'Read a Markdown report of the SDLC workflow: stages, requirement traceability, runs, branches, checks, and release commits.', true,
       {}, () => ({ report: squad.workflowReport() })),
+    workflowTool('workflow_evidence', 'Read the evidence file of the SDLC workflow, written from xDev AI’s records: each requirement with its tasks, commits, and check state; each gate (stage approval, plan approval, merge, push, deploy) with who said yes, when, and where; the checks; and what is not covered. Markdown by default, or the same content as JSON with format "json"; the Markdown ends with the SHA-256 of the JSON, which is also returned. Before Release it is a draft.', true, {
+      format: { type: 'string', enum: ['markdown', 'json'], description: 'markdown (default) for a person, json for a tool.' }
+    }, ({ format }) => {
+      if (format !== undefined && format !== 'markdown' && format !== 'json') throw new Error('Give format as markdown or json.');
+      const file = squad.evidenceFile();
+      return { format: format ?? 'markdown', evidence: format === 'json' ? file.json : file.markdown, sha256: file.sha256 };
+    }, []),
     workflowTool('workflow_request_approval', 'Ask a human to approve the saved draft in VS Code. Call only when expressly requested by the user. If declined or cancelled, do not retry.', false,
       stageArgs, async ({ workflowId, step }, signal) => {
         const { workflow, busy } = squad.snapshot();

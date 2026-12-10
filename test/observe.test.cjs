@@ -151,6 +151,12 @@ test('the live log and stage documents go only when given, with secrets hidden i
   const documents = observeDocuments(workflow, '# Report');
   assert.deepEqual(documents.map(item => item.name), [...observePayload(source()).workflow.stages.slice(0, 2), 'Report']);
   assert.deepEqual(observeDocuments(undefined, 'x'), []);
+  // The evidence file goes beside the report, as the document Evidence, and only when it is given.
+  const withEvidence = observeDocuments(workflow, '# Report', '# Evidence file');
+  assert.deepEqual(withEvidence.map(item => item.name), [...documents.map(item => item.name), 'Evidence']);
+  assert.deepEqual(withEvidence.at(-1), { workflow: 'w1', name: 'Evidence', text: '# Evidence file' });
+  assert.deepEqual(observeDocuments(workflow, undefined, ' ').map(item => item.name), documents.slice(0, 2).map(item => item.name));
+  assert.deepEqual(observeDocuments(undefined, 'x', 'y'), []);
   const payload = observePayload(source({
     documents,
     live: [{ run: 'r1', step: 0, role: 'Implement', since: now - 5000, counts: { reads: 1, edits: 0, commands: 1, problems: 0 }, items: [
@@ -226,6 +232,8 @@ test('the consent text says what goes and what never goes', () => {
   const all = observeConsent({ activity: true, documents: true, library: true });
   assert.match(all, /live log of working steps/);
   assert.match(all, /SDLC report/);
+  assert.match(all, /evidence file/);
+  assert.doesNotMatch(plain, /evidence file/);
   assert.match(all, /your agents receive those skills and notes as instructions/);
 });
 

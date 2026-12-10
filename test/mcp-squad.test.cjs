@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const Module = require('node:module');
 const { setImmediate: tick } = require('node:timers/promises');
 const { test } = require('node:test');
@@ -1111,6 +1112,42 @@ test('Verify with passing checks is not approved with the override', { timeout: 
   await assert.rejects(call('workflow_approve_override', { workflowId: id, step: 4 }), /Every check passed/);
   assert.deepEqual(asked, []);
   assert.equal(chat.snapshot().workflow.approved.length, 4);
+});
+
+test('xdev_workflow_evidence reads the evidence file as Markdown or as JSON, changes nothing, and gives nothing without a workflow', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  chat.host.gitUser = async () => 'Duy Tran';
+  const audited = [];
+  const tools = xdevMcpTools(chat, accounts, { list: async () => profiles }, {
+    level: () => 'off', squadLevel: () => 'run', confirm: async () => false, audit: (action, ok) => audited.push([action, ok])
+  });
+  const call = caller(tools);
+  const tool = tools.find(candidate => candidate.name === 'xdev_workflow_evidence');
+  assert.equal(tool.annotations.readOnlyHint, true);
+  assert.deepEqual(tool.inputSchema.required, []);
+  await assert.rejects(call('workflow_evidence'), /Start a workflow/);
+  await assert.rejects(call('workflow_evidence', { format: 'json' }), /Start a workflow/);
+
+  const { workflow } = await call('workflow_start', { brief: 'Build a thing' });
+  await chat.approveStage(workflow.id, 0, 'REQ-1: a\nREQ-2: b');
+  await chat.approveStage(workflow.id, 1, 'Design');
+  await chat.submitPlan({ request: 'Build', summary: 'One', workflow: true, tasks: [{ role: 'Implement', brief: 'REQ-1: a' }] });
+  await call('squad_approve_plan', { planId: chat.snapshot().plan.id });
+
+  const markdown = await call('workflow_evidence');
+  assert.match(markdown.evidence, /^# Evidence file · Draft: not released\n/);
+  assert.match(markdown.evidence, /\| Plan approved · Build \| Duy Tran \| MCP \| +\|/);
+  assert.match(markdown.evidence.split('## What is not covered\n')[1], /^- REQ-2 has no finished task\.$/m);
+  const json = await call('workflow_evidence', { format: 'json' });
+  assert.equal(json.format, 'json');
+  assert.equal(JSON.parse(json.evidence).v, 1);
+  assert.equal(createHash('sha256').update(json.evidence, 'utf8').digest('hex'), json.sha256);
+  assert.equal(markdown.sha256, json.sha256);
+  assert.ok(markdown.evidence.endsWith(`SHA-256 of the JSON form: \`${json.sha256}\`\n`));
+  assert.deepEqual(await call('workflow_evidence', { format: 'markdown' }), markdown);
+  await assert.rejects(call('workflow_evidence', { format: 'html' }), /markdown or json/);
+  assert.ok(!audited.some(([action]) => action === 'workflow_evidence'), 'reading changes nothing, so it is not audited');
 });
 
 test('a step is watched while it works: what its worker does arrives as it happens', { timeout: 20_000 }, async t => {

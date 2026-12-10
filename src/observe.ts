@@ -148,12 +148,13 @@ export function observeAddress(input: unknown): { base: string; insecure: boolea
   return { base: `${url.origin}${url.pathname.replace(/\/+$/, '')}`, insecure: url.protocol === 'http:' && !loopback };
 }
 
-/** The approved stage results of a workflow and its report, as documents the web keeps. */
-export function observeDocuments(workflow: Workflow | undefined, report?: string): ObserveDocument[] {
+/** The approved stage results of a workflow, its report, and its evidence file, as documents the web keeps. */
+export function observeDocuments(workflow: Workflow | undefined, report?: string, evidence?: string): ObserveDocument[] {
   if (!workflow) return [];
   const stages = stagesOf(workflow);
   const documents = workflow.approved.flatMap((text, index) => stages[index] && text.trim() ? [{ workflow: workflow.id, name: stages[index].name, text }] : []);
   if (report?.trim()) documents.push({ workflow: workflow.id, name: 'Report', text: report });
+  if (evidence?.trim()) documents.push({ workflow: workflow.id, name: 'Evidence', text: evidence });
   return documents;
 }
 
@@ -298,7 +299,7 @@ export function observeConsent(options: { activity: boolean; documents: boolean;
     'Sent for this project: run titles; each step’s role, model, effort, state, tokens, cost, time and the name of the account it ran on; the question of a blocked step and the summary of a failed one; '
       + 'branch names and merge request links; the workflow’s title and stage; account names with their quota percentages; and the audit log’s actions without their details.',
     options.activity ? 'Also the live log of working steps: the files a worker reads and edits, its searches, and the commands it runs, with common secret shapes hidden.' : '',
-    options.documents ? 'Also the approved result of each workflow stage and the SDLC report.' : '',
+    options.documents ? 'Also the approved result of each workflow stage, the SDLC report, and the evidence file, which names who approved each gate.' : '',
     options.library ? 'Also this project’s skills, Squad memory, and shared artifacts. Teammates’ skills, notes, and artifacts come down to this machine, and your agents receive those skills and notes as instructions. '
       + 'With a knowledge repository chosen here, also the paths and titles of its documents, not their content.' : '',
     'Never sent: API keys, sign-in data, source code, diffs, prompts, or chat text. Everyone who signs in to that web and may see this project sees the data.'
