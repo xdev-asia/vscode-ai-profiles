@@ -27,7 +27,7 @@ import { closingReference, issueBrief, requirementsDraft, type Issue, type Issue
 import { parseSpec, specBrief, specPathOf, specRequirementsDraft, type SpecSource } from './spec-kit';
 import {
   evidenceFile, parseRequirements, releaseComment, stagesOf, verifyReport, workflowBriefLimit, workflowOutputLimit, workflowReport, workflowStage, workflowText, workflowTitle,
-  type EvidenceFile, type GateFrom, type RunGate, type StageKind, type TraceRun, type VerifyCheck, type Workflow, type WorkflowStage
+  type EvidenceFile, type GateFrom, type RunGate, type StageKind, type StageRecord, type TraceRun, type VerifyCheck, type Workflow, type WorkflowStage
 } from './workflow';
 
 const storageKey = 'squadChat.v1';
@@ -276,6 +276,15 @@ export interface GateOrigin {
 const inVsCode: GateOrigin = { from: 'vscode' };
 /** The most gates a run keeps; the oldest go first. */
 const gateLimit = 50;
+/** How long a gate or a stage approval waits for git to name the person. After that it names no one and goes on. */
+const gitNameMs = 3_000;
+
+/** The name git gives within gitNameMs; nothing when git fails or is slower, so that git never holds an approval. */
+function gitAnswer(read: () => Promise<string | undefined>): Promise<string | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), gitNameMs); });
+  return Promise.race([Promise.resolve().then(read).catch(() => undefined), late]).finally(() => clearTimeout(timer));
+}
 
 /** Adds a gate to a run. A merge, push, or deploy of a run that is not checked keeps the state and the reasons, as `override` does. */
 function addGate(saved: RunRecord, kind: RunGate['kind'], who: Pick<RunGate, 'by' | 'from' | 'client' | 'auto'>, repo?: string): void {
@@ -1508,7 +1517,8 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       const runId = records[0].id;
       const trees = records[0].trees ?? [];
       // The person is the one git names where the run works; a run without a worktree is asked in the workspace folder.
-      for (const record of records) addGate(record, 'plan', await this.gateBy(origin, record.trees?.[0]?.repo ?? folder));
+      const names = new Map<string, Promise<string | undefined>>();
+      for (const record of records) addGate(record, 'plan', await this.gateBy(origin, record.trees?.[0]?.repo ?? folder, names));
       await this.write(state => {
         state.runs = [...records, ...(state.runs ?? [])].slice(0, runLimit);
         linkRuns(state, records.map(record => record.id));
@@ -2749,12 +2759,29 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
 
   /**
    * Who said yes to a gate, and where, read before the run is written. The person is the one the caller names, else
-   * the one git names in the repository's folder now.
+   * the one git names in the repository's folder now. `names` keeps git's answer for each folder during one approval,
+   * so an approval asks git once per folder.
    */
-  private async gateBy(origin: GateOrigin, folder: string | undefined): Promise<Pick<RunGate, 'by' | 'from' | 'client' | 'auto'>> {
-    const read = origin.auto || origin.by || !folder ? undefined : await this.host?.gitUser?.(folder).catch(() => undefined);
+  private async gateBy(
+    origin: GateOrigin, folder: string | undefined, names?: Map<string, Promise<string | undefined>>
+  ): Promise<Pick<RunGate, 'by' | 'from' | 'client' | 'auto'>> {
+    const host = this.host;
+    const asked = origin.auto || origin.by || !folder || !host?.gitUser ? undefined
+      : names?.get(folder) ?? gitAnswer(() => host.gitUser!(folder));
+    if (asked && folder) names?.set(folder, asked);
+    const read = await asked;
     const by = origin.auto ? '' : (origin.by ?? read ?? '').replace(/\s+/g, ' ').trim().slice(0, 100);
     return { from: origin.from, ...(origin.client ? { client: origin.client.slice(0, 100) } : {}), ...(origin.auto ? { auto: true } : {}), ...(by ? { by } : {}) };
+  }
+
+  /**
+   * Who approved a stage, and where, read as for a gate of a run, with the workspace's first folder as the
+   * repository. A teammate's yes names the teammate (`team: <name>`), as `by` does.
+   */
+  private async stageBy(by: string | undefined, from: GateFrom): Promise<Pick<StageRecord, 'person' | 'from'>> {
+    const named = by && by !== 'human' && by !== 'auto' ? by : undefined;
+    const who = await this.gateBy({ from, ...(named ? { by: named } : {}) }, this.host?.folder());
+    return { ...(who.by ? { person: who.by } : {}), from: who.from };
   }
 
   /** The folder of a run's repository, where git is asked who the person is. */
@@ -2993,10 +3020,11 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
    * Approves the current stage. Plan and Build stages normally complete by themselves from Squad; approving
    * them by hand records a result made outside Squad. Verify needs every check to pass, or `override`.
    * Release writes the entry to CHANGELOG.md in every worktree of the workflow's runs and commits it.
+   * The stage keeps who said yes and where (`from`, VS Code unless the caller says otherwise), as a gate of a run does.
    */
   async approveStage(
     id: unknown, step: unknown, input: unknown, approval?: { draft: string; signal: AbortSignal },
-    options: { override?: boolean; by?: string } = {}
+    options: { override?: boolean; by?: string; from?: GateFrom } = {}
   ): Promise<void> {
     this.requireIdle();
     const output = workflowText(input, workflowOutputLimit, 'a stage result');
@@ -3014,6 +3042,7 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
       const failed = checks.filter(check => !check.ok).length;
       if (failed) throw new Error(`${failed} of ${checks.length} checks failed. Fix them and run the checks again, or approve with failing checks.`);
     }
+    const who = await this.stageBy(options.by, options.from ?? 'vscode');
     let released: Workflow['released'];
     const commits = new Map<string, { target: string; commit?: string; stat?: string; files?: number }[]>();
     if (current.stage.kind === 'release' && this.host?.writeChangelog) {
@@ -3050,7 +3079,7 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
       }
       if (released) workflow.released = released;
       const failing = stage.kind === 'verify' && (!workflow.checks?.length || workflow.checks.some(check => !check.ok));
-      completeStage(state, workflow, output, options.by ?? 'human', failing);
+      completeStage(state, workflow, output, options.by ?? 'human', failing, who);
       if (released?.length) {
         const done = released.filter(item => item.commit).length;
         if (done && workflow.issue && (this.host?.issueSettings?.().closeOnMerge ?? true)) {
@@ -3753,15 +3782,15 @@ function linkPlan(state: Thread): void {
   state.entries.push({ author: 'Squad', text: 'This plan is for the SDLC workflow. Approving it completes the Plan stage and starts Build.' });
 }
 
-/** Records an approved stage result and moves the workflow to the next stage. */
-function completeStage(state: Thread, workflow: Workflow, output: string, by: string, override = false): void {
+/** Records an approved stage result and moves the workflow to the next stage. `who` is the person and the place of a yes. */
+function completeStage(state: Thread, workflow: Workflow, output: string, by: string, override = false, who: Pick<StageRecord, 'person' | 'from'> = {}): void {
   const stage = workflowStage(workflow);
   if (!stage) return;
   const index = workflow.approved.length;
   workflow.approved.push(output.slice(0, workflowOutputLimit));
   workflow.draft = undefined;
   const log = workflow.log ?? [];
-  log[index] = { stage: stage.name, time: Date.now(), ...(by ? { by } : {}), ...(override ? { override } : {}) };
+  log[index] = { stage: stage.name, time: Date.now(), ...(by ? { by } : {}), ...(override ? { override } : {}), ...who };
   workflow.log = log;
   state.entries.push({ author: 'Squad', text: `SDLC stage ${by === 'auto' ? 'completed' : 'approved'} · ${stage.name}${override ? ' (with failing checks)' : ''}` });
 }

@@ -433,7 +433,7 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
         checks.length ? `${failed} of ${checks.length} checks failed. Approve Verify anyway?` : 'No checks ran. Approve Verify anyway?',
         'The workflow records that this stage was approved with failing checks. Release can still ship the branch.', 'Approve with Failing Checks', signal, async () => {
           squad.customizations.requireTool('xdev_sdlc');
-          await squad.approveStage(workflowId, step, result, undefined, { override: true });
+          await squad.approveStage(workflowId, step, result, undefined, { override: true, from: 'mcp' });
           return { approved: true, ...status() };
         });
     }, ['workflowId', 'step']),
@@ -459,7 +459,7 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
         if (viaClient()) {
           return defer('workflow_request_approval', { workflowId, step }, `Approve the xDev ${stage.name} stage?`, draft, approve, async confirmed => {
             squad.customizations.requireTool('xdev_sdlc');
-            await squad.approveStage(workflowId as string, step as number, draft, { draft, signal: confirmed });
+            await squad.approveStage(workflowId as string, step as number, draft, { draft, signal: confirmed }, { from: 'mcp' });
             return { approved: true, ...status() };
           });
         }
@@ -471,7 +471,7 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
           signal.throwIfAborted();
           if (choice !== approve) return { approved: false };
           squad.customizations.requireTool('xdev_sdlc');
-          await squad.approveStage(workflowId as string, step as number, draft, { draft, signal });
+          await squad.approveStage(workflowId as string, step as number, draft, { draft, signal }, { from: 'mcp' });
           return { approved: true, ...status() };
         } finally {
           waitingForApproval = false;

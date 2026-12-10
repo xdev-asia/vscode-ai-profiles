@@ -1030,6 +1030,7 @@ test('the project preset, worker MCP servers, and skill sync are led through MCP
 test('Verify is approved with failing checks through MCP only after the user\'s yes', { timeout: 20_000 }, async t => {
   const xdevMcpTools = loadTools(t);
   const { chat, accounts, profiles } = await squadWith();
+  chat.host.gitUser = async () => 'Duy Tran';
   // The Verify stage runs these on the run's worktree.
   let code = 1;
   chat.host.verifyCommands = () => ['npm test', 'npm run lint'];
@@ -1081,6 +1082,44 @@ test('Verify is approved with failing checks through MCP only after the user\'s 
   assert.equal(approved.workflow.step, 5);
   assert.equal(chat.snapshot().workflow.log[4].override, true);
   assert.match(chat.snapshot().workflow.approved[4], /1 of 2 checks failed/);
+  // The stage keeps who said yes and that it was asked through MCP.
+  assert.deepEqual([chat.snapshot().workflow.log[4].person, chat.snapshot().workflow.log[4].from], ['Duy Tran', 'mcp']);
+});
+
+test('a stage approved through MCP records the person git names and MCP, whether the user says yes in VS Code or in the client', { timeout: 20_000 }, async t => {
+  // mcp.js keeps the `vscode` it was first loaded with: load it with this one, and give the later tests theirs back.
+  const path = require.resolve('../dist/mcp.js');
+  const loaded = require.cache[path];
+  delete require.cache[path];
+  t.after(() => { if (loaded) require.cache[path] = loaded; else delete require.cache[path]; });
+  const xdevMcpTools = loadTools(t, { window: { showWarningMessage: async (_title, _options, label) => label } });
+  const { chat, accounts, profiles } = await squadWith();
+  const asked = [];
+  chat.host.gitUser = async folder => { asked.push(folder); return 'Duy Tran'; };
+  let mode = 'client';
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, {
+    level: () => 'manage', squadLevel: () => 'run', confirmIn: () => mode, audit: () => {}
+  }));
+  const { workflow } = await call('workflow_start', { brief: 'Add pagination' });
+  const stage = step => ({ workflowId: workflow.id, step });
+
+  // The tool asks in VS Code, and the user says yes there.
+  mode = 'vscode';
+  await call('workflow_submit_draft', { ...stage(0), draft: 'REQ-1: Offset paging keeps working.' });
+  assert.equal((await call('workflow_request_approval', stage(0))).approved, true);
+
+  // The client asks the user, and answers with xdev_confirm.
+  mode = 'client';
+  await call('workflow_submit_draft', { ...stage(1), draft: 'Add a cursor parameter.' });
+  const approval = await call('workflow_request_approval', stage(1));
+  assert.equal(chat.snapshot().workflow.log.length, 1, 'nothing is recorded before the yes');
+  assert.equal((await call('confirm', { confirmId: approval.confirmId, approve: true })).approved, true);
+
+  assert.deepEqual(chat.snapshot().workflow.log.map(record => [record.stage, record.by, record.person, record.from]), [
+    ['Requirements', 'human', 'Duy Tran', 'mcp'], ['Design', 'human', 'Duy Tran', 'mcp']
+  ]);
+  assert.deepEqual(asked, ['/repo', '/repo']);
+  assert.match((await call('workflow_evidence')).evidence, /\| Stage Design approved \| Duy Tran \| MCP \| +\|/);
 });
 
 test('Verify with passing checks is not approved with the override', { timeout: 20_000 }, async t => {

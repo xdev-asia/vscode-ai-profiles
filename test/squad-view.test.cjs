@@ -137,7 +137,7 @@ function squadWithRun(t, answer = () => undefined, settings = {}, { workflow, pi
     });
     receive(message);
   });
-  return { chat, audit, dialogs, errors, infos, handlers, press, repo, root, sh };
+  return { chat, audit, dialogs, errors, infos, handlers, press, repo, root, sh, view: api.provider };
 }
 
 test('a merge or push asked through MCP goes through the guard: it warns, and the audit log names MCP', { timeout: 60_000 }, async t => {
@@ -293,4 +293,27 @@ test('Export Evidence File saves the Markdown and the JSON of the workflow to th
   await handlers.get('xdevAi.sdlc.exportEvidence')();
   assert.match(dialogs.at(-1).title, /^Replace evidence-1a2b3c4d-draft\.md and evidence-1a2b3c4d-draft\.json\?$/);
   assert.equal(readFileSync(join(root, 'evidence-1a2b3c4d-draft.md'), 'utf8'), markdown);
+});
+
+test('a stage approved in the Workflow tab, with failing checks, or by a teammate on the team board records the person and VS Code', { timeout: 60_000 }, async t => {
+  const workflow = { id: 'wf-1', brief: 'Add a file', version: 2, time: 1, approved: [], draft: 'REQ-1: NEW.md exists' };
+  const { chat, press, repo, view } = squadWithRun(t, ({ labels }) => labels[0], {}, { workflow });
+  // git names the person in the first folder of the workspace: here the repository, whose user.name is Test.
+  chat.host.folder = () => repo;
+  const approve = async (step, output, action = 'approve') => assert.equal((await press({ type: 'workspace', action, id: 'wf-1', step, output })).error, undefined);
+  await approve(0, 'REQ-1: NEW.md exists');
+  // A teammate's request to approve Design, accepted on this computer.
+  await chat.submitStageDraft('wf-1', 1, 'Design text');
+  await view.applyTeamAction({ kind: 'approveStage', workflowId: 'wf-1', step: 1, draftHash: 'h', by: { id: 'linh', name: 'Linh' } });
+  // Plan and Build made outside Squad, then Verify with no check run, approved with the dialog's yes.
+  await approve(2, 'Planned outside Squad');
+  await approve(3, 'Built outside Squad');
+  await approve(4, 'Checked by hand', 'override');
+  assert.deepEqual(chat.snapshot().workflow.log.map(record => [record.stage, record.by, record.person, record.from, record.override]), [
+    ['Requirements', 'human', 'Test', 'vscode', undefined],
+    ['Design', 'team: Linh', 'team: Linh', 'vscode', undefined],
+    ['Plan', 'human', 'Test', 'vscode', undefined],
+    ['Build', 'human', 'Test', 'vscode', undefined],
+    ['Verify', 'human', 'Test', 'vscode', true]
+  ]);
 });

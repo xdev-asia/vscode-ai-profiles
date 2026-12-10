@@ -491,8 +491,9 @@ test('each gate of a run records who said yes and where, and the evidence file s
   let name = 'Duy Tran';
   const asked = [];
   const { chat, runId } = await atVerify(t, { gitUser: async folder => { asked.push(folder); return name; } });
-  // The plan was approved in VS Code: git names the person in the repository the run works in.
-  assert.deepEqual(asked, ['/repo']);
+  // The plan was approved in VS Code: git names the person in the repository the run works in, as it did for the
+  // two stages approved before it.
+  assert.deepEqual(asked, ['/repo', '/repo', '/repo']);
   assert.deepEqual(chat.run(runId).gates.map(gate => [gate.kind, gate.from, gate.by]), [['plan', 'vscode', 'Duy Tran']]);
 
   // Pushed from VS Code before anything checked the run.
@@ -507,7 +508,7 @@ test('each gate of a run records who said yes and where, and the evidence file s
   name = undefined;
   await chat.recordDeploy(runId, '.', { from: 'main' });
 
-  assert.deepEqual(asked, ['/repo', '/repo', '/repo', '/repo']);
+  assert.deepEqual(asked, ['/repo', '/repo', '/repo', '/repo', '/repo', '/repo']);
   const gates = chat.run(runId).gates;
   assert.deepEqual(gates.map(gate => [gate.kind, gate.repo, gate.from, gate.by, gate.override?.state]), [
     ['plan', undefined, 'vscode', 'Duy Tran', undefined],
@@ -527,7 +528,7 @@ test('each gate of a run records who said yes and where, and the evidence file s
   const deploy = row(/^\| [^|]+ \| Deploy · [^|]+ \| no name in git \| VS Code \| +\|$/);
   assert.ok(plan >= 0 && plan < push && push < merge && merge < deploy, rows.join('\n'));
   const open = markdown.split('## What is not covered\n')[1];
-  assert.match(open, /^- Deploy · .+: No person is recorded: git had no user\.name in the repository\.$/m);
+  assert.match(open, /^- Deploy · .+: No person is recorded: git gave no user\.name for the repository\.$/m);
   assert.doesNotMatch(open, /Push ·|Merge ·|Plan approved ·|Run “/, 'the run is checked now, and every other gate names a person');
 });
 
@@ -557,6 +558,10 @@ test('a run and a workflow saved before gates were kept still load: their gates 
   }
   const open1 = file.markdown.split('## What is not covered\n')[1];
   assert.equal(open1.match(/: The run is from before gates were recorded: who said yes, and where, are not known\.$/gm).length, 3);
+  // Its stages were approved before stages kept who and where.
+  assert.match(file.markdown, /\| Stage Requirements approved \| a person, name not recorded \| not recorded \| +\|/);
+  assert.match(file.markdown, /\| Stage Build completed \| Squad \(automatic\) \| — \| +\|/);
+  assert.match(open1, /^- Stage approvals record that a person approved, not who or where: Requirements, Design\.$/m);
   assert.deepEqual(JSON.parse(file.json).notCovered.gates.filter(gate => gate.run === 'old-run').map(gate => gate.what), ['plan', 'merge', 'push']);
   assert.match(chat.workflowReport(), /^# SDLC report/);
 
@@ -610,4 +615,108 @@ test('a failure to keep the evidence file does not stop the release, and the cha
   assert.match(worktrees.committed.at(-1), /^Release notes: /, 'the release commit is made');
   assert.ok(chat.snapshot().entries.some(entry => /^The evidence file was not saved: The disk is full\. The release is not affected\. Save the file with “xDev AI: Export Evidence File”\.$/.test(entry.text)));
   assert.deepEqual(audited.filter(([action]) => action === 'evidence_written').map(([, ok]) => ok), [false]);
+});
+
+/* ---------- Who approved a stage, and where ---------- */
+
+test('a stage approval records the person git names in the first folder, and where the yes was given; a stage Squad completes names no one', { timeout: 20_000 }, async t => {
+  const asked = [];
+  const { chat, id } = await atVerify(t, { gitUser: async folder => { asked.push(folder); return 'Duy Tran'; } });
+  const row = record => [record.stage, record.by, record.person, record.from];
+  assert.deepEqual(chat.snapshot().workflow.log.map(row), [
+    ['Requirements', 'human', 'Duy Tran', 'vscode'], ['Design', 'human', 'Duy Tran', 'vscode'],
+    ['Plan', 'auto', undefined, undefined], ['Build', 'auto', undefined, undefined]
+  ]);
+  assert.deepEqual(asked, ['/repo', '/repo', '/repo'], 'once for each stage, and once for the plan');
+
+  // A teammate's yes from the team board names the teammate, as `by` does; git is not asked.
+  await (await chat.draftStage(id, 4)).finished;
+  await chat.approveStage(id, 4, chat.snapshot().workflow.draft, undefined, { by: 'team: Linh' });
+  assert.deepEqual(row(chat.snapshot().workflow.log[4]), ['Verify', 'team: Linh', 'team: Linh', 'vscode']);
+  assert.equal(asked.length, 3);
+
+  // A yes asked through MCP.
+  await chat.approveStage(id, 5, '## 1.1.0\n- GET /health', undefined, { from: 'mcp' });
+  assert.deepEqual(row(chat.snapshot().workflow.log[5]), ['Release', 'human', 'Duy Tran', 'mcp']);
+  // `by` is as it was, so the report reads as before.
+  assert.match(chat.workflowReport(), /^\| Requirements \| Approved \| [^|]+ · human \|$/m);
+  assert.match(chat.workflowReport(), /^\| Verify \| Approved \| [^|]+ · team: Linh \|$/m);
+});
+
+test('git that fails, or does not answer within 3 seconds, never holds a stage approval: the stage then names no one, and the evidence file says so', { timeout: 20_000 }, async () => {
+  let answer = async () => { throw new Error('git: not found'); };
+  const { open } = await setup(() => report({}), { gitUser: folder => answer(folder) });
+  const chat = open();
+  await chat.startWorkflow('Add a health endpoint');
+  const { id } = chat.snapshot().workflow;
+  let started = Date.now();
+  await chat.approveStage(id, 0, 'REQ-1: GET /health returns 200');
+  assert.ok(Date.now() - started < 2_000, 'a failure of git is not waited for');
+
+  // git never answers.
+  answer = () => new Promise(() => {});
+  started = Date.now();
+  await chat.approveStage(id, 1, 'Design');
+  const waited = Date.now() - started;
+  assert.ok(waited >= 2_900 && waited < 6_000, `waited ${waited} ms`);
+
+  assert.deepEqual(chat.snapshot().workflow.log.map(record => [record.stage, record.person, record.from]), [['Requirements', undefined, 'vscode'], ['Design', undefined, 'vscode']]);
+  const { markdown } = chat.evidenceFile();
+  assert.match(markdown, /\| Stage Requirements approved \| no name in git \| VS Code \| +\|/);
+  assert.match(markdown, /\| Stage Design approved \| no name in git \| VS Code \| +\|/);
+  const open1 = markdown.split('## What is not covered\n')[1];
+  assert.match(open1, /^- Stage Design approved \(\d{4}-[^)]+\): No person is recorded: git gave no user\.name for the repository\.$/m);
+  assert.doesNotMatch(open1, /Stage approvals record/, 'these stages say where they were approved');
+});
+
+test('one approval asks git once for each folder, however many runs it starts', { timeout: 20_000 }, async () => {
+  const asked = [];
+  const { open } = await setup(() => report({}), { gitUser: async folder => { asked.push(folder); return 'Duy Tran'; } });
+  const chat = open();
+  await chat.submitPlan({ request: 'Add a and test it', summary: 'Two tasks at once', parallel: true, tasks: [{ role: 'Implement', brief: 'Add a' }, { role: 'Tests', brief: 'Test a' }] });
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  assert.equal(chat.snapshot().runs.length, 2);
+  assert.deepEqual(chat.snapshot().runs.map(run => run.gates.map(gate => [gate.kind, gate.by, gate.from])), [[['plan', 'Duy Tran', 'vscode']], [['plan', 'Duy Tran', 'vscode']]]);
+  assert.deepEqual(asked, ['/repo']);
+});
+
+test('in a workflow whose every gate names a person, the Gates table names each one and where, and nothing is left under what is not covered', { timeout: 20_000 }, async t => {
+  const { chat, id } = await atVerify(t, { gitUser: async () => 'Duy Tran' });
+  await release(chat, id);
+  const { markdown, json } = chat.evidenceFile();
+  const rows = markdown.split('## Gates\n')[1].split('\n## ')[0].split('\n').filter(line => /^\| \d{4}-/.test(line)).map(line => line.split(' | ').slice(1).join(' | '));
+  assert.deepEqual(rows.map(line => line.replace(/Plan approved · [^|]+ \|/, 'Plan approved · (run) |')), [
+    'Stage Requirements approved | Duy Tran | VS Code |  |',
+    'Stage Design approved | Duy Tran | VS Code |  |',
+    'Plan approved · (run) | Duy Tran | VS Code |  |',
+    'Stage Plan completed | Squad (automatic) | — |  |',
+    'Stage Build completed | Squad (automatic) | — |  |',
+    'Stage Verify approved | Duy Tran | VS Code |  |',
+    'Stage Release approved | Duy Tran | VS Code |  |'
+  ]);
+  assert.match(markdown, /## What is not covered\n\nNothing\.\n\nSHA-256 of the JSON form: `[0-9a-f]{64}`\n$/);
+  const data = JSON.parse(json);
+  assert.deepEqual(data.notCovered, { requirements: [], runs: [], gates: [] });
+  assert.deepEqual(data.gates.filter(gate => gate.what === 'stage').map(gate => [gate.stage, gate.by, gate.from]), [
+    ['Requirements', 'Duy Tran', 'vscode'], ['Design', 'Duy Tran', 'vscode'], ['Plan', 'auto', undefined], ['Build', 'auto', undefined],
+    ['Verify', 'Duy Tran', 'vscode'], ['Release', 'Duy Tran', 'vscode']
+  ]);
+});
+
+test('the evidence file shows a stage approved through MCP or by a teammate with who and where, and one from before with "not recorded"', () => {
+  const { workflow, runs } = evidenceInput();
+  workflow.log = [
+    { stage: 'Requirements', time: day + 1_000, by: 'human', person: 'Duy Tran', from: 'mcp' },
+    { stage: 'Design', time: day + 2_000, by: 'team: Linh', person: 'team: Linh', from: 'vscode' },
+    { stage: 'Plan', time: day + 4_000, by: 'auto' }
+  ];
+  const { markdown } = evidenceFile(workflow, runs);
+  assert.match(markdown, /\| Stage Requirements approved \| Duy Tran \| MCP \| +\|/);
+  assert.match(markdown, /\| Stage Design approved \| team: Linh \| VS Code \| +\|/);
+  assert.doesNotMatch(markdown.split('## What is not covered\n')[1], /Stage/);
+
+  workflow.log[0] = { stage: 'Requirements', time: day + 1_000, by: 'human' };
+  const before = evidenceFile(workflow, runs).markdown;
+  assert.match(before, /\| Stage Requirements approved \| a person, name not recorded \| not recorded \| +\|/);
+  assert.match(before.split('## What is not covered\n')[1], /^- Stage approvals record that a person approved, not who or where: Requirements\.$/m);
 });
