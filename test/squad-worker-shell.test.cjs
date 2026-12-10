@@ -273,3 +273,35 @@ test('a command that did not run because Git Bash could not start is marked, and
   assert.equal(shellProblem(undefined, 3), '');
   assert.equal(shellProblem(2, 0), 'Git Bash could not start for 2 of the worker\'s 2 commands, so they did not run.', 'never fewer commands than those that failed');
 });
+
+test('the probe of the check of the setup waits at most 20 seconds, and a probe that did not answer is no finding', { timeout: 5_000 }, async t => {
+  const { shellStuckNow, preflightShellPatienceMs } = require('../dist/squad-worker.js');
+  assert.equal(preflightShellPatienceMs, 20_000);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const probe = shell('hangs');
+  let result;
+  const pending = shellStuckNow('/repo', {}, check(probe)).then(value => { result = value; });
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(19_999);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(result, undefined, 'still waiting just before the limit');
+  t.mock.timers.tick(1);
+  await pending;
+  assert.equal(result, false, 'no finding, and never a stop');
+  assert.equal(probe.calls.length, 1);
+  assert.equal(probe.calls[0].child.unreferenced, true, 'the process is left alone');
+});
+
+test('the check of the setup probes once: only the known fault counts, and only on Windows', async () => {
+  const { shellStuckNow } = require('../dist/squad-worker.js');
+  for (const [outcome, stuck] of [['crash', true], ['ok', false], ['other', false], ['error', false], ['throws', false]]) {
+    const probe = shell(outcome);
+    assert.equal(await shellStuckNow('/repo', {}, check(probe)), stuck, outcome);
+    assert.equal(probe.calls.length, 1, `${outcome}: one probe, no retry`);
+  }
+  const elsewhere = shell('crash');
+  assert.equal(await shellStuckNow('/repo', {}, check(elsewhere, { platform: 'linux' })), false);
+  assert.equal(elsewhere.calls.length, 0);
+  assert.equal(await shellStuckNow('/repo', {}, check(shell('crash'), { bash: () => undefined })), false, 'no bash to probe');
+  assert.equal(await shellStuckNow('/repo', {}, check(shell('hangs'), { patienceMs: 10 })), false, 'a probe that takes too long says nothing');
+});

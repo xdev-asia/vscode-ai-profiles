@@ -12,6 +12,7 @@ import type { SquadArtifacts } from './squad-artifacts';
 import { deliveryCheck, overrideActions, repoName, runCheckState, shownCheck, type RunCheck } from './run-check';
 import { SquadMemory } from './squad-memory';
 import { limited, maskValues, outputTail, readService, waitReady, type ServiceRead } from './squad-services';
+import { preflight, type PreflightFacts, type PreflightFinding, type PreflightTask } from './squad-preflight';
 import { sessionFolder } from './squad-storage';
 import { readCodexTranscript, readTranscript, type TranscriptItem } from './squad-transcript';
 import { namedFirst, suggestRepository } from './squad-codegraph';
@@ -408,6 +409,11 @@ type CliAgent = Extract<Agent, { kind: 'claude' }>;
 /** The CLIs that can work headless in a worktree. A step of kind 'claude' runs one of them, by its account's provider. */
 export const workerProviders: readonly TerminalProvider[] = ['claude', 'codex'];
 
+/** How many accounts a person can use in all: the API profiles and the enabled Claude Code and Codex accounts. */
+function usableAccounts(directory: { accounts: readonly unknown[]; terminals: readonly TerminalProfile[] }): number {
+  return directory.accounts.length + directory.terminals.filter(profile => !profile.disabled).length;
+}
+
 /** The CLI behind a job or a step, read from its account id. */
 export function workerCli(job: { kind?: AgentKind; accountId: string }): TerminalProvider | undefined {
   return job.kind !== 'claude' ? undefined : workerProviders.find(provider => job.accountId.startsWith(`${provider}:`)) ?? 'claude';
@@ -444,6 +450,16 @@ export interface WorkerHost {
   services?(): { trusted: boolean; setting: unknown };
   /** Trailers added to every commit of a run, and the convention Implement workers write commit messages in. */
   commitOptions?(): { trailers: readonly string[]; convention?: string };
+  /**
+   * What the check of the setup needs to know about these repositories, from the settings: for each its dropped command
+   * entries, verify commands, allowed commands, and the reason its service is not used. Starts no process.
+   */
+  preflight?(repos: readonly string[]): Promise<PreflightFacts>;
+  /**
+   * One probe of the worker's shell in a repository, for the check of the setup: true when Git Bash hit the known
+   * fault. False when there is nothing to probe (not Windows), when the probe says nothing, and after its own time limit.
+   */
+  shellStuck?(repo: string, signal: AbortSignal): Promise<boolean>;
   /** The branch new worktrees start from, such as origin/dev; HEAD when undefined. */
   baseBranch?(repo?: string): string | undefined;
   /** Allowed commands per repository that differ from the workspace default. */
@@ -857,6 +873,8 @@ export interface SquadTeamRequests {
 
 export class SquadChat {
   private readonly released = new Set<(workflowId: string) => void>();
+  /** The check of the setup for the pending plan, by plan id. Never saved: the shell fault comes and goes. */
+  private readonly setups = new Map<string, { findings?: PreflightFinding[]; work: Promise<PreflightFinding[]>; probe?: Promise<boolean> }>();
   /** Work in flight in this window: at most one chat request (key '') and one step per run (key: the run id). */
   private readonly working = new Map<string, ActiveRun>();
   /**
@@ -930,7 +948,7 @@ export class SquadChat {
       workflowStages: stagesOf(workflow),
       workflowIssue: this.workflowIssue?.id === workflow?.id && this.workflowIssue?.step === workflow?.approved.length
         ? this.workflowIssue?.text : undefined,
-      plan: plan && { id: plan.id, jobs: plan.jobs, repos: plan.repos, parallel: plan.parallel },
+      plan: plan && { id: plan.id, jobs: plan.jobs, repos: plan.repos, parallel: plan.parallel, preflight: this.setupOf(plan.id, false) },
       workers: Boolean(this.host),
       maxParallel: options.maxParallel,
       /** Anything at all is in flight, here or in another window. */
@@ -969,6 +987,122 @@ export class SquadChat {
         };
       })
     };
+  }
+
+  /**
+   * The check of the setup for the pending plan: its findings, 'running' while the host works them out, or undefined
+   * when the host cannot check. It starts once per plan, also for a plan from Lead; approving checks again.
+   */
+  setupOf(planId: string, start = true): PreflightFinding[] | 'running' | undefined {
+    if (!this.host?.preflight) return undefined;
+    let entry = this.setups.get(planId);
+    // A read starts nothing: what is in memory, or nothing.
+    if (!entry && !start) return undefined;
+    if (!entry) {
+      const plan = this.read().plan;
+      if (!plan || plan.id !== planId) return undefined;
+      void this.startSetup(plan, plan.jobs);
+      entry = this.setups.get(planId)!;
+    }
+    return entry.findings ?? 'running';
+  }
+
+  /** Starts the check of the pending plan when none has run in this window yet. The Squad view calls it before it draws the card. */
+  watchSetup(): void {
+    const plan = this.read().plan;
+    if (plan) this.setupOf(plan.id);
+  }
+
+  /** Waits for `work`, and stops waiting (not the work) when `signal` is aborted. */
+  private untilStopped<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!signal) return work;
+    return new Promise<T>((resolve, reject) => {
+      const stop = () => reject(signal.reason instanceof Error ? signal.reason : new Error('The approval was stopped.'));
+      if (signal.aborted) return stop();
+      signal.addEventListener('abort', stop, { once: true });
+      work.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
+    });
+  }
+
+  /** The findings of the pending plan, waiting up to `waitMs` for them; 'running' when they are not in by then. */
+  async setupFor(planId: string, waitMs: number): Promise<PreflightFinding[] | 'running' | undefined> {
+    const now = this.setupOf(planId);
+    if (now !== 'running') return now;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        this.setups.get(planId)!.work,
+        new Promise<'running'>(resolve => { timer = setTimeout(() => resolve('running'), waitMs); })
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Starts the check of the pending plan on these jobs. A check of the same plan that still runs gives its probe of the
+   * shell to this one, so approving while the first check waits starts no second probe.
+   */
+  private startSetup(plan: Pick<Plan, 'id'>, jobs: readonly Job[]): Promise<PreflightFinding[]> {
+    const previous = this.setups.get(plan.id);
+    const running = previous && previous.findings === undefined ? previous.probe : undefined;
+    for (const key of [...this.setups.keys()]) if (key !== plan.id) this.setups.delete(key);
+    const entry: { findings?: PreflightFinding[]; work: Promise<PreflightFinding[]>; probe?: Promise<boolean> } = { work: undefined as unknown as Promise<PreflightFinding[]> };
+    entry.work = this.checkJobs(jobs, entry, running).then(findings => {
+      entry.findings = findings;
+      if (this.setups.get(plan.id) === entry) this.changed();
+      return findings;
+    });
+    this.setups.set(plan.id, entry);
+    return entry.work;
+  }
+
+  /**
+   * The findings for the jobs of a plan, on the repositories and accounts they will really use. The shell is probed only
+   * when some job runs on Claude Code; briefs are read only for those jobs. A host that fails to answer gives none: the
+   * check never blocks a plan by failing.
+   */
+  private async checkJobs(
+    jobs: readonly Job[], entry: { probe?: Promise<boolean> }, running?: Promise<boolean>
+  ): Promise<PreflightFinding[]> {
+    const host = this.host;
+    if (!host?.preflight) return [];
+    try {
+      // Every job that works in a repository (Claude Code or Codex) has its services and checks looked at. Only a Claude
+      // Code worker has the allowed commands in its brief's reach and the shell that is probed.
+      const tasks: PreflightTask[] = jobs.map((job, index) => ({
+        role: job.role, task: index + 1, account: job.accountId,
+        ...(job.kind === 'claude' ? { repo: job.repo ?? '.' } : {}),
+        ...(workerCli(job) === 'claude' ? { brief: job.brief } : {})
+      }));
+      const repos = [...new Set(tasks.flatMap(task => task.repo ? [task.repo] : []))];
+      const probed = jobs.find(job => workerCli(job) === 'claude');
+      // Started before anything is waited for, so that a second check can take it over. It has its own signal and its own time
+      // limit: stopping one approval only stops that approval's wait.
+      if (probed && host.shellStuck) entry.probe = running ?? host.shellStuck(probed.repo ?? '.', new AbortController().signal).catch(() => false);
+      const [facts, directory] = await Promise.all([repos.length ? host.preflight(repos) : { repos: {} }, this.directory()]);
+      const stuck = entry.probe ? await entry.probe : false;
+      return preflight({ tasks, repos: facts.repos, ...(stuck ? { shell: { stuck } } : {}), accountsAvailable: usableAccounts(directory) });
+    } catch {
+      return [];
+    }
+  }
+
+  /** The same list for the workspace, without a plan: every repository, and the accounts of the roles instead of the tasks'. */
+  async checkSetup(signal: AbortSignal = new AbortController().signal): Promise<{ repositories: string[]; findings: PreflightFinding[] }> {
+    const host = this.host;
+    if (!host?.preflight) return { repositories: [], findings: [] };
+    const repositories = host.repositories ? await host.repositories() : ['.'];
+    if (!repositories.length) return { repositories, findings: [] };
+    const directory = await this.directory();
+    const pool = this.poolProfiles(directory, this.options());
+    const seats = (['Implement', 'Review'] as const).map(role => ({ role, agent: this.agentFor(role, directory) }));
+    // With an account pool the pool chooses each task's account, so the roles' own accounts do not say.
+    const tasks: PreflightTask[] = pool.length ? [] : seats.map(({ role, agent }) => ({ role, account: agent?.id }));
+    const claude = pool.length ? pool.some(profile => profile.provider === 'claude')
+      : [...seats.map(seat => seat.agent), this.agentFor('Tests', directory)].some(agent => agent && workerCli({ kind: agent.kind, accountId: agent.id }) === 'claude');
+    const [facts, stuck] = await Promise.all([host.preflight(repositories), claude && host.shellStuck ? host.shellStuck(repositories[0], signal).catch(() => false) : false]);
+    return { repositories, findings: preflight({ workspace: true, tasks, repos: facts.repos, ...(stuck ? { shell: { stuck } } : {}), accountsAvailable: usableAccounts(directory) }) };
   }
 
   /** The other window's run when its heartbeat is recent. */
@@ -1362,6 +1496,8 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       linkPlan(state);
     });
     this.changed();
+    // The plan is saved first; the findings come when the host has them.
+    this.setupOf(this.read().plan!.id);
     return this.pendingPlan()!;
   }
 
@@ -1403,6 +1539,12 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         }
         job.repo = chosen;
       }
+    }
+    // The shell fault comes and goes, so the setup is checked again now, on the repositories the person chose: a worker that
+    // cannot run a command is not paid for. Nothing is created before this refusal.
+    if (this.host?.preflight) {
+      const stops = (await this.untilStopped(this.startSetup(plan, jobs), signal)).filter(finding => finding.level === 'stop');
+      if (stops.length) throw new Error(`${stops.map(finding => finding.text).join(' ')} The plan stays pending.`);
     }
     // A parallel plan becomes one run per task, so each task has its own worktree and branch.
     const groups = plan.parallel && jobs.length > 1 ? jobs.map(job => [job]) : [jobs];

@@ -42,6 +42,7 @@ export function squadPage({ cspSource, nonce, script, chatScript, workspaceScrip
     <section id="chat-plan" aria-labelledby="plan-title" hidden>
       <h2 id="plan-title">Lead's proposed tasks</h2>
       <ol id="chat-jobs"></ol>
+      <ul id="plan-setup" aria-label="Setup check"></ul>
       <label class="approver">Who approves each step <select id="plan-approver">
         <option value="human">You: start every step yourself</option>
         <option value="ai+human">AI reviews each step, you start the next</option>

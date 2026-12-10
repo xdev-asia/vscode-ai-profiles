@@ -35,7 +35,8 @@ import { CodegraphPauses, codegraphFolder, exploreRepositories, labelRoots, reso
 import { folderFingerprint, workspaceKnowledge } from './knowledge-command';
 import { codexWindowsSandboxes, runWorker, sessionIdPattern } from './squad-codex';
 import { allowedFor, listFor, repositoryLists, verifyPlanFor } from './squad-verify';
-import { commandText, launch, readCommands, terminalArguments, workerSummary, type DroppedCommand, type WorkerSettings, workerEffort } from './squad-worker';
+import { commandText, launch, readCommands, shellStuckNow, terminalArguments, workerSummary, type DroppedCommand, type WorkerSettings, workerEffort } from './squad-worker';
+import { findingName, repoFacts, type PreflightFacts, type PreflightFinding } from './squad-preflight';
 import { git, validBranch, Worktrees, type LeftoverWorktree, type MergeRequestMode } from './squad-worktree';
 import { mergeSkills, readSyncFolder, syncProfileSkills, writeSyncFolder } from './skill-sync';
 import { defaultSkills } from './default-skills';
@@ -312,6 +313,61 @@ function folderCommands() {
   });
 }
 
+/** What the settings say about each repository, for the check of the setup. See repoFacts in squad-preflight.ts. */
+async function preflightFacts(repos: readonly string[]): Promise<PreflightFacts> {
+  const sdlc = vscode.workspace.getConfiguration('xdevAi.sdlc');
+  const otherLabels = workspaceRoots().slice(1).map(root => root.label);
+  return {
+    repos: Object.fromEntries(repos.map(repo => [repo, repoFacts({
+      trusted: vscode.workspace.isTrusted, otherLabels, repo,
+      verifyCommands: sdlc.get<unknown>('verifyCommands', []), repositoryVerifyCommands: sdlc.get<unknown>('repositoryVerifyCommands', {}),
+      workerAllowedCommands: squadSetting<unknown>('workerAllowedCommands', []), repositoryAllowedCommands: squadSetting<unknown>('repositoryAllowedCommands', {}),
+      services: squadSetting<unknown>('services', {})
+    })]))
+  };
+}
+
+/** One probe of the worker's shell where its worktree will be made (Windows only; no worktree exists yet), within its own time limit. */
+function probeShell(repo: string, signal: AbortSignal): Promise<boolean> {
+  const cwd = repositoryPath(repo) ?? workspaceFolder();
+  return cwd ? shellStuckNow(cwd, { ...process.env, ...workerSettings('Implement', repo).env }, {}, signal) : Promise.resolve(false);
+}
+
+/** The quick pick of Check Setup: the short name as label, the repository or task as description, the sentence as detail. */
+export function quickPickItems(findings: readonly PreflightFinding[]): vscode.QuickPickItem[] {
+  const icon = { stop: '$(error)', warn: '$(warning)', note: '$(info)' };
+  return findings.map(finding => ({
+    label: `${icon[finding.level]} ${findingName(finding.code)}`,
+    description: finding.task ? `Task ${finding.task}` : finding.repo === '.' ? 'workspace folder' : finding.repo,
+    detail: finding.text
+  }));
+}
+
+/** xDev AI: Check Setup. The same list as on a plan, for every repository of the workspace. */
+async function checkSetupCommand(chat: SquadChat): Promise<void> {
+  try {
+    const { repositories, findings } = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: 'Checking the setup for Squad…', cancellable: true },
+      (_progress, token) => {
+        const controller = new AbortController();
+        token.onCancellationRequested(() => controller.abort());
+        return chat.checkSetup(controller.signal);
+      });
+    if (!repositories.length) {
+      void vscode.window.showWarningMessage('Squad workers need a git repository in this workspace. Open one, then check again.');
+    } else if (!findings.length) {
+      void vscode.window.showInformationMessage('The setup of this workspace is ready for Squad.');
+    } else {
+      // One line each: the plain name of the finding, then where; the whole sentence, which says what to set, is the detail line.
+      await vscode.window.showQuickPick(quickPickItems(findings), {
+        title: `Setup check: ${findings.length} finding${findings.length === 1 ? '' : 's'}`, placeHolder: 'Fix these in settings; nothing here runs a worker.', matchOnDetail: true
+      });
+    }
+  } catch (error) {
+    void vscode.window.showErrorMessage(error instanceof Error ? error.message : 'Could not check the setup.');
+  }
+}
+
 function issueClis(): IssueClis {
   const config = vscode.workspace.getConfiguration('xdevAi.sdlc');
   return { github: config.get<string>('githubCli', 'gh').trim() || 'gh', gitlab: config.get<string>('gitlabCli', 'glab').trim() || 'glab' };
@@ -363,6 +419,7 @@ export function registerSquad(
     vscode.commands.registerCommand('xdevAi.squad.workflow', () => view.open('workflow')),
     vscode.commands.registerCommand('xdevAi.squad.board', () => view.openBoard()),
     vscode.commands.registerCommand('xdevAi.squad.approvePlan', (planId?: unknown) => view.approvePlan(planId)),
+    vscode.commands.registerCommand('xdevAi.checkSetup', () => checkSetupCommand(view.teamChat)),
     vscode.commands.registerCommand('xdevAi.sdlc.report', () => view.openWorkflowReport()),
     vscode.commands.registerCommand('xdevAi.squad.customizations', () => view.open('customizations')),
     vscode.commands.registerCommand('xdevAi.squad.memory', () => view.open('memory')),
@@ -524,6 +581,8 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       },
       options: squadOptions,
       verifyCommands: verifyCommandsFor,
+      preflight: preflightFacts,
+      shellStuck: probeShell,
       services: () => ({ trusted: vscode.workspace.isTrusted, setting: squadSetting<unknown>('services', {}) }),
       check: (cwd, command, signal, extra) => {
         if (!vscode.workspace.isTrusted) return Promise.reject(new Error('Trust this workspace to run checks.'));
@@ -1589,6 +1648,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     try {
       const accounts = await this.profilesForBoard();
       if (view !== this.view || id !== this.refreshId) return;
+      this.teamChat.watchSetup();
       const teamChat = this.teamChat.snapshot();
       // Another window's run does not notify this one; poll while it lasts.
       clearTimeout(this.remotePoll);
