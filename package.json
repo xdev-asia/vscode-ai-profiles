@@ -1421,13 +1421,18 @@
               "health": {
                 "type": "string",
                 "description": "An http(s) address that answers when the deployed app is up."
+              },
+              "open": {
+                "type": "string",
+                "maxLength": 300,
+                "description": "The http(s) address a person opens for the deployed app, without a user name or password, at most 300 characters. The operations web shows it with a QR code."
               }
             },
             "required": [
               "from"
             ]
           },
-          "markdownDescription": "How each repository deploys, for **Deploy** on a pushed Squad run, for example `{ \"services/api\": { \"from\": \"dev\", \"to\": \"build-dev\", \"health\": \"https://api.dev.example.com/healthz\" } }`. Deploy opens a GitLab merge request from → to after you confirm; merging it is up to you. **Check health** calls the health address."
+          "markdownDescription": "How each repository deploys, for **Deploy** on a pushed Squad run, for example `{ \"services/api\": { \"from\": \"dev\", \"to\": \"build-dev\", \"health\": \"https://api.dev.example.com/healthz\", \"open\": \"https://shop.dev.example.com\" } }`. Deploy opens a GitLab merge request from → to after you confirm; merging it is up to you. **Check health** calls the health address. With `open`, the operations web shows that address with the run, and a QR code of it once the health address answers 2xx after the deploy; for 30 minutes after a deploy, the window that asked for it calls the health address once a minute until it does. `open` is the address of the environment, so it also shows what else was merged there."
         },
         "xdevAi.squad.cleanupAfterDays": {
           "type": "number",

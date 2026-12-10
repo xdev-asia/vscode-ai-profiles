@@ -759,6 +759,11 @@ ${item.entry}`, item);
       repositories: record.trees?.map(tree => ({
         repo: tree.target, branch: tree.branch, worktree: tree.path, commit: tree.commit, stat: tree.stat, filesChanged: tree.files,
         pushed: Boolean(tree.pushed), merged: Boolean(tree.merged),
+        // xdev_squad_deploy's merge request, the address that opens what it deployed, and the last health status.
+        deploy: tree.deploy?.from ? {
+          from: tree.deploy.from, to: tree.deploy.to, mergeRequest: tree.deploy.url, open: tree.deploy.open, at: iso(tree.deploy.time),
+          health: tree.deploy.health && { status: tree.deploy.health.status, at: iso(tree.deploy.health.time) }
+        } : undefined,
         // xdevAi.squad.worktreeSetupCommands run before the first worker; a failed one stops the step.
         setup: tree.setup && {
           done: tree.setup.done,
@@ -935,7 +940,7 @@ ${item.entry}`, item);
         runs: snapshot.runs.map(record => runView(record, true))
       };
     }),
-    squadReadTool('squad_run', 'Read one Squad run: each step’s brief, account, status, result summary, changed files and AI review, the branch and worktree of each repository, the Claude Code session id of each headless step, and the latest messages. Set changes to true for the file diffs.', {
+    squadReadTool('squad_run', 'Read one Squad run: each step’s brief, account, status, result summary, changed files and AI review, the branch and worktree of each repository and its deploy (merge request, the address to open, last health status), the Claude Code session id of each headless step, and the latest messages. Set changes to true for the file diffs.', {
       ...runArg, changes: { type: 'boolean', description: 'Also return the changed files with their diffs.' }
     }, async ({ runId, changes }) => {
       const record = findRun(runId);

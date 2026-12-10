@@ -365,6 +365,24 @@ test('the audit log has changes to the workflow, and a change the user declined 
   assert.deepEqual(audited, [['account_remove', false, 'Declined by the user.']]);
 });
 
+test('xdev_squad_run returns the deploy of each repository with the address to open and the last health status', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  const host = { level: () => 'off', squadLevel: () => 'run', confirm: async () => false };
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
+  const { plan } = await call('squad_submit_plan', { request: 'Ship', summary: 'One step', tasks: [{ role: 'Review', brief: 'Look' }] });
+  const { run } = await call('squad_approve_plan', { planId: plan.id, approver: 'human' });
+  assert.equal((await call('squad_run', { runId: run.id })).repositories[0].deploy, undefined, 'a run without a deploy');
+  const before = Date.now();
+  await chat.recordDeploy(run.id, '.', { from: 'dev', to: 'build-dev', url: 'https://gitlab.example.com/a/-/merge_requests/4', open: 'https://shop.dev.example.com' });
+  await chat.recordHealth(run.id, '.', { url: 'https://10.0.0.7/healthz', status: 200 });
+  const { deploy } = (await call('squad_run', { runId: run.id })).repositories[0];
+  assert.ok(Date.parse(deploy.at) >= before && Date.parse(deploy.health.at) >= Date.parse(deploy.at));
+  assert.deepEqual({ ...deploy, at: 'at', health: { ...deploy.health, at: 'at' } }, {
+    from: 'dev', to: 'build-dev', mergeRequest: 'https://gitlab.example.com/a/-/merge_requests/4', open: 'https://shop.dev.example.com', at: 'at', health: { status: 200, at: 'at' }
+  });
+});
+
 test('merge, push, and deploy ask the user every time, in the client or in VS Code, and pass the target and title', { timeout: 20_000 }, async t => {
   const xdevMcpTools = loadTools(t, { window: { showWarningMessage: async () => { throw new Error('No VS Code dialog is expected.'); } } });
   const { chat, accounts, profiles } = await squadWith();

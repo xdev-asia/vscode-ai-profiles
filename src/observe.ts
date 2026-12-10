@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto';
 import type { AuditEntry } from './audit';
 import type { Overview } from './overview';
+import { readOpen } from './deploy-link';
 import { shownCheck } from './run-check';
 import type { RunRecord } from './squad-chat';
 import { stagesOf, type Workflow } from './workflow';
@@ -47,6 +48,12 @@ export interface ObservePayload {
      * sent for an active run or a run without a worktree.
      */
     check?: { state: string; reasons: string[]; actions?: ('merge' | 'push')[] };
+    /**
+     * What the run deployed, one entry per repository: its branches, the deploy merge request, the address a person
+     * opens, and the last health status. The health address is not sent: it can name an internal path. Not sent for a
+     * run without a deploy.
+     */
+    deploys?: { repo: string; from: string; to?: string; mergeRequest?: string; open?: string; time?: string; health?: { status: number; time: string } }[];
     /** `account` is the AI account the step ran on, with an email address in its name shortened. */
     steps: { role: string; model: string; effort: string; status: string; attempts: number; costUsd: number; tokens: number; ms: number; account?: string }[];
   }[];
@@ -179,11 +186,22 @@ export function observePayload(source: ObserveSource): ObservePayload {
         : found.reasons.slice(0, 5).map(reason => clip(redactSecrets(reason), 200)),
       ...(found.state === 'overridden' && found.actions?.length ? { actions: found.actions } : {})
     } : undefined;
+    const deploys = (run.trees ?? []).flatMap(tree => {
+      const deploy = tree.deploy;
+      // A health check of a repository that was not deployed records no branch: it is no deploy.
+      if (!deploy?.from) return [];
+      const open = readOpen(deploy.open).open;
+      return [{
+        repo: tree.target === '.' ? source.project.name : tree.target, from: deploy.from, ...(deploy.to ? { to: deploy.to } : {}),
+        ...(deploy.url ? { mergeRequest: deploy.url } : {}), ...(open ? { open } : {}), time: iso(deploy.time),
+        ...(deploy.health && iso(deploy.health.time) ? { health: { status: deploy.health.status, time: iso(deploy.health.time)! } } : {})
+      }];
+    });
     return {
       id: run.id, title: redactSecrets(view?.title ?? clip(run.title ?? run.prompt, 120)), status: run.status, state, step: Math.max(0, current),
       startedAt: new Date(run.time).toISOString(), finishedAt: iso(run.finished), branch: run.trees?.[0]?.branch,
       note: note ? clip(redactSecrets(note), 200) : undefined,
-      mergeRequest: run.trees?.map(tree => tree.pushed?.url).find(Boolean), verify, ...(check ? { check } : {}),
+      mergeRequest: run.trees?.map(tree => tree.pushed?.url).find(Boolean), verify, ...(check ? { check } : {}), ...(deploys.length ? { deploys } : {}),
       steps: run.steps.map(item => {
         const ran = Boolean(item.attempts || item.costUsd || item.tokens || item.ms);
         return {
@@ -296,7 +314,8 @@ export class ObserveSender {
 export function observeConsent(options: { activity: boolean; documents: boolean; library: boolean }): string {
   return [
     'Sent for this project: run titles; each step’s role, model, effort, state, tokens, cost, time and the name of the account it ran on; the question of a blocked step and the summary of a failed one; '
-      + 'branch names and merge request links; the workflow’s title and stage; account names with their quota percentages; and the audit log’s actions without their details.',
+      + 'branch names and merge request links; for a deploy, its branches, the address of a deployed result and the status of its last health check, not the health address; '
+      + 'the workflow’s title and stage; account names with their quota percentages; and the audit log’s actions without their details.',
     options.activity ? 'Also the live log of working steps: the files a worker reads and edits, its searches, and the commands it runs, with common secret shapes hidden.' : '',
     options.documents ? 'Also the approved result of each workflow stage and the SDLC report.' : '',
     options.library ? 'Also this project’s skills, Squad memory, and shared artifacts. Teammates’ skills, notes, and artifacts come down to this machine, and your agents receive those skills and notes as instructions. '

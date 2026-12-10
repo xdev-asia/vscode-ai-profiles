@@ -146,6 +146,40 @@ test('the payload carries runs, steps, the workflow, quotas, and audit actions, 
   for (const secret of ['secret brief', 'private text', 'jane.doe', 'abcdef0123456789', 'abc123']) assert.ok(!text.includes(secret), secret);
 });
 
+test('a run with a deploy sends what it deployed and where to open it, never the health address, and a run without one sends none', () => {
+  const deployTime = now - 300_000, healthTime = now - 60_000;
+  const tree = (target, deploy) => ({ target, repo: `/w/${target}`, path: `/t/${target}`, branch: 'xdev/squad/d1', base: 'b', commit: 'c', ...(deploy ? { deploy } : {}) });
+  const health = { url: 'https://10.0.0.7/internal/healthz?token=hunter2', status: 200, time: healthTime };
+  const base = { prompt: 'Deploy it', time: now - 900_000, finished: now - 600_000, status: 'done', steps: [{ role: 'Implement', status: 'done', tests: 'ok' }] };
+  const payload = observePayload(source({ runs: [
+    { ...base, id: 'd1', trees: [
+      tree('services/api', { from: 'dev', to: 'build-dev', url: 'https://gitlab.example.com/shop/api/-/merge_requests/4', open: 'https://shop.dev.example.com', time: deployTime, health }),
+      tree('.', { from: 'main', time: deployTime }),
+      // A health check on a repository that was not deployed records no branch: it is no deploy.
+      tree('docs', { from: '', time: now, health: { ...health, status: 503 } }),
+      tree('web')
+    ] },
+    { ...base, id: 'd2', trees: [tree('services/api')] },
+    { ...base, id: 'd3' },
+    // A record kept by hand, or by an older version, with an address that is not one a person may open.
+    { ...base, id: 'd4', trees: [tree('services/api', { from: 'dev', open: 'https://deploy:hunter2@shop.dev.example.com', time: deployTime })] }
+  ] }));
+  assert.deepEqual(payload.runs[0].deploys, [
+    {
+      repo: 'services/api', from: 'dev', to: 'build-dev', mergeRequest: 'https://gitlab.example.com/shop/api/-/merge_requests/4', open: 'https://shop.dev.example.com',
+      time: new Date(deployTime).toISOString(), health: { status: 200, time: new Date(healthTime).toISOString() }
+    },
+    { repo: 'shop', from: 'main', time: new Date(deployTime).toISOString() }
+  ], 'the first folder is named by the project');
+  assert.ok(!('deploys' in payload.runs[1]), 'a run without a deploy sends none');
+  assert.ok(!('deploys' in payload.runs[2]));
+  assert.deepEqual(payload.runs[3].deploys, [{ repo: 'services/api', from: 'dev', time: new Date(deployTime).toISOString() }]);
+  const text = JSON.stringify(payload);
+  for (const secret of ['10.0.0.7', 'healthz', 'hunter2']) assert.ok(!text.includes(secret), secret);
+  // The field is new and optional: the payload keeps its version, so a server from before this change reads the rest.
+  assert.equal(payload.v, 1);
+});
+
 test('the live log and stage documents go only when given, with secrets hidden in log lines', () => {
   const workflow = source().workflow;
   const documents = observeDocuments(workflow, '# Report');
@@ -223,6 +257,7 @@ test('the consent text says what goes and what never goes', () => {
   const plain = observeConsent({ activity: false, documents: false, library: false });
   assert.match(plain, /Never sent: API keys, sign-in data, source code, diffs, prompts, or chat text/);
   assert.doesNotMatch(plain, /live log|Squad memory/);
+  assert.match(plain, /the address of a deployed result and the status of its last health check, not the health address/);
   const all = observeConsent({ activity: true, documents: true, library: true });
   assert.match(all, /live log of working steps/);
   assert.match(all, /SDLC report/);

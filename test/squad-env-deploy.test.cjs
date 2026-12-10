@@ -87,6 +87,94 @@ test('a deploy pushes the remote source branch to a new branch and asks GitLab f
   assert.notEqual(run(remote, 'rev-parse', 'build-dev'), feature, 'nothing is merged');
 });
 
+test('the address to open of a deploy target is a plain http or https address, and another value is ignored with the reason', () => {
+  const { readOpen } = require('../dist/deploy-link.js');
+  assert.deepEqual(readOpen('https://shop.dev.example.com'), { open: 'https://shop.dev.example.com' });
+  assert.deepEqual(readOpen(' HTTP://shop.dev.example.com:8080/orders?tab=open#top '), { open: 'http://shop.dev.example.com:8080/orders?tab=open#top' }, 'trimmed, the scheme in lower case');
+  assert.equal(readOpen(`https://shop.dev.example.com/${'a'.repeat(271)}`).open.length, 300);
+  for (const unset of [undefined, null, '', '   ']) assert.deepEqual(readOpen(unset), {}, `${JSON.stringify(unset)} is not set`);
+  const reasons = {
+    'Not an http or https address.': ['ftp://shop.dev.example.com', 'javascript:alert(1)', 'shop.dev.example.com', '//shop.dev.example.com', 'https://', 'https://shop.dev.example.com/a b',
+      'https://shop.dev.example.com/"x', 'http://shop.dev.example.com:99999/', 7, true, ['https://shop.dev.example.com'], { href: 'https://shop.dev.example.com' }],
+    'Carries a user name or a password.': ['https://deploy:hunter2@shop.dev.example.com', 'https://deploy@shop.dev.example.com/', 'https://:hunter2@shop.dev.example.com', 'https://@shop.dev.example.com',
+      'https://shop.dev.example.com\\@evil.example.com/'],
+    'Longer than 300 characters.': [`https://shop.dev.example.com/${'a'.repeat(272)}`]
+  };
+  for (const [problem, values] of Object.entries(reasons)) {
+    for (const value of values) {
+      const read = readOpen(value);
+      assert.deepEqual(read, { problem }, JSON.stringify(value));
+      assert.ok(!read.problem.includes('hunter2'), 'the reason never repeats the value');
+    }
+  }
+});
+
+test('after a deploy the health address is called once a minute until it answers 2xx, 30 times at most, and a new deploy replaces the watch', async () => {
+  const { HealthWatches, healthWatch } = require('../dist/deploy-link.js');
+  const { setImmediate: tick } = require('node:timers/promises');
+  assert.deepEqual(healthWatch, { everyMs: 60_000, calls: 30 });
+  // A stand-in for the timers: a minute passes when the test says so.
+  const pending = new Map();
+  let made = 0;
+  const watches = new HealthWatches({
+    set: (callback, ms) => { assert.equal(ms, 60_000); pending.set(++made, callback); return made; },
+    clear: handle => pending.delete(handle)
+  });
+  const minute = async () => {
+    const due = [...pending.values()];
+    pending.clear();
+    for (const callback of due) callback();
+    for (let round = 0; round < 5; round++) await tick();
+  };
+  const answers = (...statuses) => {
+    const calls = [];
+    return { calls, check: async () => { calls.push(statuses.length > 1 ? statuses.shift() : statuses[0]); return calls.at(-1); } };
+  };
+
+  const up = answers(0, 503, 200, 200);
+  watches.watch('r1\nservices/api', up.check);
+  assert.equal(up.calls.length, 0, 'the first call is a minute after the deploy');
+  for (let count = 0; count < 5; count++) await minute();
+  assert.deepEqual(up.calls, [0, 503, 200], 'no call after the first 2xx');
+  assert.deepEqual(watches.keys(), []);
+
+  const down = answers(503);
+  watches.watch('r2\n.', down.check);
+  for (let count = 0; count < 40; count++) await minute();
+  assert.equal(down.calls.length, 30, 'once a minute for 30 minutes');
+  assert.deepEqual(watches.keys(), []);
+
+  // A new deploy of the same run and repository replaces the watch; another repository keeps its own.
+  const first = answers(503), second = answers(503), other = answers(503);
+  watches.watch('r3\n.', first.check);
+  watches.watch('r3\nweb', other.check);
+  watches.watch('r3\n.', second.check);
+  assert.deepEqual(watches.keys().sort(), ['r3\n.', 'r3\nweb']);
+  await minute();
+  assert.deepEqual([first.calls.length, second.calls.length, other.calls.length], [0, 1, 1]);
+
+  // The run was removed or deployed again: the check says so and the watch ends. A check that fails ends it too.
+  const gone = answers(undefined);
+  watches.watch('r3\n.', gone.check);
+  watches.watch('r3\nweb', async () => { throw new Error('ECONNREFUSED'); });
+  await minute();
+  await minute();
+  assert.deepEqual(gone.calls, [undefined]);
+  assert.deepEqual(watches.keys(), []);
+
+  // A call that is out while the watch is stopped starts no other.
+  let release;
+  watches.watch('r4\n.', () => new Promise(resolve => { release = resolve; }));
+  await minute();
+  watches.stop('r4\n.');
+  release(503);
+  for (let round = 0; round < 5; round++) await tick();
+  assert.equal(pending.size, 0);
+  watches.watch('r5\n.', answers(503).check);
+  watches.dispose();
+  assert.deepEqual([watches.keys(), pending.size], [[], 0]);
+});
+
 test('a worker step is told which variables are set, never their values', async () => {
   const { setImmediate: tick } = require('node:timers/promises');
   const { Accounts } = require('../dist/accounts.js');

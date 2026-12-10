@@ -42,6 +42,7 @@ import { defaultSkills } from './default-skills';
 import { execCli, runCheck, writeChangelog } from './sdlc-check';
 import { commentIssue, fetchIssue, parseIssueRef, type IssueClis, type IssueRef } from './sdlc-issues';
 import { readSpecFile } from './spec-kit';
+import { HealthWatches, healthy, readOpen } from './deploy-link';
 
 const viewId = 'xdevAi.squad';
 type SquadTab = 'chat' | 'workflow' | 'customizations' | 'memory' | 'project' | 'mcp';
@@ -184,26 +185,50 @@ export interface DeployTarget {
   to?: string;
   /** An https address that answers when the deployed app is up. */
   health?: string;
+  /** The address a person opens for the deployed app, shown with a QR code on the operations web. */
+  open?: string;
 }
 
-/** xdevAi.squad.deployTargets, validated: { repo: { from, to?, health? } }. */
-function deployTargets(): Record<string, DeployTarget> {
+/**
+ * xdevAi.squad.deployTargets, validated: { repo: { from, to?, health?, open? } }, and for each target whose `open` is
+ * set but is not a plain http or https address, why it is ignored.
+ */
+function readDeployTargets(): { targets: Record<string, DeployTarget>; openIgnored: Record<string, string> } {
   const configured = squadSetting<Record<string, unknown>>('deployTargets', {});
-  if (!configured || typeof configured !== 'object' || Array.isArray(configured)) return {};
-  return Object.fromEntries(Object.entries(configured).flatMap(([repo, value]) => {
+  const targets: Record<string, DeployTarget> = {}, openIgnored: Record<string, string> = {};
+  if (!configured || typeof configured !== 'object' || Array.isArray(configured)) return { targets, openIgnored };
+  for (const [repo, value] of Object.entries(configured)) {
     const entry = value as Record<string, unknown> | null;
-    if (!entry || typeof entry !== 'object' || !repo.trim()) return [];
+    if (!entry || typeof entry !== 'object' || !repo.trim()) continue;
     const from = typeof entry.from === 'string' && validBranch(entry.from.trim()) ? entry.from.trim() : undefined;
     const to = typeof entry.to === 'string' && validBranch(entry.to.trim()) ? entry.to.trim() : undefined;
     const health = typeof entry.health === 'string' && /^https?:\/\/[^\s]+$/i.test(entry.health.trim()) ? entry.health.trim() : undefined;
-    if (!from || from === to) return [];
-    return [[repo.trim().replace(/\/+$/, ''), { from, ...(to ? { to } : {}), ...(health ? { health } : {}) }]];
-  }));
+    if (!from || from === to) continue;
+    const key = repo.trim().replace(/\/+$/, '');
+    const { open, problem } = readOpen(entry.open);
+    targets[key] = { from, ...(to ? { to } : {}), ...(health ? { health } : {}), ...(open ? { open } : {}) };
+    if (problem) openIgnored[key] = problem;
+    else delete openIgnored[key];
+  }
+  return { targets, openIgnored };
+}
+
+function deployTargets(): Record<string, DeployTarget> {
+  return readDeployTargets().targets;
 }
 
 function deployFor(repo: string): DeployTarget | undefined {
   const targets = deployTargets();
   return targets[repo] ?? targets[repo.split('/').at(-1)!];
+}
+
+/** Calls a health address from the extension host: the HTTP status, or 0 when it does not answer within 15 seconds. */
+async function callHealth(url: string): Promise<number> {
+  try {
+    return (await fetch(url, { signal: AbortSignal.timeout(15_000), redirect: 'manual' })).status;
+  } catch {
+    return 0;
+  }
 }
 
 /** Base branches per repository (xdevAi.squad.repositoryBaseBranches), keyed by path or folder name. */
@@ -462,6 +487,8 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
   private ready = false;
   private refreshId = 0;
   private actions = Promise.resolve();
+  /** Health calls after a deploy that this window recorded. */
+  private readonly healthWatches = new HealthWatches();
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -690,6 +717,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     const keys = ['baseBranch', 'mergeRequests', 'mergeRequestTarget', 'workerBudgetUsd', 'workerTimeoutMinutes', 'workerAllowedCommands',
       'repositoryAllowedCommands', 'worktreeLinks', 'worktreeSetupCommands', 'commitTrailers', 'commitConvention', 'codegraph', 'mcpServers', 'cleanupAfterDays', 'minFreeDiskGb', 'workerEnvFiles', 'deployTargets', 'repositoryBaseBranches'];
     const free = await freeBytes(this.worktreeRoot).catch(() => undefined);
+    const deploy = readDeployTargets();
     return {
       name: vscode.workspace.name ?? (folder ? basename(folder) : ''),
       folder: folder ?? '',
@@ -721,7 +749,9 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       // Variable names only; values never leave the extension host.
       envFiles: folder && vscode.workspace.isTrusted ? allEnvFiles(squadSetting<unknown>('workerEnvFiles', {}), folder, repositoryPath)
         .map(({ repo, file, names, skipped, problem }) => ({ repo, file, names, skipped, problem })) : [],
-      deploy: deployTargets(),
+      deploy: deploy.targets,
+      // Why the address to open of a target is ignored; the value itself may hold a password and is not repeated.
+      deployOpenIgnored: deploy.openIgnored,
       mcpFile: Boolean(folder && existsSync(join(folder, '.mcp.json'))),
       mcpAvailable: projectServers.filter(name => !grants.some(grant => grant.name === name)),
       disk: { free, minimum: minFreeBytes() },
@@ -1244,6 +1274,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     clearTimeout(this.remotePoll);
     clearTimeout(this.pruneTimer);
     clearInterval(this.pruneTimer);
+    this.healthWatches.dispose();
     this.stateWatch?.dispose();
     this.view = undefined;
     this.board?.dispose();
@@ -2262,19 +2293,24 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       label: requests.length ? (requests.length > 1 ? 'Open deploy merge requests' : 'Open deploy merge request') : 'Check health',
       apply: async () => {
         const mode = squadSetting<MergeRequestMode>('mergeRequests', 'auto');
+        const recorded: string[] = [];
         for (const plan of plans) {
+          const open = plan.target.open;
           if (plan.target.to && plan.behind !== 0) {
             const result = await this.worktrees.deploy(plan.tree.repo, {
               from: plan.target.from, to: plan.target.to, branch: `xdev/deploy/${run.id.slice(0, 8)}`,
               title: `Deploy ${plan.target.from} → ${plan.target.to}: ${runName(run)}`, mode
             });
-            await this.teamChat.recordDeploy(run.id, plan.tree.target, { from: plan.target.from, to: plan.target.to, url: result.url });
+            await this.teamChat.recordDeploy(run.id, plan.tree.target, { from: plan.target.from, to: plan.target.to, url: result.url, ...(open ? { open } : {}) });
+            recorded.push(plan.tree.target);
           } else if (!plan.target.to && plan.merged) {
             // Merging into `from` is the deploy; until the run's merge request is merged there is nothing to record.
-            await this.teamChat.recordDeploy(run.id, plan.tree.target, { from: plan.target.from });
+            await this.teamChat.recordDeploy(run.id, plan.tree.target, { from: plan.target.from, ...(open ? { open } : {}) });
+            recorded.push(plan.tree.target);
           }
         }
         await this.checkHealth(run.id, false);
+        for (const repo of recorded) this.watchHealth(run.id, repo);
         const record = this.teamChat.run(run.id);
         const links = record?.trees?.flatMap(tree => tree.deploy?.url ? [tree.deploy.url] : []) ?? [];
         const health = record?.trees?.flatMap(tree => tree.deploy?.health ? [`${tree.target === '.' ? '' : `${tree.target}: `}health ${tree.deploy.health.status}`] : []) ?? [];
@@ -2296,17 +2332,32 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     }
     const results: string[] = [];
     for (const { tree, health } of checks) {
-      let status = 0;
-      try {
-        status = (await fetch(health, { signal: AbortSignal.timeout(15_000), redirect: 'manual' })).status;
-      } catch {
-        status = 0;
-      }
+      const status = await callHealth(health);
       await this.teamChat.recordHealth(run.id, tree.target, { url: health, status });
       results.push(`${tree.target}: ${status || 'no answer'}`);
     }
     if (report) void vscode.window.showInformationMessage(`Health: ${results.join(' · ')}`);
     return results;
+  }
+
+  /**
+   * After a deploy of a repository whose target has an address to open, calls its health address once a minute until
+   * it answers 2xx, for 30 minutes, so the operations web shows the deploy as running without anyone asking. Only this
+   * window watches: the one that recorded the deploy. A newer deploy of the run, or its removal, ends the watch.
+   */
+  private watchHealth(id: string, repo: string): void {
+    const deploy = this.teamChat.run(id)?.trees?.find(tree => tree.target === repo)?.deploy;
+    if (!deploy?.open || !deployFor(repo)?.health) return;
+    // The check right after the deploy already answered.
+    if (deploy.health && deploy.health.time >= deploy.time && healthy(deploy.health.status)) return;
+    this.healthWatches.watch(`${id}\n${repo}`, async () => {
+      const current = this.teamChat.run(id)?.trees?.find(tree => tree.target === repo)?.deploy;
+      const health = deployFor(repo)?.health;
+      if (current?.time !== deploy.time || !health) return undefined;
+      const status = await callHealth(health);
+      await this.teamChat.recordHealth(id, repo, { url: health, status });
+      return status;
+    });
   }
 
   private requireArtifacts(): SquadArtifacts {

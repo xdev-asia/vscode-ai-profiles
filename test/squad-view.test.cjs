@@ -62,7 +62,7 @@ const { join, sep } = require('node:path');
  * The Squad view in a window with no folder, with one finished run whose branch is committed in a real repository
  * that has a remote. Nothing checked the run. `answer` is what the person clicks in the dialog.
  */
-function squadWithRun(t, answer = () => undefined, settings = {}) {
+function squadWithRun(t, answer = () => undefined, settings = {}, treeFields = {}) {
   const root = mkdtempSync(join(tmpdir(), 'xdev-squad-view-'));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const origin = join(root, 'origin.git');
@@ -87,7 +87,7 @@ function squadWithRun(t, answer = () => undefined, settings = {}) {
   const saved = { 'squadChat.v1': { entries: [], runs: [{
     id: 'r1', request: 'Add a file', prompt: 'Add a file', time: 1, finished: 2, status: 'done', costUsd: 0, sessions: [],
     steps: [{ role: 'Implement', brief: 'Add NEW.md', profile: 'alex', kind: 'claude', accountId: 'claude:1', revision: 'r', status: 'done', tests: '', ended: 2 }],
-    trees: [{ target: '.', repo, path: repo, branch: 'xdev/squad/1', base, source: 'main', commit, files: 1, stat: ' NEW.md | 1 +' }]
+    trees: [{ target: '.', repo, path: repo, branch: 'xdev/squad/1', base, source: 'main', commit, files: 1, stat: ' NEW.md | 1 +', ...treeFields }]
   }] } };
   const disposable = { dispose() {} };
   const dialogs = [];
@@ -244,4 +244,52 @@ test('Stop of the Squad view ends the checks of a run with their command, and re
   assert.deepEqual(errors, [], 'the person stopped them: that is not an error');
   assert.equal(chat.run('r1').verify, undefined);
   assert.equal(chat.snapshot().runs[0].check.state, 'unchecked');
+});
+
+test('a deploy with an address to open keeps the address, and the window calls the health address each minute until it answers 2xx', { timeout: 60_000 }, async t => {
+  const http = require('node:http');
+  let status = 503, calls = 0;
+  const server = http.createServer((_request, response) => { calls++; response.writeHead(status).end(); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const health = `http://127.0.0.1:${server.address().port}/healthz`;
+  const deployTargets = { '.': { from: 'main', health, open: 'https://shop.dev.example.com/' } };
+  const { chat, repo, sh } = squadWithRun(t, undefined, { deployTargets }, { pushed: { remote: 'origin', target: 'main', time: 3 } });
+  // The run's work is on main, and merging into main is this repository's deploy.
+  sh(repo, 'push', '--quiet', 'origin', 'xdev/squad/1:main');
+  const plan = await chat.delivery.deploy('r1');
+  assert.equal(plan.label, 'Check health');
+
+  // A minute passes when the test says so. setImmediate is left as it is, for waiting on what a call does.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const settle = async done => {
+    const end = Date.now() + 10_000;
+    while (!done() && Date.now() < end) await new Promise(resolve => setImmediate(resolve));
+  };
+  await plan.apply();
+  const deploy = () => chat.run('r1').trees[0].deploy;
+  assert.equal(deploy().open, 'https://shop.dev.example.com/');
+  assert.deepEqual([calls, deploy().health.status, deploy().health.url], [1, 503, health], 'the check right after the deploy');
+
+  // A minute passes once the watch waits for it: after it recorded what the call before answered.
+  const minute = async () => {
+    const recorded = deploy().health.time;
+    t.mock.timers.tick(60_000);
+    await settle(() => deploy().health.time !== recorded);
+    const end = Date.now() + 200;
+    await settle(() => Date.now() > end);
+  };
+  await minute();
+  assert.deepEqual([calls, deploy().health.status], [2, 503], 'a minute later');
+  status = 200;
+  await minute();
+  assert.equal(deploy().health.status, 200);
+  assert.ok(deploy().health.time >= deploy().time, 'the answer is from after the deploy');
+  for (let count = 0; count < 5; count++) {
+    t.mock.timers.tick(60_000);
+    const end = Date.now() + 200;
+    await settle(() => Date.now() > end);
+  }
+  assert.equal(calls, 3, 'no call after the first 2xx');
+  t.mock.timers.reset();
 });

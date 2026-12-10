@@ -197,8 +197,11 @@ export interface RunTree extends RunWorktree {
    * a failed command stops the step, and the next attempt runs the commands that have not passed.
    */
   setup?: { done: boolean; checks: VerifyCheck[] };
-  /** The deploy merge request opened for this repository, and the last health check. */
-  deploy?: { from: string; to?: string; url?: string; time: number; health?: { url: string; status: number; time: number } };
+  /**
+   * The deploy merge request opened for this repository, the address a person opens for what it deployed (`open` of its
+   * deploy target when the deploy was recorded), and the last health check.
+   */
+  deploy?: { from: string; to?: string; url?: string; open?: string; time: number; health?: { url: string; status: number; time: number } };
 }
 
 /** One run merged, or not, into a combining run. */
@@ -2727,7 +2730,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     }
   }
 
-  recordDeploy(id: string, repo: string, deploy: { from: string; to?: string; url?: string }): Promise<void> {
+  recordDeploy(id: string, repo: string, deploy: { from: string; to?: string; url?: string; open?: string }): Promise<void> {
     return this.updateRun(id, (saved, state) => {
       const tree = saved.trees?.find(candidate => candidate.target === repo);
       if (!tree) throw new Error('This run has no such repository.');
