@@ -38,11 +38,11 @@ async function setup({ facts, stuck = () => false, withCheck = true, profiles, s
     },
     ...(withCheck ? {
       preflight: async repos => { asked.push(repos); return (facts ?? plain)(repos); },
-      shellStuck: async (repo, signal) => { probes.push({ repo, signal }); return stuck(probes.length); }
+      shellStuck: async (repo, signal) => { probes.push({ repo, signal }); return stuck(probes.length, signal); }
     } : {})
   };
   const chat = new SquadChat(storage, accounts, store, () => {}, host);
-  return { chat, accounts, profiles, asked, probes, created };
+  return { chat, accounts, profiles, asked, probes, created, storage, store, host };
 }
 
 function memento() {
@@ -81,13 +81,13 @@ test('while the host works, the plan says running; an MCP client gets running af
   assert.deepEqual(chat.snapshot().plan.preflight, []);
 });
 
-function mcpTool(t, { chat, accounts, profiles }, name) {
+function mcpTool(t, { chat, accounts, profiles }, name, level = 'run') {
   const original = Module._load;
   t.mock.method(Module, '_load', function (request, ...args) {
     return request === 'vscode' ? { window: { showWarningMessage: async () => undefined } } : original.call(this, request, ...args);
   });
   const { xdevMcpTools } = require('../dist/mcp.js');
-  const host = { level: () => 'off', squadLevel: () => 'run', confirm: async () => false, audit: () => {} };
+  const host = { level: () => 'off', squadLevel: () => level, confirm: async () => false, audit: () => {} };
   const tool = xdevMcpTools(chat, accounts, { list: async () => profiles }, host).find(candidate => candidate.name === name);
   return async args => JSON.parse(JSON.stringify(await tool.run(args, new AbortController().signal)));
 }
@@ -272,4 +272,89 @@ test('the check of the workspace lists every repository and compares the account
   assert.deepEqual(codes((await pooled.chat.checkSetup()).findings), ['no-verify']);
   const one = await setup({ facts, profiles: [claude(0)], seats: [0, 0, 0, 0] });
   assert.deepEqual(codes((await one.chat.checkSetup()).findings), ['no-verify'], 'one account in all');
+});
+
+test('a plan whose tasks all run on Codex still gets the findings of its repository, without the shell probe', async () => {
+  const profiles = [claude(0), { provider: 'codex', name: 'Codex one', configDir: '/profiles/codex/11111111-0000-0000-0000-000000000000' }];
+  const made = await setup({ profiles, seats: [0, 0, 0, 0], stuck: () => true, facts: () => ({ repos: { '.': { verify: [], allowed: ['npm test'], service: 'xdevAi.squad.services["..."] is not used: bad.' } } }) });
+  const plan = await submit(made.chat, [{ role: 'Implement', brief: 'Run \`make all\`.', account: 'Codex one' }]);
+  assert.deepEqual(codes(await made.chat.setupFor(plan.id, 1_000)), ['service', 'no-verify']);
+  assert.deepEqual(made.asked, [['.']]);
+  assert.equal(made.probes.length, 0);
+});
+
+test('a repository that only Codex tasks touch gets its findings in a mixed plan; the probe and the brief are for Claude Code only', async () => {
+  const profiles = [claude(0), { provider: 'codex', name: 'Codex one', configDir: '/profiles/codex/11111111-0000-0000-0000-000000000000' }];
+  const facts = repos => ({ repos: Object.fromEntries(repos.map(repo => [repo, { verify: ['npm test'], allowed: ['npm test'], ...(repo === 'web' ? { service: 'xdevAi.squad.services["web"] is not used: bad.' } : {}) }])) });
+  const made = await setup({ profiles, seats: [0, 0, 0, 0], repositories: ['api', 'web'], facts });
+  const plan = await submit(made.chat, [
+    { role: 'Implement', brief: 'Tidy.', repo: 'api', account: idOf(0) }, { role: 'Tests', brief: 'Run \`make all\`.', repo: 'web', account: 'Codex one' }
+  ]);
+  const found = await made.chat.setupFor(plan.id, 1_000);
+  assert.deepEqual(found.map(finding => [finding.code, finding.repo]), [['service', 'web']]);
+  assert.deepEqual(made.asked, [['api', 'web']]);
+  assert.deepEqual(made.probes.map(probe => probe.repo), ['api'], 'probed in the Claude Code task\'s repository');
+});
+
+test('stopping one approval does not end the probe that another approval shares', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  // The first probe (of the submit) answers at once; later ones wait, and answer "not stuck" when their signal was stopped.
+  const { chat, probes } = await setup({ stuck: async (n, signal) => { if (n === 1) return false; await gate; return !signal.aborted; } });
+  const plan = await submit(chat);
+  await settled(chat);
+  const first = new AbortController();
+  const one = chat.approve(plan.id, first.signal).then(() => 'approved', error => error.message);
+  const two = chat.approve(plan.id).then(() => 'approved', error => error.message);
+  await tick();
+  await tick();
+  assert.equal(probes.length, 2, 'the second approval took over the probe of the first');
+  first.abort(new Error('The approval was stopped.'));
+  release();
+  assert.equal(await one, 'The approval was stopped.');
+  assert.match(await two, /Git Bash could not start/);
+  assert.equal(chat.snapshot().plan.id, plan.id);
+});
+
+test('disabled accounts are not counted as accounts the person can use; API profiles are', async () => {
+  const sameSeat = [{ role: 'Implement', brief: 'a' }, { role: 'Review', brief: 'b' }];
+  const disabled = await setup({ profiles: [claude(0), { ...claude(1), disabled: true }], seats: [0, 0, 0, 0] });
+  const plan = await submit(disabled.chat, sameSeat);
+  assert.deepEqual(codes(await disabled.chat.setupFor(plan.id, 1_000)), [], 'one usable account: the person cannot change it');
+  const enabled = await setup({ profiles: [claude(0), claude(1)], seats: [0, 0, 0, 0] });
+  assert.deepEqual(codes(await enabled.chat.setupFor((await submit(enabled.chat, sameSeat)).id, 1_000)), ['same-account']);
+  const api = await setup({ profiles: [claude(0)], seats: [0, 0, 0, 0] });
+  await api.accounts.add({ name: 'API', provider: 'compatible', baseUrl: 'http://localhost:3000/v1', model: 'm', apiKey: 'k' });
+  assert.deepEqual(codes(await api.chat.setupFor((await submit(api.chat, sameSeat)).id, 1_000)), ['same-account'], 'an API profile is an account too');
+});
+
+test('the check of the workspace does not probe the shell when no role works on Claude Code', async () => {
+  const codex = index => ({ provider: 'codex', name: `Codex ${index}`, configDir: `/profiles/codex/0000000${index}-0000-0000-0000-000000000000` });
+  const made = await setup({ profiles: roleNames.map((_, index) => codex(index)) });
+  await made.chat.checkSetup();
+  assert.equal(made.probes.length, 0);
+  assert.equal(made.asked.length, 1);
+  const claudeRoles = await setup();
+  await claudeRoles.chat.checkSetup();
+  assert.equal(claudeRoles.probes.length, 1);
+});
+
+test('reading the plan starts no check and no probe: xdev_squad_status at read level shows what is in memory', async t => {
+  const made = await setup();
+  await submit(made.chat);
+  await settled(made.chat);
+  assert.equal(made.asked.length, 1);
+  // Another window's plan: this window has no check for it yet.
+  const { SquadChat: Chat } = require('../dist/squad-chat.js');
+  const other = new Chat(made.storage, made.accounts, made.store, () => {}, made.host);
+  assert.equal(other.snapshot().plan.preflight, undefined);
+  const status = await mcpTool(t, { ...made, chat: other }, 'xdev_squad_status', 'read')();
+  assert.equal('preflight' in status.pendingPlan, false);
+  assert.equal(made.asked.length, 1, 'no check was started');
+  assert.equal(made.probes.length, 1, 'no probe was started');
+  // The Squad view starts it, before it draws the card.
+  other.watchSetup();
+  assert.equal(other.snapshot().plan.preflight, 'running');
+  await settled(other);
+  assert.equal(made.asked.length, 2);
 });

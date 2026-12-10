@@ -274,7 +274,7 @@ test('a command that did not run because Git Bash could not start is marked, and
   assert.equal(shellProblem(2, 0), 'Git Bash could not start for 2 of the worker\'s 2 commands, so they did not run.', 'never fewer commands than those that failed');
 });
 
-test('the probe of the check of the setup waits at most 20 seconds, and a probe that did not answer is no finding', async t => {
+test('the probe of the check of the setup waits at most 20 seconds, and a probe that did not answer is no finding', { timeout: 5_000 }, async t => {
   const { shellStuckNow, preflightShellPatienceMs } = require('../dist/squad-worker.js');
   assert.equal(preflightShellPatienceMs, 20_000);
   t.mock.timers.enable({ apis: ['setTimeout'] });

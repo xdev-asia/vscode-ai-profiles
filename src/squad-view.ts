@@ -1648,6 +1648,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     try {
       const accounts = await this.profilesForBoard();
       if (view !== this.view || id !== this.refreshId) return;
+      this.teamChat.watchSetup();
       const teamChat = this.teamChat.snapshot();
       // Another window's run does not notify this one; poll while it lasts.
       clearTimeout(this.remotePoll);

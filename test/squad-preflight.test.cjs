@@ -136,6 +136,63 @@ test('a brief is reported only for a command that is spelled as one and asked fo
   }
 });
 
+// The second review's 40 briefs, each with the commands it is reported for, against allowed commands npm test and npm run lint.
+const more = [
+  ['Run `npm run build` before you commit.', ['npm run build']],
+  ['Use `npx prisma migrate dev --name init` to create the migration.', ['npx prisma migrate dev --name init']],
+  ['Run `cd api && pytest -q` and fix what fails.', ['pytest -q']],
+  ['Run `cd web && npm run build` to check the bundle.', ['npm run build']],
+  ['RUN `cargo build --release` BEFORE YOU FINISH.', ['cargo build --release']],
+  ['Make sure to run `go test ./...` at the end.', ['go test ./...']],
+  ['Chạy `npm run migrate` trước khi sửa mã.', ['npm run migrate']],
+  ['Sau khi sửa xong, hãy chạy `docker compose up -d` rồi kiểm tra lại.', ['docker compose up -d']],
+  ['Commit with `git commit -m "feat: add login"`.', ['git commit -m "feat: add login"']],
+  ['Regenerate the client with `node scripts/gen.js`.', ['node scripts/gen.js']],
+  ['Run `pytest` and fix what fails.', ['pytest']],
+  ["Don't forget to run `make all` at the end.", ['make all']],
+  ['Never finish without running `npm run typecheck`.', ['npm run typecheck']],
+  ['Do not change the public API, and run `dotnet test` to prove it.', ['dotnet test']],
+  ['Run the `npm run build:web` script and fix every error.', ['npm run build:web']],
+  ['Build with the `make release` target, then stop.', ['make release']],
+  ['Install with `pip install -r requirements.txt` first.', ['pip install -r requirements.txt']],
+  ['Run `./gradlew build` and `python3 manage.py migrate`.', ['./gradlew build', 'python3 manage.py migrate']],
+  ['Run `FOO=1 npm run build` to build with the flag.', ['FOO=1 npm run build']],
+  ['Then run `npm publish`.', ['npm publish']],
+  ['Start it with `docker compose up -d`.', ['docker compose up -d']],
+  ['Run `npm test -- --watch=false` and `npm run lint`.', []],
+  ['Look at `git log --oneline -5` and `git status` first.', []],
+  ['This needs `node 20.x` or newer.', []],
+  ['The project requires `node >=18` and `python 3.12+`.', []],
+  ['Upgrade to `go 1.22rc1` in go.mod.', []],
+  ['When that is done, `go ahead` with the tests.', []],
+  ['Edit until you `make them pass`.', []],
+  ['The database runs under `docker compose` on the dev machines.', []],
+  ['Add the entry to the `npm scripts` section of package.json.', []],
+  ['The handler starts with `go func() { serve(conn) }()`; keep that.', []],
+  ['Replace `node = node.next` with a loop.', []],
+  ['Fix `src/make/build.ts` and `scripts/npm-check.js`.', []],
+  ['`npm publish` must not be run by you.', []],
+  ['Under no circumstances run `git push`.', []],
+  ['Leave `git push origin main` to the reviewer.', []],
+  ['Không chạy `npm publish`.', []],
+  ['Tuyệt đối không được chạy `git push` hay `docker compose down`.', []],
+  ['Use the test runner instead of `make check`.', []],
+  ['Rename the `make lint` target to `make check` in the Makefile.', []],
+  ['Add an `npm run build:web` script.', []],
+  ['Run this:\n```\nnpm run build\nnpm publish\n```', []],
+  ['Do not run `git commit`, `yarn lint:fix` or `make`.', []],
+  ['Run `tox`, `jest`, `vitest` and `ruff`.', ['tox', 'jest', 'vitest', 'ruff']],
+  ['Run `uv run pytest`, `poetry install`, `bun test` and `deno test`.', ['uv run pytest', 'poetry install', 'bun test', 'deno test']]
+];
+
+test('the second review\'s briefs: each is reported for the commands it asks for, and for nothing else', () => {
+  assert.ok(more.length >= 40);
+  for (const [brief, expected] of more) {
+    const found = preflight({ tasks: [{ role: 'Implement', repo: '.', brief, task: 1 }], repos: { '.': { verify: ['x'], allowed: ['npm test', 'npm run lint'] } } });
+    assert.deepEqual(found.map(quoted), expected, brief);
+  }
+});
+
 test('an allowed command of a folder is matched by the command itself, and the first word of an allowed command counts as a command', () => {
   const found = preflight({
     tasks: [{ role: 'Implement', repo: '.', brief: 'Use `uv run pytest -q` and `uv sync`.', task: 1 }],
@@ -206,4 +263,24 @@ test('the facts of a repository come from the settings: dropped entries, verify 
   const untrusted = repoFacts({ ...settings, trusted: false });
   assert.equal(untrusted.verify, undefined, 'nothing runs in an untrusted workspace, so the checks are not known');
   assert.deepEqual(untrusted.verifyIssues, []);
+});
+
+test('the note says why a repository has no checks: its own empty list, a refused or "*" entry, or lists for other repositories only', () => {
+  const { repoFacts } = require('../dist/squad-preflight.js');
+  const base = { trusted: true, otherLabels: [], repo: 'api', verifyCommands: [], repositoryVerifyCommands: {}, workerAllowedCommands: [], repositoryAllowedCommands: {}, services: {} };
+  const notes = settings => {
+    const facts = repoFacts({ ...base, ...settings });
+    return preflight({ tasks: [{ role: 'Implement', repo: 'api' }], repos: { api: facts } });
+  };
+  const own = notes({ repositoryVerifyCommands: { api: [] }, verifyCommands: ['npm test && npm run lint'] });
+  assert.deepEqual(codes(own), ['dropped-command', 'no-verify']);
+  assert.match(own[1].text, /^Runs in api cannot be checked: its own list in xdevAi\.sdlc\.repositoryVerifyCommands is empty\.$/);
+  const star = notes({ verifyCommands: ['*'] });
+  assert.deepEqual(codes(star), ['dropped-command', 'no-verify']);
+  assert.match(star[0].text, /^xdevAi\.sdlc\.verifyCommands: "\*" is not used: "\*" is not a check/);
+  assert.doesNotMatch(star[1].text, /no verify command is set/);
+  const elsewhere = notes({ repositoryVerifyCommands: { web: ['npm test'] } });
+  assert.deepEqual(codes(elsewhere), ['no-verify']);
+  assert.match(elsewhere[0].text, /for other repositories, but no verify command is set for it\.$/);
+  assert.match(notes({})[0].text, /no verify command is set in xdevAi\.sdlc\.verifyCommands or xdevAi\.sdlc\.repositoryVerifyCommands\.$/);
 });

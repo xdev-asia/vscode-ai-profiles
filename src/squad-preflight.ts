@@ -36,6 +36,10 @@ export interface PreflightRepo {
   dropped?: readonly { entry: string; reason: string; setting?: string }[];
   /** The verify commands of the repository; undefined when they are not known. */
   verify?: readonly string[];
+  /** Where the verify commands come from (see verifyFor); 'own' with none means the repository's own list is empty on purpose. */
+  verifySource?: 'own' | 'workspace' | 'allowed' | 'none';
+  /** xdevAi.sdlc.repositoryVerifyCommands has lists, but none for this repository. */
+  verifyListedElsewhere?: boolean;
   /** Verify entries that are refused, with the reason and the setting: they are reported like dropped entries. */
   verifyIssues?: readonly { entry: string; reason: string; setting?: string }[];
   /** The commands an Implement or Tests worker may run here; '*' allows every command. Undefined when not known. */
@@ -103,48 +107,77 @@ export function repoFacts(input: RepoFactsInput): PreflightRepo & { dropped: Dro
   });
   const verifyIssues = input.trusted ? [
     ...readCommands(input.verifyCommands).dropped.map(item => ({ ...item, setting: 'xdevAi.sdlc.verifyCommands' })),
+    ...(Array.isArray(input.verifyCommands) && input.verifyCommands.includes('*')
+      ? [{ entry: '*', reason: '"*" is not a check: write the commands.', setting: 'xdevAi.sdlc.verifyCommands' }] : []),
     ...(verify.ignored ?? []).map(item => ({ ...item, setting: `xdevAi.sdlc.repositoryVerifyCommands["${repo}"]` }))
   ] : [];
   return {
     dropped, verifyIssues,
-    ...(input.trusted ? { verify: verify.commands } : {}),
+    ...(input.trusted ? {
+      verify: verify.commands, verifySource: verify.source,
+      verifyListedElsewhere: listFor(repositoryLists(input.repositoryVerifyCommands), repo) === undefined && Object.keys(repositoryLists(input.repositoryVerifyCommands)).length > 0
+    } : {}),
     allowed: allowedFor(input.workerAllowedCommands, input.repositoryAllowedCommands, repo),
     service: readService(input.services, repo, 'preflight').problem
   };
 }
 
 /** The first words that make text in backticks look like a command. The first words of the allowed commands come on top. */
-const commandWords = ['npm', 'npx', 'pnpm', 'yarn', 'node', 'python', 'pytest', 'go', 'cargo', 'dotnet', 'mvn', 'gradle', 'make', 'docker', 'git'];
+const commandWords = [
+  'npm', 'npx', 'pnpm', 'yarn', 'node', 'python', 'python3', 'pytest', 'go', 'cargo', 'dotnet', 'mvn', 'gradle', 'make', 'docker', 'git',
+  'pip', 'pip3', 'uv', 'poetry', './gradlew', './mvnw', 'gradlew', 'bun', 'deno', 'tox', 'jest', 'vitest', 'ruff'
+];
+/** Test runners and linters that are a whole command alone; any other single word (`npm`, `git`, `make`) is a name, not a command. */
+const aloneWords = new Set(['pytest', 'tox', 'jest', 'vitest', 'ruff']);
 /** Claude Code lets a worker run these in every role (see gitRead in squad-worker.ts). */
 const alwaysAllowed = ['git status', 'git diff', 'git log', 'git show'];
-/** A second word that makes the text a sentence, such as "go to the next step" or "make sure". */
-const proseWords = new Set(['to', 'sure', 'the', 'a', 'an', 'is', 'are', 'it', 'that', 'this', 'and', 'or', 'not']);
-/** Words in the same sentence, before the text, that say it is not to be run. */
-const forbidding = /\b(?:do not|don't|dont|never|must not|should not)\b/i;
-const version = /^v?\d+(?:\.\d+)*$/;
+/** A second word that makes the text a sentence, such as "go to the next step", "make sure" or "go ahead". */
+const proseWords = new Set(['to', 'sure', 'the', 'a', 'an', 'is', 'are', 'it', 'that', 'this', 'and', 'or', 'not', 'ahead', 'them', 'scripts']);
+/** A ban: not to be run. It counts only with a verb of running after it ("do not run", not "do not forget to run"). */
+const banned = /(?:\b(?:do not|don't|dont|never|must not|should not|under no circumstances?)\s+(?:run|use|execute|call)\b|không chạy|không được chạy|đừng chạy)/i;
+/** The text is left to someone else, or named in order to replace it: "leave `x` to the reviewer", "instead of `x`". */
+const leftBefore = /\b(?:leave|instead of|rather than)\s+(?:the\s+)?$/i;
+const leftAfter = /^\s*(?:must not|should not|is not to be|are not to be|to the (?:reviewer|human|user|maintainer))\b/i;
+/** A sentence that renames or replaces something names the text without asking for it to be run. */
+const renaming = /^\s*(?:rename|replace|remove|delete)\b/i;
+/** Words before a text that say it is to be run, so that a following "script" or "target" names what is run. */
+const running = /\b(?:run|runs|running|execute|executes|build with)\b/i;
+const version = /^[v<>=~^]*\d[\w.+-]*$/;
+const leadingVariables = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/;
 
 /** Whether the command is covered by `Bash(<allowed>:*)`: the same words, or the allowed words followed by more. */
 function covered(command: string, allowed: readonly string[]): boolean {
-  const text = command.trim().replace(/\s+/g, ' ');
+  const text = command.replace(leadingVariables, '').trim().replace(/\s+/g, ' ');
   return [...alwaysAllowed, ...allowed.map(entry => splitCommand(entry).command.trim().replace(/\s+/g, ' '))]
     .some(rule => text === rule || text.startsWith(`${rule} `));
 }
 
 /**
- * The commands a brief names in backticks, each as the parts a shell would run one after the other, `cd` left out.
- * A part counts when its first word is a command word (in lower case, as commands are) and a second word follows that
- * is not plain prose or a version. Text is skipped when the sentence before it says not to run it, and when a noun such
- * as "script", "target" or "task" follows it ("add an `npm run build:web` script").
+ * The commands a brief names in backticks (code fences are not read), each as the parts a shell would run one after
+ * the other, `cd` left out and a leading `NAME=value` skipped. A part counts when its first word is a command word, in
+ * lower case, and either a second word follows that is not plain prose, a version or `=`, or it is a test runner that
+ * is a command alone. Not read as commands: text with `(`, `{` or `=>`, and `docker compose` alone.
+ * Text is skipped when the sentence says not to run it (a ban followed by a verb of running, before it; "must not be
+ * run" after it), when it is left to someone else or renamed, and when a noun such as "script", "target" or "task"
+ * follows it and nothing before it says to run it ("add an `npm run build:web` script").
  */
 function briefCommands(brief: string, words: ReadonlySet<string>): string[] {
   const found: string[] = [];
   for (const match of brief.matchAll(/`([^`\n]{1,200})`/g)) {
-    const sentence = brief.slice(0, match.index).split(/[.!?;]\s+|\n/).at(-1) ?? '';
-    if (forbidding.test(sentence) || /^\s*(?:script|target|task)\b/i.test(brief.slice(match.index + match[0].length))) continue;
+    if (/[({]|=>/.test(match[1])) continue;
+    const before = brief.slice(0, match.index).split(/[.!?;]\s+|\n/).at(-1) ?? '';
+    const after = brief.slice(match.index + match[0].length);
+    if (banned.test(before) || leftBefore.test(before) || leftAfter.test(after) || renaming.test(before)) continue;
+    if (/^\s*(?:script|target|task)\b/i.test(after) && !running.test(before)) continue;
     for (const part of match[1].split(/\s*(?:&&|\|\||;|\|)\s*/)) {
       const text = part.trim();
-      const [first, second] = text.split(/\s+/);
-      if (!second || first === 'cd' || !words.has(first) || proseWords.has(second) || version.test(second)) continue;
+      const [first, second, third] = text.replace(leadingVariables, '').split(/\s+/);
+      if (first === 'cd' || !words.has(first)) continue;
+      if (!second) {
+        if (aloneWords.has(first)) found.push(text);
+        continue;
+      }
+      if (proseWords.has(second) || version.test(second) || second === '=' || (first === 'docker' && second === 'compose' && !third)) continue;
       found.push(text);
     }
   }
@@ -177,9 +210,11 @@ export function preflight(input: PreflightInput): PreflightFinding[] {
     if (facts.verify && !facts.verify.length) {
       found.push({
         level: 'note', code: 'no-verify', repo,
-        text: facts.verifyIssues?.length
-          ? `Runs in ${repoLabel(repo)} cannot be checked: the verify entries listed above are not used.`
-          : `Runs in ${repoLabel(repo)} cannot be checked: no verify command is set in xdevAi.sdlc.verifyCommands or xdevAi.sdlc.repositoryVerifyCommands.`
+        text: `Runs in ${repoLabel(repo)} cannot be checked: ${
+          facts.verifySource === 'own' ? 'its own list in xdevAi.sdlc.repositoryVerifyCommands is empty.'
+            : facts.verifyIssues?.length ? 'the verify entries listed above are not used.'
+              : facts.verifyListedElsewhere ? 'xdevAi.sdlc.repositoryVerifyCommands has lists for other repositories, but no verify command is set for it.'
+                : 'no verify command is set in xdevAi.sdlc.verifyCommands or xdevAi.sdlc.repositoryVerifyCommands.'}`
       });
     }
     if (facts.service) found.push({ level: 'warn', code: 'service', repo, text: facts.service });

@@ -776,7 +776,7 @@ ${item.entry}`, item);
   });
   // The setup check of the pending plan: its findings, 'running' while it works, or nothing when this window cannot check.
   const setupView = (planId: string) => {
-    const found = squad.setupOf(planId);
+    const found = squad.setupOf(planId, false);
     return found === undefined || found === 'running' ? found
       : found.map(({ level, code, text, repo, task }) => ({ level, code, text, repo, task }));
   };
