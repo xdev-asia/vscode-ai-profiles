@@ -4,9 +4,10 @@
  * The shared operations web of xDev AI: people sign in with a user name and a password and see the runs, workflows,
  * cost and kept documents of the whole team. Each machine sends its data with a token that an admin issues here.
  * The web shows, and says yes only to what a machine with approvals turned on offers; that machine carries it out.
+ * On a phone it installs as an app, and push notifications without a payload say that something waits.
  * No dependencies; Node 20 or newer.
  *
- *   node server/ops-server.cjs [--port 8787] [--host 127.0.0.1] [--data ops-data] [--cert file --key file] [--trust-proxy]
+ *   node server/ops-server.cjs [--port 8787] [--host 127.0.0.1] [--data ops-data] [--cert file --key file] [--trust-proxy] [--push-subject mailto:…]
  *   node server/ops-server.cjs reset-password <username> [--data ops-data]
  */
 const { createHash, randomBytes, scrypt, timingSafeEqual } = require('node:crypto');
@@ -17,6 +18,7 @@ const { join, resolve } = require('node:path');
 const { Library } = require('./library.cjs');
 const { PayloadError, Store, readPayload } = require('./store.cjs');
 const { isHex, mayDecide, staleMs } = require('./store.cjs');
+const { Push, PUSH_KINDS, OWNER_KINDS, PUSH_HOSTS, limits: pushLimits, endpointOf, readSubscription, subjectOf } = require('./push.cjs');
 /** A merge, a push, and a deploy need the password typed this recently; they use the git sign-in of the machine's owner. */
 const strongKinds = ['merge', 'push', 'deploy'];
 const freshPasswordMs = 10 * 60_000;
@@ -41,10 +43,14 @@ const connect = { ms: 10 * 60_000, waiting: 200, perAddress: 20, perOwner: 30, a
 const streaming = { all: 400, perUser: 8, beatMs: 20_000 };
 const files = {
   '/': ['index.html', 'text/html; charset=utf-8'], '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
-  '/app.css': ['app.css', 'text/css; charset=utf-8'], '/icon.svg': ['icon.svg', 'image/svg+xml']
+  '/app.css': ['app.css', 'text/css; charset=utf-8'], '/icon.svg': ['icon.svg', 'image/svg+xml'],
+  // The site as an app on a phone: its manifest and icons, and the service worker with the one page it keeps.
+  '/manifest.webmanifest': ['manifest.webmanifest', 'application/manifest+json'], '/sw.js': ['sw.js', 'text/javascript; charset=utf-8'],
+  '/offline.html': ['offline.html', 'text/html; charset=utf-8'], '/icon-192.png': ['icon-192.png', 'image/png'], '/icon-512.png': ['icon-512.png', 'image/png'],
+  '/icon-maskable-512.png': ['icon-maskable-512.png', 'image/png'], '/apple-touch-icon.png': ['apple-touch-icon.png', 'image/png']
 };
 const headers = {
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
   'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer'
 };
 
@@ -93,9 +99,12 @@ function readBody(req, limit) {
 
 function createOps({
   dataDir, now = Date.now, log = () => {}, scryptN = 32768, secureCookies = false, trustProxy = false,
-  publicDir = join(__dirname, 'public'), keepEventsDays, keepAuditDays
+  publicDir = join(__dirname, 'public'), keepEventsDays, keepAuditDays,
+  // Who sends the pushes. `pushHosts` and `pushHttp` let a stand-in push service on this machine in: for tests only.
+  pushSubject, pushHosts = PUSH_HOSTS, pushHttp = false
 } = {}) {
   if (!dataDir) throw new Error('Name the data folder.');
+  const subject = subjectOf(pushSubject);
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const store = new Store(dataDir, { now, keepEventsDays, keepAuditDays });
   const library = new Library(dataDir, now);
@@ -146,6 +155,21 @@ function createOps({
   const requests = new Map();
   /** Browsers that are told when something they may see changed. */
   const streams = new Set();
+  /** Push notifications. A person's phones are kept with the person (`user.push.subs`), with the kinds that notify them. */
+  const push = new Push(dataDir, {
+    now, log, subject, hosts: pushHosts, insecure: pushHttp,
+    subscriptionsOf: username => {
+      const user = users.get(username);
+      return user && !user.disabled ? user.push?.subs ?? [] : [];
+    },
+    gone: (username, endpoint) => {
+      const user = users.get(username);
+      if (!user?.push?.subs) return;
+      user.push.subs = user.push.subs.filter(item => item.endpoint !== endpoint);
+      saveUsers();
+    }
+  });
+  const kindsOf = user => user.push?.kinds ?? PUSH_KINDS;
 
   function saveUsers() {
     writeFileSync(`${usersFile}.tmp`, JSON.stringify({ users: [...users.values()], machines: [...machines.values()], workspaces: [...spaces.values()] }, null, 1), { mode: 0o600 });
@@ -318,7 +342,66 @@ function createOps({
     machines.delete(machine.id);
     byToken.delete(machine.hash);
     store.forgetMachine(machine.id);
+    push.forgetMachine(machine.id);
     if (library.forgetMachine(machine.id)) announce(undefined, 'library', machine.w);
+  }
+
+  /**
+   * Who is told that an item of `kind` started to wait on the machine of `owner` in project `p` of workspace `w`: the
+   * owner, and the Leads and Admins of the workspace; of a merge, a push, or a deploy the owner only. Each of them may
+   * see the project, is not a Viewer, has a phone that takes notifications, and keeps that kind on.
+   */
+  function audience(w, p, owner, kind) {
+    return [...users.values()].filter(user => {
+      if (user.disabled || !user.push?.subs?.length || !kindsOf(user).includes(kind)) return false;
+      const role = roleIn(user, w);
+      if (!role || role === 'Viewer') return false;
+      if (user.username !== owner && (OWNER_KINDS.includes(kind) || (role !== 'Admin' && role !== 'Lead'))) return false;
+      return store.scope(actorIn(user, w)).project(p);
+    }).map(user => user.username);
+  }
+
+  /** A phone of the person signed in: the server's key, subscribing and unsubscribing, the kinds that notify, and what waits. */
+  async function pushRoute(req, res, route, account) {
+    if (route === 'GET /api/push/key') return send(res, 200, { key: push.publicKey, kinds: kindsOf(account), devices: account.push?.subs?.length ?? 0 });
+    if (route === 'GET /api/push/pending') {
+      // Only what the person may still see, in a workspace where they still are more than a Viewer.
+      const may = event => {
+        const role = roleIn(account, event.w);
+        return Boolean(role) && role !== 'Viewer' && store.scope(actorIn(account, event.w)).project(event.p);
+      };
+      return send(res, 200, { events: push.pending(account.username, may) });
+    }
+    if (route === 'POST /api/push/subscribe') {
+      const subscription = readSubscription(await readBody(req, bodyLimit.form), pushHosts, pushHttp);
+      if (!subscription) throw new HttpError(400, 'Địa chỉ nhận thông báo không hợp lệ: chỉ nhận địa chỉ https của dịch vụ đẩy của Google, Mozilla, Apple hoặc Microsoft.');
+      // A phone belongs to the person signed in on it: whoever had it before no longer gets its pushes.
+      for (const other of users.values()) {
+        if (other !== account && other.push?.subs?.some(item => item.endpoint === subscription.endpoint)) other.push.subs = other.push.subs.filter(item => item.endpoint !== subscription.endpoint);
+      }
+      const mine = (account.push ??= {}), rest = (mine.subs ?? []).filter(item => item.endpoint !== subscription.endpoint);
+      if (rest.length >= pushLimits.subscriptions) throw new HttpError(400, `Đã có ${pushLimits.subscriptions} máy nhận thông báo của bạn. Tắt thông báo trên một máy cũ trước.`);
+      mine.subs = [...rest, { ...subscription, at: now() }];
+      saveUsers();
+      return send(res, 200, { ok: true, devices: mine.subs.length });
+    }
+    if (route === 'DELETE /api/push/subscribe') {
+      const input = await readBody(req, bodyLimit.form), endpoint = endpointOf(input.endpoint, pushHosts, pushHttp);
+      if (!endpoint) throw new HttpError(400, 'Yêu cầu không nêu máy nào.');
+      if (account.push?.subs?.some(item => item.endpoint === endpoint)) {
+        account.push.subs = account.push.subs.filter(item => item.endpoint !== endpoint);
+        saveUsers();
+      }
+      return send(res, 200, { ok: true, devices: account.push?.subs?.length ?? 0 });
+    }
+    if (route === 'POST /api/push/kinds') {
+      const input = await readBody(req, bodyLimit.form);
+      if (!Array.isArray(input.kinds) || input.kinds.length > PUSH_KINDS.length || !input.kinds.every(kind => PUSH_KINDS.includes(kind))) throw new HttpError(400, 'Danh sách loại thông báo không hợp lệ.');
+      (account.push ??= {}).kinds = PUSH_KINDS.filter(kind => input.kinds.includes(kind));
+      saveUsers();
+      return send(res, 200, { ok: true, kinds: account.push.kinds });
+    }
+    throw new HttpError(404, 'Not found.');
   }
 
   /**
@@ -433,6 +516,14 @@ function createOps({
     const payload = readPayload(await readBody(req, bodyLimit.ingest), now());
     ownProject(payload.project.id, machine);
     const kept = store.ingest({ id: machine.id, owner: machine.owner, w: machine.w }, payload);
+    // What started to wait is told to the people who decide it, but not to whoever's yes on the web this picture answers.
+    const actors = new Set(payload.decided.map(item => store.decisions.find(decision => decision.id === item.id && decision.machine === machine.id)?.by).filter(Boolean));
+    try {
+      push.picture({ machine: machine.id, w: machine.w, p: payload.project.id, m: machine.owner, project: payload.project.name, payload, actors },
+        kind => audience(machine.w, payload.project.id, machine.owner, kind));
+    } catch (error) {
+      log(`push: ${error?.stack ?? error}`);
+    }
     announce(payload.project.id, 'state');
     return send(res, 200, { ok: true, ...kept });
   }
@@ -592,6 +683,8 @@ function createOps({
         Object.assign(user, { name, disabled, owner });
         user.spaces[w] = next;
         if (disabled) endSessions(id);
+        // A locked person's phones stop getting pushes; they turn notifications on again after the lock.
+        if (disabled && user.push?.subs) user.push.subs = [];
         saveUsers();
         return send(res, 200, { user: view(user, w) });
       }
@@ -613,6 +706,7 @@ function createOps({
     if (kind === 'projects' && id && req.method === 'DELETE') {
       if (store.projects.get(id)?.w !== w) throw new HttpError(404, 'Không có dự án này.');
       store.forgetProject(id);
+      push.forgetProject(id);
       library.forget(id);
       for (const user of users.values()) {
         const mine = user.spaces?.[w]?.projects;
@@ -754,6 +848,7 @@ function createOps({
       saveUsers();
       return send(res, 200, { ok: true });
     }
+    if (path.startsWith('/api/push/')) return pushRoute(req, res, route, account);
     // Everything below is seen from one workspace: the one the page names with `w`, else the person's first.
     const user = actorIn(account, url.searchParams.get('w') ?? undefined);
     if (route === 'GET /api/events') return events(req, res, user);
@@ -847,7 +942,7 @@ function createOps({
   }, streaming.beatMs);
   beating.unref?.();
   return {
-    handle, store, library, createUser, resetPassword,
+    handle, store, library, push, createUser, resetPassword,
     setupCode: () => setupCode,
     close() {
       clearInterval(pruning);
@@ -855,6 +950,7 @@ function createOps({
       for (const stream of streams) stream.res.end();
       streams.clear();
       store.close();
+      push.close();
     }
   };
 }
@@ -865,6 +961,7 @@ function options(args) {
     const arg = args[index];
     if (arg === '--trust-proxy') read.trustProxy = true;
     else if (['--port', '--host', '--data', '--cert', '--key'].includes(arg)) read[arg.slice(2)] = args[++index];
+    else if (arg === '--push-subject') read.pushSubject = args[++index];
     else if (arg.startsWith('--')) throw new Error(`Unknown option ${arg}.`);
     else read.rest.push(arg);
   }
@@ -876,7 +973,7 @@ function options(args) {
 
 async function main(args) {
   const read = options(args), dataDir = resolve(read.data);
-  const ops = createOps({ dataDir, log: console.error, trustProxy: read.trustProxy });
+  const ops = createOps({ dataDir, log: console.error, trustProxy: read.trustProxy, pushSubject: read.pushSubject ?? (process.env.XDEV_OPS_PUSH_SUBJECT || undefined) });
   if (read.rest[0] === 'reset-password') {
     const fresh = await ops.resetPassword(String(read.rest[1] ?? '').toLowerCase());
     ops.close();

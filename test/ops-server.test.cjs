@@ -1188,3 +1188,46 @@ test('a machine is told to ask every five seconds when more than fifty machines 
   await pcs[50].send('/api/ingest', picture(clock.now, projectA));
   assert.equal((await pcs[0].send(`/api/machine/decisions?project=${projectA}`)).data.next, 5);
 });
+
+test('the site installs as an app: the manifest, the worker, and the icons are served with their types, and the policy lets only those in', async t => {
+  const { base } = await serve(t);
+  const policy = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+  const sizes = { '/icon-192.png': 192, '/icon-512.png': 512, '/icon-maskable-512.png': 512, '/apple-touch-icon.png': 180 };
+  for (const [path, type] of [
+    ['/', 'text/html; charset=utf-8'], ['/manifest.webmanifest', 'application/manifest+json'], ['/sw.js', 'text/javascript; charset=utf-8'], ['/offline.html', 'text/html; charset=utf-8'],
+    ['/icon-192.png', 'image/png'], ['/icon-512.png', 'image/png'], ['/icon-maskable-512.png', 'image/png'], ['/apple-touch-icon.png', 'image/png']
+  ]) {
+    const response = await fetch(base + path);
+    assert.equal(response.status, 200, path);
+    assert.equal(response.headers.get('content-type'), type, path);
+    assert.equal(response.headers.get('cache-control'), 'no-cache', path);
+    assert.equal(response.headers.get('content-security-policy'), policy, path);
+    const body = Buffer.from(await response.arrayBuffer());
+    if (sizes[path]) {
+      assert.equal(body.subarray(1, 4).toString(), 'PNG', path);
+      assert.deepEqual([body.readUInt32BE(16), body.readUInt32BE(20)], [sizes[path], sizes[path]], path);
+    }
+  }
+  const manifest = await (await fetch(`${base}/manifest.webmanifest`)).json();
+  assert.equal(manifest.name, 'xDev AI');
+  assert.equal(manifest.short_name, 'xDev AI');
+  assert.equal(manifest.start_url, '/');
+  assert.equal(manifest.scope, '/');
+  assert.equal(manifest.display, 'standalone');
+  assert.equal(manifest.background_color, '#03103a');
+  assert.equal(manifest.theme_color, '#03103a');
+  assert.deepEqual(manifest.icons.map(icon => [icon.src, icon.purpose ?? 'any']), [['/icon.svg', 'any'], ['/icon-192.png', 'any'], ['/icon-512.png', 'any'], ['/icon-maskable-512.png', 'maskable']]);
+  const index = await (await fetch(`${base}/`)).text();
+  for (const tag of ['<link rel="manifest" href="/manifest.webmanifest">', '<meta name="theme-color" content="#03103a">', '<meta name="apple-mobile-web-app-capable" content="yes">', '<link rel="apple-touch-icon" href="/apple-touch-icon.png">']) {
+    assert.ok(index.includes(tag), tag);
+  }
+  // The worker keeps one page and asks the server for nothing but what waits.
+  const worker = await (await fetch(`${base}/sw.js`)).text();
+  assert.doesNotMatch(worker, /\.put\(/);
+  assert.match(worker, /cache\.add\(OFFLINE\)/);
+
+  // Kubernetes gets every file the site serves, and the server's push module.
+  const kustomization = readFileSync(join(__dirname, '..', 'server', 'kustomization.yaml'), 'utf8');
+  for (const name of readdirSync(join(__dirname, '..', 'server', 'public'))) assert.match(kustomization, new RegExp(`- public/${name.replace('.', '\\.')}\\n`), name);
+  assert.match(kustomization, /- push\.cjs\n/);
+});
