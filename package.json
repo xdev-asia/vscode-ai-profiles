@@ -126,6 +126,11 @@
         "category": "xDev AI"
       },
       {
+        "command": "xdevAi.checkSetup",
+        "title": "Check Setup",
+        "category": "xDev AI"
+      },
+      {
         "command": "xdevAi.squad.cleanWorktrees",
         "title": "Clean Up Squad Worktrees",
         "category": "xDev AI",

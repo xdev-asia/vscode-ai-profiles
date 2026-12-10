@@ -35,7 +35,9 @@ import { CodegraphPauses, codegraphFolder, exploreRepositories, labelRoots, reso
 import { folderFingerprint, workspaceKnowledge } from './knowledge-command';
 import { codexWindowsSandboxes, runWorker, sessionIdPattern } from './squad-codex';
 import { allowedFor, listFor, repositoryLists, verifyPlanFor } from './squad-verify';
-import { commandText, launch, readCommands, terminalArguments, workerSummary, type DroppedCommand, type WorkerSettings, workerEffort } from './squad-worker';
+import { commandText, launch, readCommands, shellStuckNow, terminalArguments, workerSummary, type DroppedCommand, type WorkerSettings, workerEffort } from './squad-worker';
+import { readService } from './squad-services';
+import type { PreflightFacts } from './squad-preflight';
 import { git, validBranch, Worktrees, type LeftoverWorktree, type MergeRequestMode } from './squad-worktree';
 import { mergeSkills, readSyncFolder, syncProfileSkills, writeSyncFolder } from './skill-sync';
 import { defaultSkills } from './default-skills';
@@ -312,6 +314,54 @@ function folderCommands() {
   });
 }
 
+/**
+ * What the check of the setup needs to know about repositories: per repository the dropped command entries, the verify
+ * commands (not known in an untrusted workspace, where none run), the allowed commands, and the reason its service is
+ * not used; and one probe of the worker's shell, in the first repository (Windows only; no worktree exists yet).
+ */
+async function preflightFacts(repos: readonly string[], signal: AbortSignal): Promise<PreflightFacts> {
+  const services = squadSetting<unknown>('services', {});
+  const facts: PreflightFacts['repos'] = {};
+  for (const repo of repos) {
+    facts[repo] = {
+      dropped: droppedCommands(repo),
+      ...(vscode.workspace.isTrusted ? { verify: verifyCommandsFor(repo === '.' ? undefined : repo) } : {}),
+      allowed: commandsFor(repo),
+      service: readService(services, repo, 'preflight').problem
+    };
+  }
+  const first = repos[0];
+  if (first === undefined) return { repos: facts };
+  const cwd = repositoryPath(first) ?? workspaceFolder();
+  const stuck = cwd ? await shellStuckNow(cwd, { ...process.env, ...workerSettings('Implement', first).env }, {}, signal) : false;
+  return { repos: facts, ...(stuck ? { shell: { stuck, repo: first } } : {}) };
+}
+
+/** xDev AI: Check Setup. The same list as on a plan, for every repository of the workspace. */
+async function checkSetupCommand(chat: SquadChat): Promise<void> {
+  try {
+    const { repositories, findings } = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: 'Checking the setup for Squad…', cancellable: true },
+      (_progress, token) => {
+        const controller = new AbortController();
+        token.onCancellationRequested(() => controller.abort());
+        return chat.checkSetup(controller.signal);
+      });
+    if (!repositories.length) {
+      void vscode.window.showWarningMessage('Squad workers need a git repository in this workspace. Open one, then check again.');
+    } else if (!findings.length) {
+      void vscode.window.showInformationMessage('The setup of this workspace is ready for Squad.');
+    } else {
+      await vscode.window.showQuickPick(findings.map(finding => ({
+        label: `${finding.level === 'stop' ? '$(error)' : '$(warning)'} ${finding.text}`,
+        description: finding.repo ?? (finding.task ? `Task ${finding.task}` : undefined)
+      })), { title: `Setup check: ${findings.length} finding${findings.length === 1 ? '' : 's'}`, placeHolder: 'Fix these in settings; nothing here runs a worker.' });
+    }
+  } catch (error) {
+    void vscode.window.showErrorMessage(error instanceof Error ? error.message : 'Could not check the setup.');
+  }
+}
+
 function issueClis(): IssueClis {
   const config = vscode.workspace.getConfiguration('xdevAi.sdlc');
   return { github: config.get<string>('githubCli', 'gh').trim() || 'gh', gitlab: config.get<string>('gitlabCli', 'glab').trim() || 'glab' };
@@ -363,6 +413,7 @@ export function registerSquad(
     vscode.commands.registerCommand('xdevAi.squad.workflow', () => view.open('workflow')),
     vscode.commands.registerCommand('xdevAi.squad.board', () => view.openBoard()),
     vscode.commands.registerCommand('xdevAi.squad.approvePlan', (planId?: unknown) => view.approvePlan(planId)),
+    vscode.commands.registerCommand('xdevAi.checkSetup', () => checkSetupCommand(view.teamChat)),
     vscode.commands.registerCommand('xdevAi.sdlc.report', () => view.openWorkflowReport()),
     vscode.commands.registerCommand('xdevAi.squad.customizations', () => view.open('customizations')),
     vscode.commands.registerCommand('xdevAi.squad.memory', () => view.open('memory')),
@@ -524,6 +575,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       },
       options: squadOptions,
       verifyCommands: verifyCommandsFor,
+      preflight: preflightFacts,
       services: () => ({ trusted: vscode.workspace.isTrusted, setting: squadSetting<unknown>('services', {}) }),
       check: (cwd, command, signal, extra) => {
         if (!vscode.workspace.isTrusted) return Promise.reject(new Error('Trust this workspace to run checks.'));

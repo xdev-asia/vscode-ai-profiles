@@ -189,6 +189,31 @@ exports.run = async () => {
     }
   });
 
+  await mainStep('a submitted plan comes with the check of the setup: a command in a brief that is not allowed is named, and the shell is not a finding', async () => {
+    const { client: session, call } = await client();
+    try {
+      // The default allowed commands are npm test, npm run build and npm run lint, so `make all` is not one of them.
+      const result = await call('xdev_squad_submit_plan', {
+        request: 'Trial: a brief that asks for a command nobody allowed', summary: 'One task, discarded at once',
+        tasks: [{ role: 'Implement', brief: 'Build with `make all`, then run `npm test`.', account }]
+      });
+      try {
+        const findings = result.preflight;
+        if (!Array.isArray(findings)) throw new Error(`preflight is ${JSON.stringify(findings)}`);
+        const refused = findings.find(finding => finding.code === 'command-not-allowed');
+        if (!refused || refused.level !== 'warn' || refused.task !== 1 || !String(refused.text).includes('make all')) throw new Error(`no finding for the command: ${JSON.stringify(findings)}`);
+        if (findings.some(finding => finding.text?.includes('npm test') && finding.code === 'command-not-allowed')) throw new Error(`an allowed command was named: ${JSON.stringify(findings)}`);
+        if (findings.some(finding => finding.code === 'shell')) throw new Error(`the shell is a finding: ${JSON.stringify(findings)}`);
+        return `${findings.length} finding${findings.length === 1 ? '' : 's'}: ${findings.map(finding => finding.code).join(', ')}`;
+      } finally {
+        await call('xdev_squad_discard_plan', { planId: result.plan.id });
+        if ((await call('xdev_squad_status')).pendingPlan) throw new Error('the plan is still pending');
+      }
+    } finally {
+      await session.close();
+    }
+  });
+
   await mainStep('merging a run whose Tests step reports "not run" warns first, and the warning and the confirmed merge are recorded', async () => {
     const { client: session, call } = await client();
     try {

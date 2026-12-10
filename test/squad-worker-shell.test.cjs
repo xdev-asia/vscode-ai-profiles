@@ -273,3 +273,17 @@ test('a command that did not run because Git Bash could not start is marked, and
   assert.equal(shellProblem(undefined, 3), '');
   assert.equal(shellProblem(2, 0), 'Git Bash could not start for 2 of the worker\'s 2 commands, so they did not run.', 'never fewer commands than those that failed');
 });
+
+test('the check of the setup probes once: only the known fault counts, and only on Windows', async () => {
+  const { shellStuckNow } = require('../dist/squad-worker.js');
+  for (const [outcome, stuck] of [['crash', true], ['ok', false], ['other', false], ['error', false], ['throws', false]]) {
+    const probe = shell(outcome);
+    assert.equal(await shellStuckNow('/repo', {}, check(probe)), stuck, outcome);
+    assert.equal(probe.calls.length, 1, `${outcome}: one probe, no retry`);
+  }
+  const elsewhere = shell('crash');
+  assert.equal(await shellStuckNow('/repo', {}, check(elsewhere, { platform: 'linux' })), false);
+  assert.equal(elsewhere.calls.length, 0);
+  assert.equal(await shellStuckNow('/repo', {}, check(shell('crash'), { bash: () => undefined })), false, 'no bash to probe');
+  assert.equal(await shellStuckNow('/repo', {}, check(shell('hangs'), { patienceMs: 10 })), false, 'a probe that takes too long says nothing');
+});

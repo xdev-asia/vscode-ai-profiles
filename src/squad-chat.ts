@@ -12,6 +12,7 @@ import type { SquadArtifacts } from './squad-artifacts';
 import { deliveryCheck, overrideActions, repoName, runCheckState, shownCheck, type RunCheck } from './run-check';
 import { SquadMemory } from './squad-memory';
 import { limited, maskValues, outputTail, readService, waitReady, type ServiceRead } from './squad-services';
+import { preflight, type PreflightFacts, type PreflightFinding, type PreflightTask } from './squad-preflight';
 import { sessionFolder } from './squad-storage';
 import { readCodexTranscript, readTranscript, type TranscriptItem } from './squad-transcript';
 import { namedFirst, suggestRepository } from './squad-codegraph';
@@ -444,6 +445,12 @@ export interface WorkerHost {
   services?(): { trusted: boolean; setting: unknown };
   /** Trailers added to every commit of a run, and the convention Implement workers write commit messages in. */
   commitOptions?(): { trailers: readonly string[]; convention?: string };
+  /**
+   * What the check of the setup needs to know about these repositories: the probe of the worker's shell (one, in the
+   * first repository; Windows only), and for each repository its dropped command entries, verify commands, allowed
+   * commands, and the reason its service is not used.
+   */
+  preflight?(repos: readonly string[], signal: AbortSignal): Promise<PreflightFacts>;
   /** The branch new worktrees start from, such as origin/dev; HEAD when undefined. */
   baseBranch?(repo?: string): string | undefined;
   /** Allowed commands per repository that differ from the workspace default. */
@@ -857,6 +864,8 @@ export interface SquadTeamRequests {
 
 export class SquadChat {
   private readonly released = new Set<(workflowId: string) => void>();
+  /** The check of the setup for the pending plan, by plan id. Never saved: the shell fault comes and goes. */
+  private readonly setups = new Map<string, { findings?: PreflightFinding[]; work: Promise<PreflightFinding[]> }>();
   /** Work in flight in this window: at most one chat request (key '') and one step per run (key: the run id). */
   private readonly working = new Map<string, ActiveRun>();
   /**
@@ -930,7 +939,7 @@ export class SquadChat {
       workflowStages: stagesOf(workflow),
       workflowIssue: this.workflowIssue?.id === workflow?.id && this.workflowIssue?.step === workflow?.approved.length
         ? this.workflowIssue?.text : undefined,
-      plan: plan && { id: plan.id, jobs: plan.jobs, repos: plan.repos, parallel: plan.parallel },
+      plan: plan && { id: plan.id, jobs: plan.jobs, repos: plan.repos, parallel: plan.parallel, preflight: this.setupOf(plan.id) },
       workers: Boolean(this.host),
       maxParallel: options.maxParallel,
       /** Anything at all is in flight, here or in another window. */
@@ -969,6 +978,82 @@ export class SquadChat {
         };
       })
     };
+  }
+
+  /**
+   * The check of the setup for the pending plan: its findings, 'running' while the host works them out, or undefined
+   * when the host cannot check. It starts once per plan, also for a plan from Lead; approving checks again.
+   */
+  setupOf(planId: string): PreflightFinding[] | 'running' | undefined {
+    if (!this.host?.preflight) return undefined;
+    let entry = this.setups.get(planId);
+    if (!entry) {
+      const plan = this.read().plan;
+      if (!plan || plan.id !== planId) return undefined;
+      void this.startSetup(plan);
+      entry = this.setups.get(planId)!;
+    }
+    return entry.findings ?? 'running';
+  }
+
+  /** The findings of the pending plan, waiting up to `waitMs` for them; 'running' when they are not in by then. */
+  async setupFor(planId: string, waitMs: number): Promise<PreflightFinding[] | 'running' | undefined> {
+    const now = this.setupOf(planId);
+    if (now !== 'running') return now;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        this.setups.get(planId)!.work,
+        new Promise<'running'>(resolve => { timer = setTimeout(() => resolve('running'), waitMs); })
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private startSetup(plan: Pick<Plan, 'id' | 'jobs'>, signal?: AbortSignal): Promise<PreflightFinding[]> {
+    for (const key of [...this.setups.keys()]) if (key !== plan.id) this.setups.delete(key);
+    const entry: { findings?: PreflightFinding[]; work: Promise<PreflightFinding[]> } = { work: undefined as unknown as Promise<PreflightFinding[]> };
+    entry.work = this.checkPlan(plan, signal).then(findings => {
+      entry.findings = findings;
+      if (this.setups.get(plan.id) === entry) this.changed();
+      return findings;
+    });
+    this.setups.set(plan.id, entry);
+    return entry.work;
+  }
+
+  /** The findings for a plan. A host that fails to answer gives none: the check never blocks a plan by failing. */
+  private async checkPlan(plan: Pick<Plan, 'jobs'>, signal: AbortSignal = new AbortController().signal): Promise<PreflightFinding[]> {
+    const host = this.host;
+    if (!host?.preflight) return [];
+    try {
+      const pool = this.poolProfiles(await this.directory(), this.options()).length > 0;
+      const tasks: PreflightTask[] = plan.jobs.map((job, index) => ({
+        role: job.role, brief: job.brief, task: index + 1,
+        ...(job.kind === 'claude' ? { repo: job.repo ?? '.' } : {}),
+        // With an account pool, the pool chose the account.
+        ...(pool && job.pooled ? {} : { account: job.accountId })
+      }));
+      const repos = [...new Set(tasks.flatMap(task => task.repo ? [task.repo] : []))];
+      const facts = repos.length ? await host.preflight(repos, signal) : { repos: {} };
+      return preflight({ tasks, repos: facts.repos, shell: facts.shell });
+    } catch {
+      return [];
+    }
+  }
+
+  /** The same list for the workspace, without a plan: every repository, and the accounts of the roles instead of the tasks'. */
+  async checkSetup(signal: AbortSignal = new AbortController().signal): Promise<{ repositories: string[]; findings: PreflightFinding[] }> {
+    const host = this.host;
+    if (!host?.preflight) return { repositories: [], findings: [] };
+    const repositories = host.repositories ? await host.repositories() : ['.'];
+    if (!repositories.length) return { repositories, findings: [] };
+    const directory = await this.directory();
+    const pool = this.poolProfiles(directory, this.options()).length > 0;
+    const tasks: PreflightTask[] = pool ? [] : (['Implement', 'Review'] as const).map(role => ({ role, account: this.agentFor(role, directory)?.id }));
+    const facts = await host.preflight(repositories, signal);
+    return { repositories, findings: preflight({ workspace: true, tasks, repos: facts.repos, shell: facts.shell }) };
   }
 
   /** The other window's run when its heartbeat is recent. */
@@ -1362,6 +1447,8 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       linkPlan(state);
     });
     this.changed();
+    // The plan is saved first; the findings come when the host has them.
+    this.setupOf(this.read().plan!.id);
     return this.pendingPlan()!;
   }
 
@@ -1386,6 +1473,11 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     if (!approver) throw new Error('Choose who approves each step: human, ai+human, or ai.');
     const directory = await this.directory();
     for (const job of plan.jobs) this.verify(job, directory);
+    // The shell fault comes and goes, so the setup is checked again now: a worker that cannot run a command is not paid for.
+    if (this.host?.preflight) {
+      const stops = (await this.startSetup(plan, signal)).filter(finding => finding.level === 'stop');
+      if (stops.length) throw new Error(`${stops.map(finding => finding.text).join(' ')} The plan stays pending.`);
+    }
     const headlessJobs = plan.jobs.some(job => job.kind === 'claude');
     const folder = this.host?.folder();
     if (headlessJobs && (!this.host || !folder)) throw new Error('Open a workspace folder to run Claude Code workers.');

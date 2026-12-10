@@ -1098,13 +1098,22 @@ ${item.entry}`, item);
     }
   };
   const squadRunTools = [
-    squadRunTool('squad_submit_plan', 'Hand out work as the lead: save a plan of one to eight tasks for Squad workers. Each task names a worker role, a brief, and optionally the Claude Code account that does it the model it uses, and its effort; choose the cheapest model and the lowest effort that can do each task, and give one focused task instead of several that read the same code. Tasks run in the order given, one at a time, in a git worktree on a new local branch. For independent tasks that do not need each other’s changes, set parallel true: each task then becomes its own run with its own worktree and branch, and the runs can work at the same time under different accounts. Nothing runs until xdev_squad_approve_plan.', {
+    squadRunTool('squad_submit_plan', 'Hand out work as the lead: save a plan of one to eight tasks for Squad workers. Each task names a worker role, a brief, and optionally the Claude Code account that does it the model it uses, and its effort; choose the cheapest model and the lowest effort that can do each task, and give one focused task instead of several that read the same code. Tasks run in the order given, one at a time, in a git worktree on a new local branch. For independent tasks that do not need each other’s changes, set parallel true: each task then becomes its own run with its own worktree and branch, and the runs can work at the same time under different accounts. Nothing runs until xdev_squad_approve_plan. The result has "preflight": the findings of a check of the setup (dropped command entries, a shell that cannot start, no verify command, Review on the account of Implement, a command in a brief that is not allowed).', {
       request: { type: 'string', maxLength: chatPromptLimit, description: 'The user’s request the plan answers.' },
       summary: { type: 'string', maxLength: 4_000, description: 'A short summary of the plan, shown in the Squad chat.' },
       tasks: { type: 'array', minItems: 1, maxItems: 8, items: taskSchema },
       parallel: { type: 'boolean', description: 'One run per task, each in its own worktree and branch, so the tasks can work at the same time. Only for tasks that are independent; each run is reviewed and merged on its own.' },
       workflow: { type: 'boolean', description: 'True when this plan is the Plan stage of the current SDLC workflow (xdev_workflow_status shows stage "Plan"). Approving it completes that stage and links its runs to Build. Start each brief with the requirement ids it covers, such as "REQ-1:".' }
-    }, async args => ({ plan: await squad.submitPlan(args, 'Lead through MCP').then(planView), note: 'Nothing runs yet. Call xdev_squad_approve_plan with the plan id.' })),
+    }, async args => {
+      const plan = await squad.submitPlan(args, 'Lead through MCP');
+      // The setup check (dropped commands, shell, verify commands, accounts, briefs): up to 20 seconds, else it is still running.
+      const preflight = await squad.setupFor(plan.id, 20_000);
+      return {
+        plan: planView(),
+        ...(preflight ? { preflight: preflight === 'running' ? 'running' : preflight.map(({ level, code, text, repo, task }) => ({ level, code, text, repo, task })) } : {}),
+        note: 'Nothing runs yet. Call xdev_squad_approve_plan with the plan id. A finding with level "stop" refuses the approval until it is fixed; "warn" findings only say what to check.'
+      };
+    }),
     squadRunTool('squad_ask', 'Send a message to Squad’s own Lead, or to one role with @Implement, @Review or @Tests. Lead may answer with a plan, which then waits as the pending plan.', {
       message: { type: 'string', maxLength: chatPromptLimit }, ...waitArg
     }, async ({ message, waitSeconds }, signal) => {

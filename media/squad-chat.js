@@ -69,6 +69,7 @@ function mountSquadChat(vscode, roles) {
       row.append(brief);
       return row;
     }));
+    byId('plan-setup').replaceChildren(...setupRows(plan?.preflight));
     const headless = (plan?.jobs ?? []).filter(job => job.kind === 'claude').length;
     const workers = state.sync?.workers;
     const commands = workers?.allowedCommands?.length ? workers.allowedCommands.join(', ') : 'read-only git only';
@@ -113,6 +114,23 @@ function mountSquadChat(vscode, roles) {
   function jobRepo(job, index) {
     return jobRepos.get(index) ?? job.repo ?? '';
   }
+  /** The setup check under the tasks: stops first, each as text with its repository or task in front; one quiet line when nothing is found. */
+  function setupRows(found) {
+    if (found === undefined) return [];
+    const row = (className, text) => {
+      const item = document.createElement('li');
+      item.className = className;
+      item.textContent = text;
+      return item;
+    };
+    if (found === 'running') return [row('quiet', 'Checking the setup…')];
+    if (!Array.isArray(found) || !found.length) return [row('quiet', 'Setup checked.')];
+    return [...found].sort((a, b) => Number(b.level === 'stop') - Number(a.level === 'stop')).map(finding => {
+      const where = finding.task ? `Task ${finding.task}: ` : finding.repo ? `${finding.repo}: ` : '';
+      return row(finding.level === 'stop' ? 'stop' : 'warn', `${where}${finding.text}`);
+    });
+  }
+
   function repoPicker(job, index, repos) {
     const field = element('label', undefined, 'job-repo');
     field.append(element('span', 'Repository'));

@@ -1054,6 +1054,21 @@ async function shellReady(request: WorkerRequest, env: NodeJS.ProcessEnv, check:
 }
 
 /**
+ * One probe of the worker's shell, for the check of the setup: whether Git Bash hit the known fault now. No wait, no
+ * second probe. False when there is nothing to probe (not Windows, no bash), when the probe ended in any other way,
+ * and when `signal` stopped it.
+ */
+export async function shellStuckNow(cwd: string, env: NodeJS.ProcessEnv, check: ShellCheck = {}, signal?: AbortSignal): Promise<boolean> {
+  if ((check.platform ?? process.platform) !== 'win32') return false;
+  try {
+    const bash = (check.bash ?? (worker => workerBash(worker)))(env);
+    return bash ? Boolean((await probeOnce(bash, cwd, env, check, signal))?.crashed) : false;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Runs Claude Code once in print mode under the given terminal profile. Events stream as JSON lines:
  * tool calls feed `onActivity`, and the final result line is returned for the parse functions.
  *
