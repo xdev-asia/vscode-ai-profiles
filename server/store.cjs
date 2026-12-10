@@ -13,7 +13,7 @@ const RUN_STATUS = ['active', 'done', 'stopped'];
 const RUN_STATES = ['working', 'blocked', 'failed', 'waiting', 'terminal', 'done', 'stopped'];
 const STEP_STATES = ['pending', 'running', 'terminal', 'done', 'blocked', 'failed', 'skipped'];
 const ACCOUNT_STATES = ['ok', 'signIn', 'nearLimit', 'disabled', 'unknown'];
-const AUDIT_SOURCES = ['mcp', 'user', 'team'];
+const AUDIT_SOURCES = ['mcp', 'user', 'team', 'web'];
 /** What a worker did in one line of its log; 'step' is the line this server adds where a step starts. */
 const ACTIVITY_KINDS = ['read', 'search', 'edit', 'run', 'tool', 'denied', 'failed'];
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/;
@@ -29,11 +29,21 @@ const CHECK_ACTIONS = ['merge', 'push'];
 const checkActions = raw => Array.isArray(raw) && raw.length >= 1 && raw.length <= CHECK_ACTIONS.length && raw.every(item => CHECK_ACTIONS.includes(item)) && new Set(raw).size === raw.length
   ? CHECK_ACTIONS.filter(action => raw.includes(action)) : undefined;
 const staleMs = 15 * 60_000;
+/** What a machine can offer a person to say yes to on the web. */
+const OFFER_KINDS = ['plan', 'step', 'stage', 'merge', 'push', 'deploy'];
+/** What a Lead or an Admin may say yes to on another person's machine: a merge, a push, and a deploy use the owner's git sign-in. */
+const LEAD_KINDS = ['plan', 'step', 'stage'];
+/** A decision that no machine fetched within this long is dropped, so a yes does not fire the next morning. */
+const decisionMs = 10 * 60_000;
+/** A string of exactly `size` lower-case hex digits: the id of an offer or a decision (16), a seal (64). */
+const isHex = (value, size) => typeof value === 'string' && value.length === size && /^[0-9a-f]+$/.test(value);
 const limits = {
   runs: 50, steps: 40, accounts: 40, audit: 300, documents: 12, documentChars: 200_000, live: 8, liveItems: 300,
   /** Lines of one run's log: kept in its file, sent to a browser at once, and shown on the monitoring wall. */
   logFile: 4000, logServed: 1000, logTail: 14,
-  served: { runs: 500, audit: 1000, days: 90 }
+  served: { runs: 500, audit: 1000, days: 90, decisions: 1000 },
+  /** Offers in one picture, decisions kept in all, and answers to decisions in one picture. */
+  offers: 30, decisions: 100_000, decided: 20
 };
 
 class PayloadError extends Error {}
@@ -49,6 +59,42 @@ function moment(value) {
   return Number.isFinite(time) && time > 0 ? time : undefined;
 }
 const link = value => typeof value === 'string' && value.length <= 300 && /^https?:\/\/[^\s<>"']+$/.test(value) ? value : undefined;
+
+/**
+ * One thing a machine offers a person to say yes to, read as strictly as the rest of a picture. It names what it is
+ * about (a plan, a run, or a workflow) by a string id; without one, or with an id or a seal of another shape, it is left out.
+ */
+function readOffer(raw) {
+  if (!isHex(raw.id, 16) || !isHex(raw.seal, 64) || !OFFER_KINDS.includes(raw.kind)) return undefined;
+  const subject = raw.kind === 'plan' ? 'plan' : raw.kind === 'stage' ? 'workflow' : 'run';
+  if (!isId(raw[subject])) return undefined;
+  const object = value => value && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
+  const shown = object(raw.shown) ?? {}, step = object(shown.step), stage = object(shown.stage), given = object(raw.check);
+  const check = given && CHECK_STATES.includes(given.state) && Array.isArray(given.reasons)
+    ? { state: given.state, reasons: given.reasons.filter(item => typeof item === 'string').map(item => line(item, 200)).filter(Boolean).slice(0, 5) } : undefined;
+  return {
+    id: raw.id, kind: raw.kind, seal: raw.seal, title: line(raw.title, 160) || 'Run',
+    ...(isId(raw.run) ? { run: raw.run } : {}), ...(isId(raw.plan) ? { plan: raw.plan } : {}), ...(isId(raw.workflow) ? { workflow: raw.workflow } : {}),
+    ...(check ? { check } : {}),
+    // A merge or a push of a run that is not checked, or whose checks failed, needs the person to say they go ahead.
+    unchecked: (raw.kind === 'merge' || raw.kind === 'push') && (check?.state === 'unchecked' || check?.state === 'failed'),
+    shown: {
+      tasks: list(shown.tasks, 20).map(task => ({ role: line(task.role, 20) || 'Implement', title: line(task.title, 200), repo: line(task.repo, 120) || undefined, model: line(task.model, 40) || undefined })),
+      findings: list(shown.findings, 20).map(item => ({ level: oneOf(item.level, ['stop', 'warn', 'note'], 'note'), text: line(item.text, 300) })).filter(item => item.text),
+      checking: shown.checking === true, approver: oneOf(shown.approver, ['human', 'ai+human', 'ai'], undefined), parallel: shown.parallel === true,
+      step: step ? { role: line(step.role, 20), title: line(step.title, 200), index: count(step.index, 99), count: count(step.count, 99), model: line(step.model, 40) || undefined } : undefined,
+      stage: stage ? { name: line(stage.name, 30), index: count(stage.index, 12), draft: text(stage.draft, 8000) } : undefined,
+      trees: list(shown.trees, 10).map(tree => ({ repo: line(tree.repo, 120) || '.', branch: line(tree.branch, 120), files: count(tree.files, 1e6) })),
+      target: line(shown.target, 120) || undefined, title: line(shown.title, 200) || undefined,
+      deploys: list(shown.deploys, 10).map(item => ({ repo: line(item.repo, 120) || '.', from: line(item.from, 120), to: line(item.to, 120) || undefined })).filter(item => item.from)
+    }
+  };
+}
+
+/** Whether a person may say yes to an offer of `kind` on a machine of `owner`: the owner to every kind, a Lead or an Admin to a plan, a step, or a stage. */
+function mayDecide(user, owner, kind) {
+  return user.role !== 'Viewer' && (owner === user.username || ((user.role === 'Admin' || user.role === 'Lead') && LEAD_KINDS.includes(kind)));
+}
 
 function dayOf(time) {
   const date = new Date(time);
@@ -114,7 +160,10 @@ function readPayload(body, now = Date.now()) {
       })).filter(entry => entry.n > 0 && entry.x).sort((a, b) => a.n - b.n)
     })),
     documents: list(body.documents, limits.documents).filter(item => isId(item.workflow) && typeof item.name === 'string' && documentPattern.test(item.name))
-      .map(item => ({ workflow: item.workflow, name: item.name, text: text(item.text, limits.documentChars) })).filter(item => item.text.trim())
+      .map(item => ({ workflow: item.workflow, name: item.name, text: text(item.text, limits.documentChars) })).filter(item => item.text.trim()),
+    // What a person may say yes to on the web, and what the machine did with decisions; a machine from before approvals sends neither.
+    offers: list(body.offers, limits.offers).map(readOffer).filter((offer, index, all) => offer && all.findIndex(other => other?.id === offer.id) === index),
+    decided: list(body.decided, limits.decided).filter(item => isHex(item.id, 16)).map(item => ({ id: item.id, ok: item.ok === true, message: line(item.message, 200) }))
   };
 }
 
@@ -159,6 +208,9 @@ class Store {
     this.daily = new Map();
     this.audit = [];
     this.auditKeys = new Set();
+    /** The newest offers of each machine for each project, by `${machine}/${project}`, and the decisions people made on them. */
+    this.offers = new Map();
+    this.decisions = [];
     this.dirty = false;
     mkdirSync(join(dir, 'docs'), { recursive: true, mode: 0o700 });
     mkdirSync(join(dir, 'logs'), { recursive: true, mode: 0o700 });
@@ -182,6 +234,8 @@ class Store {
     for (const row of saved.daily ?? []) this.daily.set(`${row.day}|${row.p}|${row.m}`, { ...row, groups: new Map(row.groups), acct: new Map(row.acct ?? []) });
     this.audit = saved.audit ?? [];
     for (const entry of this.audit) this.auditKeys.add(`${entry.machine}|${entry.t}|${entry.source}|${entry.action}`);
+    for (const entry of saved.offers ?? []) this.offers.set(`${entry.machine}/${entry.p}`, entry);
+    this.decisions = saved.decisions ?? [];
   }
 
   save() {
@@ -200,7 +254,8 @@ class Store {
     const data = JSON.stringify({
       v: 1, projects: [...this.projects.values()], runs: [...this.runs.values()], workflows: [...this.workflows.values()],
       accounts: [...this.accounts], machines: [...this.machines],
-      daily: [...this.daily.values()].map(row => ({ ...row, groups: [...row.groups], acct: [...row.acct] })), audit: this.audit
+      daily: [...this.daily.values()].map(row => ({ ...row, groups: [...row.groups], acct: [...row.acct] })), audit: this.audit,
+      offers: [...this.offers.values()], decisions: this.decisions
     });
     writeFileSync(`${this.file}.tmp`, data, { mode: 0o600 });
     renameSync(`${this.file}.tmp`, this.file);
@@ -361,8 +416,96 @@ class Store {
       entries++;
     }
     if (entries) this.audit.sort((a, b) => a.t - b.t);
+    this.takeOffers(machine, p, payload.offers ?? [], now);
+    this.answer(machine, payload.decided ?? [], now);
     this.save();
     return { runs: payload.runs.length, workflow: Boolean(payload.workflow), documents, audit: entries, log: logged };
+  }
+
+  /**
+   * Keeps the newest offers of one machine for one project. Only these can be said yes to; an offer it no longer
+   * sends is remembered as gone for a while, so a late yes is told the offer changed rather than that it never was.
+   */
+  takeOffers(machine, p, offers, now) {
+    const key = `${machine.id}/${p}`, old = this.offers.get(key), ids = new Set(offers.map(offer => offer.id));
+    const gone = [...(old?.list ?? []).map(({ id, kind }) => ({ id, kind })), ...(old?.gone ?? [])].filter((item, index, all) => !ids.has(item.id) && all.findIndex(other => other.id === item.id) === index).slice(0, 100);
+    if (!offers.length && !gone.length) this.offers.delete(key);
+    else this.offers.set(key, { machine: machine.id, m: machine.owner, w: machine.w, p, at: now, list: offers, gone });
+  }
+
+  /** What a machine says it did with decisions: done, or refused with its reason. A decision is answered once. */
+  answer(machine, decided, now) {
+    for (const item of decided) {
+      const decision = this.decisions.find(entry => entry.id === item.id && entry.machine === machine.id);
+      if (!decision || decision.state === 'done' || decision.state === 'refused') continue;
+      decision.state = item.ok ? 'done' : 'refused';
+      decision.result = { ok: item.ok, message: item.message, t: now };
+    }
+  }
+
+  /** A decision that no machine carried out within ten minutes is dropped. */
+  expire(now) {
+    for (const decision of this.decisions) {
+      if ((decision.state === 'waiting' || decision.state === 'taken') && now - decision.t > decisionMs) {
+        decision.state = 'expired';
+        this.save();
+      }
+    }
+  }
+
+  /**
+   * The offer with this id among the newest ones of the machines `user` may see in the workspace open, with what
+   * the machine sent it with; `{ gone }` when the machine sent it before but no longer does.
+   */
+  findOffer(user, id) {
+    const scope = this.scope(user);
+    for (const entry of this.offers.values()) {
+      if (entry.w !== user.w || !scope.project(entry.p)) continue;
+      const offer = entry.list.find(item => item.id === id), gone = entry.gone.find(item => item.id === id);
+      if (offer || gone) return { entry, offer, gone, last: this.machines.get(entry.machine)?.last ?? 0 };
+    }
+    return undefined;
+  }
+
+  /** Whether a decision on this offer waits, is being carried out, or was carried out: then the offer takes no other. */
+  decided(offer) {
+    this.expire(this.now());
+    return this.decisions.some(decision => decision.offer === offer && (decision.state === 'waiting' || decision.state === 'taken' || decision.state === 'done'));
+  }
+
+  /** Records a yes. The machine that made the offer fetches it; `id` is made by the caller. */
+  decide(id, user, { entry, offer }, { from, unchecked }) {
+    const decision = {
+      id, offer: offer.id, seal: offer.seal, kind: offer.kind, p: entry.p, m: entry.m, machine: entry.machine, w: entry.w,
+      ...(offer.run ? { run: offer.run } : {}), ...(offer.plan ? { plan: offer.plan } : {}), ...(offer.workflow ? { workflow: offer.workflow } : {}),
+      title: offer.title, by: user.username, byName: user.name, from, t: this.now(), unchecked: offer.unchecked === true && unchecked === true, state: 'waiting'
+    };
+    this.decisions.push(decision);
+    if (this.decisions.length > limits.decisions) this.decisions.splice(0, this.decisions.length - limits.decisions);
+    this.save();
+    return decision;
+  }
+
+  /** The decisions one machine has to carry out for one project, with their age by this server's clock; each is then taken. */
+  decisionsFor(machine, p) {
+    const now = this.now();
+    this.expire(now);
+    const open = this.decisions.filter(decision => decision.machine === machine && decision.p === p && (decision.state === 'waiting' || decision.state === 'taken'));
+    for (const decision of open) {
+      if (decision.state !== 'waiting') continue;
+      decision.state = 'taken';
+      decision.taken = now;
+      this.save();
+    }
+    return open.map(decision => ({ id: decision.id, offer: decision.offer, kind: decision.kind, seal: decision.seal, unchecked: decision.unchecked, by: decision.byName, user: decision.by, age: now - decision.t }));
+  }
+
+  /** How many machines sent something in the last quarter of an hour. */
+  sending() {
+    const since = this.now() - staleMs;
+    let total = 0;
+    for (const machine of this.machines.values()) if (machine.last >= since) total++;
+    return total;
   }
 
   /** Drops what is older than the time each kind is kept. Documents and the workflows that hold them stay. */
@@ -390,6 +533,12 @@ class Store {
       this.auditKeys = new Set(kept.map(entry => `${entry.machine}|${entry.t}|${entry.source}|${entry.action}`));
       changed = true;
     }
+    // The record of decisions is kept as long as audit entries.
+    const decisions = this.decisions.filter(decision => decision.t >= audit);
+    if (decisions.length !== this.decisions.length) {
+      this.decisions = decisions;
+      changed = true;
+    }
     if (changed) this.save();
   }
 
@@ -408,6 +557,7 @@ class Store {
       this.workflows.delete(key);
     }
     for (const [key, row] of this.daily) if (row.p === p) this.daily.delete(key);
+    for (const [key, entry] of this.offers) if (entry.p === p) this.offers.delete(key);
     this.save();
     return true;
   }
@@ -416,6 +566,7 @@ class Store {
   forgetMachine(id) {
     this.machines.delete(id);
     this.accounts.delete(id);
+    for (const [key, entry] of this.offers) if (entry.machine === id) this.offers.delete(key);
     this.save();
   }
 
@@ -480,12 +631,32 @@ class Store {
       machines: directory.machines.filter(machine => scope.machineOf(machine.owner)).map(machine => ({
         label: machine.label, m: machine.owner, version: this.machines.get(machine.id)?.version, last: seen(machine.id), project: this.machines.get(machine.id)?.project
       })),
+      ...this.approvals(user, scope, machines, label, now),
       storage: {
         runs: count(this.runs.values()), workflows: count(this.workflows.values()), documents, documentBytes, logs, logLines,
         audit: this.audit.filter(entry => entry.w === user.w).length, days: count(this.daily.values()),
         // The size of the whole store on disk is a figure of the server, for its owners.
         bytes: user.owner && existsSync(this.file) ? statSync(this.file).size : 0, keep: this.keep
       }
+    };
+  }
+
+  /**
+   * What `user` may say yes to now: the newest offers of machines of the workspace that sent in the last quarter of an
+   * hour and still hold a token, of the kinds the person may press. And the record of decisions: an Admin and a Lead
+   * see every one of the workspace with the address it came from, a Member those on their own machines, a Viewer none.
+   */
+  approvals(user, scope, machines, label, now) {
+    this.expire(now);
+    const lead = user.role === 'Admin' || user.role === 'Lead';
+    const live = entry => entry.w === user.w && scope.project(entry.p) && machines.has(entry.machine) && now - (this.machines.get(entry.machine)?.last ?? 0) <= staleMs;
+    const keyOf = (item, subject) => `${item.p}/${item.m}/${subject.run ?? subject.workflow ?? subject.plan}`;
+    return {
+      offers: user.role === 'Viewer' ? [] : [...this.offers.values()].filter(live).flatMap(entry => entry.list.filter(offer => mayDecide(user, entry.m, offer.kind))
+        .map(offer => ({ ...offer, key: keyOf(entry, offer), p: entry.p, m: entry.m, machine: label(entry.machine), at: entry.at }))),
+      decisions: user.role === 'Viewer' ? [] : this.decisions.filter(decision => decision.w === user.w && scope.project(decision.p) && (lead || decision.m === user.username))
+        .slice(-limits.served.decisions).reverse()
+        .map(({ machine, from, w, seal, ...decision }) => ({ ...decision, key: keyOf(decision, decision), machine: label(machine), ...(lead ? { from } : {}) }))
     };
   }
 
@@ -510,4 +681,4 @@ class Store {
   }
 }
 
-module.exports = { Store, PayloadError, readPayload, dayOf, limits };
+module.exports = { Store, PayloadError, readPayload, dayOf, limits, mayDecide, isHex, staleMs };

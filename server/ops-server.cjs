@@ -3,7 +3,8 @@
 /**
  * The shared operations web of xDev AI: people sign in with a user name and a password and see the runs, workflows,
  * cost and kept documents of the whole team. Each machine sends its data with a token that an admin issues here.
- * The web only shows: approving, merging and deploying stay in VS Code and MCP. No dependencies; Node 20 or newer.
+ * The web shows, and says yes only to what a machine with approvals turned on offers; that machine carries it out.
+ * No dependencies; Node 20 or newer.
  *
  *   node server/ops-server.cjs [--port 8787] [--host 127.0.0.1] [--data ops-data] [--cert file --key file] [--trust-proxy]
  *   node server/ops-server.cjs reset-password <username> [--data ops-data]
@@ -15,6 +16,12 @@ const https = require('node:https');
 const { join, resolve } = require('node:path');
 const { Library } = require('./library.cjs');
 const { PayloadError, Store, readPayload } = require('./store.cjs');
+const { isHex, mayDecide, staleMs } = require('./store.cjs');
+/** A merge, a push, and a deploy need the password typed this recently; they use the git sign-in of the machine's owner. */
+const strongKinds = ['merge', 'push', 'deploy'];
+const freshPasswordMs = 10 * 60_000;
+/** A machine with offers asks for decisions this often, in seconds; more slowly when many machines send. */
+const asking = { seconds: 3, busySeconds: 5, busyMachines: 50 };
 
 const roles = ['Admin', 'Lead', 'Member', 'Viewer'];
 const usernamePattern = /^[a-z0-9][a-z0-9._-]{1,31}$/;
@@ -466,6 +473,59 @@ function createOps({
     return send(res, 200, { ok: true, artifact });
   }
 
+  /** A machine fetches the decisions people made on what it offered, and is told when to ask again. */
+  function machineDecisions(req, res, url) {
+    const { machine } = machineOf(req);
+    const project = url.searchParams.get('project') ?? '';
+    if (req.method !== 'GET' || !projectPattern.test(project)) throw new HttpError(400, 'Name the project.');
+    ownProject(project, machine);
+    const fresh = store.decisions.some(decision => decision.machine === machine.id && decision.p === project && decision.state === 'waiting');
+    const decisions = store.decisionsFor(machine.id, project);
+    if (fresh) announce(project, 'state');
+    return send(res, 200, { ok: true, decisions, next: store.sending() > asking.busyMachines ? asking.busySeconds : asking.seconds });
+  }
+
+  /**
+   * A person says yes to something a machine offers. The offer is looked for among the newest offers of the machines
+   * this person may see in the workspace open; then the right to press it, its seal, the machine still sending, one
+   * decision per offer, a password typed in the last ten minutes for a merge, a push, or a deploy, and the person's
+   * yes to go ahead with a run that is not checked. The machine that made the offer fetches the decision and checks it again.
+   */
+  async function decide(req, res, user, account) {
+    const input = await readBody(req, bodyLimit.form);
+    if (!isHex(input.offer, 16) || !isHex(input.seal, 64)) throw new HttpError(400, 'Yêu cầu không nêu việc cần duyệt.');
+    const found = store.findOffer(user, input.offer);
+    if (!found) throw new HttpError(404, 'Không có việc chờ duyệt này, hoặc bạn không được xem.');
+    const kind = found.offer?.kind ?? found.gone.kind;
+    if (!mayDecide(user, found.entry.m, kind)) {
+      throw new HttpError(403, user.role === 'Viewer' ? 'Vai trò Viewer chỉ xem, không duyệt.'
+        : strongKinds.includes(kind) && found.entry.m !== user.username ? 'Merge, push và deploy dùng tài khoản git của chủ máy: chỉ chủ máy duyệt được.' : 'Bạn chỉ duyệt được việc trên máy của mình.');
+    }
+    if (!found.offer || found.offer.seal !== input.seal) throw new HttpError(409, 'Việc này đã đổi trên máy sau khi bạn mở nó. Xem lại bản mới rồi duyệt.');
+    if (now() - found.last > staleMs) throw new HttpError(409, 'Máy này không gửi dữ liệu đã hơn 15 phút, nên không nhận được quyết định.');
+    if (store.decided(input.offer)) throw new HttpError(409, 'Việc này đã có người duyệt.');
+    if (strongKinds.includes(kind)) {
+      const session = sessions.get(cookie(req)), byUser = `u:${account.username}`;
+      if (now() - (session.typed ?? session.created) > freshPasswordMs) {
+        if (typeof input.password !== 'string' || !input.password) return send(res, 401, { error: 'Nhập lại mật khẩu để duyệt việc này.', again: true });
+        if (blocked(byUser)) throw new HttpError(429, 'Sai quá nhiều lần. Thử lại sau ít phút.');
+        if (!await passwordFits(account, input.password.slice(0, 200))) {
+          failed(byUser, throttle.user);
+          return send(res, 401, { error: 'Mật khẩu không đúng.', again: true });
+        }
+        failures.delete(byUser);
+        session.typed = now();
+      }
+    }
+    if (found.offer.unchecked && input.unchecked !== true) {
+      throw new HttpError(400, 'Run này chưa được kiểm tra, hoặc kiểm tra thất bại. Xác nhận vẫn tiếp tục thì mới gửi được.');
+    }
+    const decision = store.decide(randomBytes(8).toString('hex'), user, found, { from: address(req), unchecked: input.unchecked === true });
+    log(`decision ${decision.id}: ${user.username} said yes to ${kind} on machine ${found.entry.machine}`);
+    announce(found.entry.p, 'state');
+    return send(res, 200, { ok: true, decision: { id: decision.id, state: decision.state } });
+  }
+
   /** The administration of one workspace. `me` is an Admin of it; the owners of the server also make and remove workspaces. */
   async function admin(req, res, path, me) {
     const [kind, id] = path.split('/').slice(3).map(part => decodeURIComponent(part));
@@ -629,6 +689,7 @@ function createOps({
     if (path === '/api/ingest') return ingest(req, res);
     if (path === '/api/machine/library' || path === '/api/machine/artifact') return machineLibrary(req, res, url);
     if (path === '/api/machine/knowledge') return machineKnowledge(req, res);
+    if (path === '/api/machine/decisions') return machineDecisions(req, res, url);
     if (path === '/api/connect' || path === '/api/connect/poll') return connectMachine(req, res, path);
     if (req.method !== 'GET') ownPage(req);
     if (route === 'GET /api/session') {
@@ -721,6 +782,7 @@ function createOps({
       });
     }
     if (route === 'POST /api/library/shared') return shareLibrary(req, res, user);
+    if (route === 'POST /api/decide') return decide(req, res, user, account);
     if (route === 'POST /api/library/knowledge/forget') {
       if (user.role !== 'Admin' && user.role !== 'Lead') throw new HttpError(403, 'Chỉ Admin hoặc Lead bỏ được danh mục tri thức.');
       library.forgetKnowledge(shelfOf(user.w));
