@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto';
 import type { AuditEntry } from './audit';
 import type { Overview } from './overview';
+import { readOpen } from './deploy-link';
 import { shownCheck } from './run-check';
 import type { RunRecord } from './squad-chat';
 import { deliveryTime } from './value';
@@ -57,6 +58,16 @@ export interface ObservePayload {
     batch?: string;
     combinedInto?: string;
     costUsd?: number;
+    /**
+     * What the run deployed, one entry per repository: its branches, the deploy merge request, the address a person
+     * opens, the last health status, and what GitLab says of the deploy (`state`, when it was merged and went live, and
+     * its pipeline). The health address is not sent: it can name an internal path; nor why a state is unknown. Not sent
+     * for a run without a deploy.
+     */
+    deploys?: {
+      repo: string; from: string; to?: string; mergeRequest?: string; open?: string; time?: string; health?: { status: number; time: string };
+      state?: string; mergedAt?: string; liveAt?: string; pipeline?: { status: string; url?: string };
+    }[];
     /** `account` is the AI account the step ran on, with an email address in its name shortened. */
     steps: { role: string; model: string; effort: string; status: string; attempts: number; costUsd: number; tokens: number; ms: number; account?: string }[];
   }[];
@@ -201,11 +212,25 @@ export function observePayload(source: ObserveSource): ObservePayload {
         : found.reasons.slice(0, 5).map(reason => clip(redactSecrets(reason), 200)),
       ...(found.state === 'overridden' && found.actions?.length ? { actions: found.actions } : {})
     } : undefined;
+    const deploys = (run.trees ?? []).flatMap(tree => {
+      const deploy = tree.deploy;
+      // A health check of a repository that was not deployed records no branch: it is no deploy.
+      if (!deploy?.from) return [];
+      const open = readOpen(deploy.open).open;
+      const pipeline = readOpen(deploy.pipeline?.url).open;
+      return [{
+        repo: tree.target === '.' ? source.project.name : tree.target, from: deploy.from, ...(deploy.to ? { to: deploy.to } : {}),
+        ...(deploy.url ? { mergeRequest: deploy.url } : {}), ...(open ? { open } : {}), time: iso(deploy.time),
+        ...(deploy.health && iso(deploy.health.time) ? { health: { status: deploy.health.status, time: iso(deploy.health.time)! } } : {}),
+        ...(deploy.state ? { state: deploy.state } : {}), ...(iso(deploy.mergedAt) ? { mergedAt: iso(deploy.mergedAt) } : {}), ...(iso(deploy.liveAt) ? { liveAt: iso(deploy.liveAt) } : {}),
+        ...(deploy.pipeline ? { pipeline: { status: deploy.pipeline.status, ...(pipeline ? { url: pipeline } : {}) } } : {})
+      }];
+    });
     return {
       id: run.id, title: redactSecrets(view?.title ?? clip(run.title ?? run.prompt, 120)), status: run.status, state, step: Math.max(0, current),
       startedAt: new Date(run.time).toISOString(), finishedAt: iso(run.finished), branch: run.trees?.[0]?.branch,
       note: note ? clip(redactSecrets(note), 200) : undefined,
-      mergeRequest: run.trees?.map(tree => tree.pushed?.url).find(Boolean), verify, ...(check ? { check } : {}),
+      mergeRequest: run.trees?.map(tree => tree.pushed?.url).find(Boolean), verify, ...(check ? { check } : {}), ...(deploys.length ? { deploys } : {}),
       ...valueFields(run),
       steps: run.steps.map(item => {
         const ran = Boolean(item.attempts || item.costUsd || item.tokens || item.ms);
@@ -319,7 +344,8 @@ export class ObserveSender {
 export function observeConsent(options: { activity: boolean; documents: boolean; library: boolean }): string {
   return [
     'Sent for this project: run titles; each step’s role, model, effort, state, tokens, cost, time and the name of the account it ran on; the question of a blocked step and the summary of a failed one; '
-      + 'branch names and merge request links; the workflow’s title and stage; account names with their quota percentages; and the audit log’s actions without their details.',
+      + 'branch names and merge request links; for a deploy, its branches, the address of a deployed result, what GitLab says of the deploy with the link of its pipeline, and the status of its last health check, not the health address; '
+      + 'the workflow’s title and stage; account names with their quota percentages; and the audit log’s actions without their details.',
     'For each run also when it was merged or pushed after its last commit, the id of its parallel plan and of the run it was merged into, and its whole cost, so the web can show what each change took.',
     options.activity ? 'Also the live log of working steps: the files a worker reads and edits, its searches, and the commands it runs, with common secret shapes hidden.' : '',
     options.documents ? 'Also the approved result of each workflow stage, the SDLC report, and the evidence file, which names who approved each gate.' : '',

@@ -11,6 +11,7 @@ import { SquadCustomizations, type Skill } from './squad-customizations';
 import { taskSkillRule, taskSkills } from './default-skills';
 import type { SquadArtifacts } from './squad-artifacts';
 import { redactSecrets } from './observe';
+import { healthy, type DeployProgress, type DeployState } from './deploy-link';
 import { deliveryCheck, overrideActions, repoName, runCheckState, shownCheck, type RunCheck } from './run-check';
 import { SquadMemory } from './squad-memory';
 import { limited, maskValues, outputTail, readService, waitReady, type ServiceRead } from './squad-services';
@@ -200,8 +201,15 @@ export interface RunTree extends RunWorktree {
    * a failed command stops the step, and the next attempt runs the commands that have not passed.
    */
   setup?: { done: boolean; checks: VerifyCheck[] };
-  /** The deploy merge request opened for this repository, and the last health check. */
-  deploy?: { from: string; to?: string; url?: string; time: number; health?: { url: string; status: number; time: number } };
+  /**
+   * The deploy merge request opened for this repository, the address a person opens for what it deployed (`open` of its
+   * deploy target when the deploy was recorded), and the last health check. `state`, `mergedAt`, `liveAt`, `pipeline` and
+   * `reason` are what the window that follows the deploy learned from GitLab (DeployWatches); a new deploy starts them again.
+   */
+  deploy?: {
+    from: string; to?: string; url?: string; open?: string; time: number; health?: { url: string; status: number; time: number };
+    state?: DeployState; mergedAt?: number; liveAt?: number; pipeline?: { status: string; url?: string }; reason?: string;
+  };
 }
 
 /** One run merged, or not, into a combining run. */
@@ -2964,7 +2972,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     }
   }
 
-  async recordDeploy(id: string, repo: string, deploy: { from: string; to?: string; url?: string }, origin: GateOrigin = inVsCode): Promise<void> {
+  async recordDeploy(id: string, repo: string, deploy: { from: string; to?: string; url?: string; open?: string }, origin: GateOrigin = inVsCode): Promise<void> {
     const who = await this.gateBy(origin, this.repoFolder(id, repo));
     return this.updateRun(id, (saved, state) => {
       const tree = saved.trees?.find(candidate => candidate.target === repo);
@@ -2980,12 +2988,41 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     });
   }
 
+  /**
+   * Records a health check. Once GitLab said this run's version is live, the answer is its state too: up for a 2xx, else
+   * down. Before, it is about the version before this run and changes no state.
+   */
   recordHealth(id: string, repo: string, health: { url: string; status: number }): Promise<void> {
     return this.updateRun(id, saved => {
       const tree = saved.trees?.find(candidate => candidate.target === repo);
       if (!tree) return;
-      tree.deploy = { ...(tree.deploy ?? { from: '', time: Date.now() }), health: { ...health, time: Date.now() } };
+      const deploy = tree.deploy ?? { from: '', time: Date.now() };
+      const state: DeployState | undefined = deploy.liveAt === undefined ? deploy.state : healthy(health.status) ? 'up' : 'down';
+      tree.deploy = { ...deploy, health: { ...health, time: Date.now() }, ...(state ? { state } : {}) };
     });
+  }
+
+  /**
+   * Records what the watch of a deploy learned, replacing what it learned before; a health answer in it is the last
+   * health check. False, and nothing recorded, when the run is gone or the repository was deployed again since `since`.
+   */
+  async recordDeployProgress(id: string, repo: string, since: number, progress: DeployProgress): Promise<boolean> {
+    const current = (record?: RunRecord) => record?.trees?.find(candidate => candidate.target === repo && candidate.deploy?.time === since);
+    const found = current(this.run(id))?.deploy;
+    if (!found) return false;
+    const { health, ...learned } = progress;
+    const { state, mergedAt, liveAt, pipeline, reason } = found;
+    // Nothing new: the record is not written again each minute.
+    if (!health && JSON.stringify({ state, mergedAt, liveAt, pipeline, reason }) === JSON.stringify({ state: learned.state, mergedAt: learned.mergedAt, liveAt: learned.liveAt, pipeline: learned.pipeline, reason: learned.reason })) return true;
+    let recorded = false;
+    await this.updateRun(id, saved => {
+      const tree = current(saved);
+      if (!tree?.deploy) return;
+      const { state: _state, mergedAt: _merged, liveAt: _live, pipeline: _pipeline, reason: _reason, ...deploy } = tree.deploy;
+      tree.deploy = { ...deploy, ...learned, ...(health ? { health: { ...health, time: Date.now() } } : {}) };
+      recorded = true;
+    }).catch(() => undefined);
+    return recorded;
   }
 
   async recordMerge(id: string, repo: string, into: string, origin: GateOrigin = inVsCode): Promise<void> {

@@ -18,5 +18,6 @@ configMapGenerator:
     files:
       - public/index.html
       - public/app.js
+      - public/qr.js
       - public/app.css
       - public/icon.svg

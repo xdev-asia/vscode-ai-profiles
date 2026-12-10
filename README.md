@@ -386,11 +386,15 @@ When Implement or Tests starts, Squad reads these files from your checkout and s
 ```json
 "xdevAi.squad.deployTargets": {
   "services/api": { "from": "dev", "to": "build-dev" },
-  "services/studio": { "from": "main", "health": "https://studio.dev.example.com/healthz" }
+  "services/studio": { "from": "main", "health": "https://studio.dev.example.com/healthz", "open": "https://studio.dev.example.com" }
 }
 ```
 
-On a pushed run, **Deploy** fetches the branches and shows, per repository, how many commits `from` has that `to` lacks and whether the run's merge request is merged into `from` yet (a squash merge is not detected). After you confirm, it opens a GitLab merge request from `from` into `to` (through a temporary `xdev/deploy/<id>` branch, removed when merged); merging it starts your pipeline. Without `to`, merging into `from` is the deploy and only the health check runs. **Check health** calls the `health` address from the extension host and shows the HTTP status on the run. Squad does not watch CI servers or merge anything.
+On a pushed run, **Deploy** fetches the branches and shows, per repository, how many commits `from` has that `to` lacks and whether the run's merge request is merged into `from` yet (a squash merge is not detected). After you confirm, it opens a GitLab merge request from `from` into `to` (through a temporary `xdev/deploy/<id>` branch, removed when merged); merging it starts your pipeline. Without `to`, merging into `from` is the deploy and only the health check runs. **Check health** calls the `health` address from the extension host and shows the HTTP status on the run. Squad merges nothing.
+
+**Which version runs.** After a deploy, the window that asked for it follows it in GitLab with [`glab`](https://gitlab.com/gitlab-org/cli) (`xdevAi.sdlc.gitlabCli`, signed in with `glab auth login`), once a minute for 2 hours. It reads the deploy merge request, or without `to` the run's own merge request into `from`: until it is merged, the deploy waits; closed without a merge, it ends. Then it reads the pipeline of the commit the merge left on the branch (`glab api projects/<project>/pipelines?sha=…&ref=…`): while it runs, the deploy is deploying; a failed, canceled or skipped pipeline ends it. When the pipeline passed, this run's version is live, and only then is the `health` address called: a 2xx means it is up, anything else that it is down, called again each minute until the 2 hours end. A merge with no pipeline 15 minutes later counts as the deploy. Without `glab`, for a merge request that is not on GitLab, with a merge request link it cannot read, or after three errors in a row from GitLab, which version runs is unknown and the watch ends. **Check health** and `xdev_squad_health` start a watch that stopped again. `xdev_squad_run` returns the state of each deploy, and why it is unknown.
+
+`open` is the address a person opens for the deployed app: an `http` or `https` address without a user name or password, of at most 300 characters. Another value is ignored, and **Squad → Project** says why. The run on the operations web then shows the address under **Bản đã deploy** with the state of the deploy, and a QR code of it only when this run's version is live and the health address answers 2xx; before that, the link alone, so nobody scans a code that leads to the version before the run. The address is that of the environment (`dev`, for example), so it also holds what else was merged there. `xdev_squad_run` returns it with the deploy of each repository.
 
 **Keep the disk from filling up.** The Project tab shows free disk and, after **Check storage**, the size of each run's worktrees, unused worktree folders, worker transcripts, and Squad state. **Clean up…** lists what can go: runs whose work is merged or pushed, unused worktree folders (unmerged branches are kept), and transcripts of removed runs. Squad also:
 
@@ -436,7 +440,7 @@ The reviewer is the account assigned to Lead and must differ from the account th
 | `xdevAi.squad.codexModel` | `""` | The model for workers under a Codex account. Empty uses Codex's default. |
 | `xdevAi.squad.codexWindowsSandbox` | `mxc` | On Windows, the sandbox for a Codex worker's commands: `mxc` or `elevated`. |
 | `xdevAi.squad.workerEnvFiles` | `{}` | `.env` files per repository whose variables Implement and Tests get as environment variables. |
-| `xdevAi.squad.deployTargets` | `{}` | How each repository deploys (`from`, `to`, `health`), for **Deploy** and **Check health** on a run. |
+| `xdevAi.squad.deployTargets` | `{}` | How each repository deploys (`from`, `to`, `health`, `open`), for **Deploy** and **Check health** on a run, and the address the operations web shows for it. |
 
 Workers do not use `--dangerously-skip-permissions` or `--bare` (bare mode ignores claude.ai sign-in). Built-in tools a role does not need are not loaded, and only the MCP servers granted in `xdevAi.squad.mcpServers` start (`--strict-mcp-config` with `--mcp-config`), which keeps each request small. [Claude Code headless mode](https://code.claude.com/docs/en/headless) · [CLI reference](https://code.claude.com/docs/en/cli-reference)
 
@@ -518,7 +522,7 @@ The Project Overview shows one window. The operations web is a site your team ru
 
 The page **Giá trị** shows what each change took, from the request to the merge request: lead time, worker time, the most it waited for a person, AI cost, tries, and check. An Admin or a Lead enters a baseline per project, what a change took before the tool, and the page sets each delivered change whose checks passed against it, in hours and in money. A change merged or pushed unchecked is listed and not counted. **Tải CSV** downloads the rows.
 
-Always sent for a connected project: run titles; each step's role, model, effort, state, tokens, cost and time; the question of a blocked step and the summary of a failed one; branch names and merge request links; for each run, when it was merged or pushed after its last commit, the ids of its parallel plan and of the run it was merged into, and its whole cost; the workflow's stage; account names with quota percentages; and the audit log's actions without their details. Never sent: API keys, sign-in data, source code, diffs, prompts, or chat text. Three more things go only when you turn them on:
+Always sent for a connected project: run titles; each step's role, model, effort, state, tokens, cost and time; the question of a blocked step and the summary of a failed one; branch names and merge request links; for each run, when it was merged or pushed after its last commit, the ids of its parallel plan and of the run it was merged into, and its whole cost; for a deploy, its branches, the `open` address of its target, its state from GitLab with the merge and live times and the pipeline link, and the status and time of its last health check (never the health address); the workflow's stage; account names with quota percentages; and the audit log's actions without their details. Never sent: API keys, sign-in data, source code, diffs, prompts, or chat text. Three more things go only when you turn them on:
 
 - `xdevAi.observe.activity`: the live log of working steps (the files a worker reads and edits, its searches, and its commands, with common secret shapes hidden), so teammates can watch a task on the site.
 - `xdevAi.observe.documents`: the approved result of each workflow stage, the SDLC report, and the evidence file (with the name git has for each person who approved a gate), which the site keeps after your machine cleans up.
@@ -599,7 +603,7 @@ Workers follow the same rules as a run started in the panel: a git worktree on a
 
 - `xdev_squad_merge` merges the run's branches into the branch each checkout is on, locally. It stops if a checkout moved to another branch while you decided.
 - `xdev_squad_push` pushes the branches and, on GitLab, opens or updates a merge request. `target` and `title` are optional; they default to the configured target or the run's base branch, and the run's name.
-- `xdev_squad_deploy` opens a deploy merge request for each repository with a target in `xdevAi.squad.deployTargets`, then checks health. Merging that request, which starts the pipeline, stays with people in GitLab.
+- `xdev_squad_deploy` opens a deploy merge request for each repository with a target in `xdevAi.squad.deployTargets`, then checks health. Merging that request, which starts the pipeline, stays with people in GitLab; the window then follows the request and its pipeline for 2 hours, and `xdev_squad_run` returns where the deploy stands.
 
 The other Squad tools show no VS Code dialog, so the client's own permission prompt is the check on each call. Give `run` only to clients you would let start workers under your accounts. Every call is written to the audit log.
 

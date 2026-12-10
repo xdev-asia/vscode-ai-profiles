@@ -245,7 +245,11 @@ test('the Project tab lists worker .env files by variable name only, and deploy 
       { repo: 'services/api', file: '.env', names: ['DB_URL', 'REDIS_URL'], skipped: ['ANTHROPIC_API_KEY'] },
       { repo: 'web', file: '.env', names: [], skipped: [], problem: 'File not found in your checkout.' }
     ],
-    deploy: { 'services/api': { from: 'dev', to: 'build-dev', health: 'https://api.example.com/healthz' }, studio: { from: 'main' } },
+    deploy: {
+      'services/api': { from: 'dev', to: 'build-dev', health: 'https://api.example.com/healthz', open: 'https://shop.dev.example.com' }, studio: { from: 'main' }, web: { from: 'main' }
+    },
+    // An address to open that is not a plain http or https address is ignored, and the tab says why without repeating it.
+    deployOpenIgnored: { web: 'Carries a user name or a password.' },
     disk: { free: 10 * 1024 ** 3, minimum: 2 * 1024 ** 3 }, runs: { count: 0, limit: 10 }, memory: { notes: 0, limit: 200 }, storageBusy: false
   };
   ui.post(state({}, { project }));
@@ -253,8 +257,11 @@ test('the Project tab lists worker .env files by variable name only, and deploy 
   assert.equal(rows['Env · services/api'].textContent, '.env: 2 variables, 1 skipped project');
   assert.equal(rows['Env · services/api'].title, 'DB_URL\nREDIS_URL\nANTHROPIC_API_KEY (skipped: would change the worker)');
   assert.ok(rows['Env · web'].classList.contains('problem'));
-  assert.equal(rows['Deploy · services/api'].textContent, 'dev → build-dev · health https://api.example.com/healthz project');
+  assert.equal(rows['Deploy · services/api'].textContent, 'dev → build-dev · health https://api.example.com/healthz · open https://shop.dev.example.com project');
+  assert.ok(!rows['Deploy · services/api'].classList.contains('problem'));
   assert.equal(rows['Deploy · studio'].textContent, 'on main project');
+  assert.equal(rows['Deploy · web'].textContent, 'on main · "open" is ignored: Carries a user name or a password. project');
+  assert.ok(rows['Deploy · web'].classList.contains('problem'));
 });
 
 test('runs that work at the same time each show their feed and lock only themselves', () => {

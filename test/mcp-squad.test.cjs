@@ -367,6 +367,44 @@ test('the audit log has changes to the workflow, and a change the user declined 
   assert.deepEqual(audited, [['account_remove', false, 'Declined by the user.']]);
 });
 
+test('xdev_squad_run returns the deploy of each repository with the address to open and the last health status', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  const host = { level: () => 'off', squadLevel: () => 'run', confirm: async () => false };
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
+  const { plan } = await call('squad_submit_plan', { request: 'Ship', summary: 'One step', tasks: [{ role: 'Review', brief: 'Look' }] });
+  const { run } = await call('squad_approve_plan', { planId: plan.id, approver: 'human' });
+  assert.equal((await call('squad_run', { runId: run.id })).repositories[0].deploy, undefined, 'a run without a deploy');
+  const before = Date.now();
+  await chat.recordDeploy(run.id, '.', { from: 'dev', to: 'build-dev', url: 'https://gitlab.example.com/a/b/-/merge_requests/4', open: 'https://shop.dev.example.com' });
+  await chat.recordHealth(run.id, '.', { url: 'https://10.0.0.7/healthz', status: 200 });
+  const view = async () => (await call('squad_run', { runId: run.id })).repositories[0].deploy;
+  let deploy = await view();
+  assert.ok(Date.parse(deploy.at) >= before && Date.parse(deploy.health.at) >= Date.parse(deploy.at));
+  assert.deepEqual({ ...deploy, at: 'at', health: { ...deploy.health, at: 'at' } }, {
+    from: 'dev', to: 'build-dev', mergeRequest: 'https://gitlab.example.com/a/b/-/merge_requests/4', open: 'https://shop.dev.example.com', at: 'at', health: { status: 200, at: 'at' }
+  }, 'a 2xx before GitLab says the version is live makes no state');
+
+  // What GitLab said of the deploy, as the watch records it.
+  const time = chat.run(run.id).trees[0].deploy.time;
+  const mergedAt = Date.parse('2026-12-10T08:00:00Z'), liveAt = Date.parse('2026-12-10T08:06:00Z'), pipeline = { status: 'success', url: 'https://gitlab.example.com/a/b/-/pipelines/9' };
+  assert.equal(await chat.recordDeployProgress(run.id, '.', time, { state: 'down', mergedAt, liveAt, pipeline, health: { url: 'https://10.0.0.7/healthz', status: 503 } }), true);
+  deploy = await view();
+  assert.deepEqual([deploy.state, deploy.mergedAt, deploy.liveAt, deploy.pipeline, deploy.health.status], ['down', '2026-12-10T08:00:00.000Z', '2026-12-10T08:06:00.000Z', pipeline, 503]);
+  // Once live, a health check made by a person says up or down too.
+  await chat.recordHealth(run.id, '.', { url: 'https://10.0.0.7/healthz', status: 200 });
+  assert.deepEqual([(await view()).state, (await view()).health.status], ['up', 200]);
+  assert.equal(await chat.recordDeployProgress(run.id, '.', time - 1, { state: 'unknown', reason: 'old' }), false, 'a deploy that is not the run\'s last one is not changed');
+  assert.equal(await chat.recordDeployProgress('gone', '.', time, { state: 'unknown' }), false);
+  await chat.recordDeployProgress(run.id, '.', time, { state: 'unknown', reason: 'glab was not found.' });
+  deploy = await view();
+  assert.deepEqual([deploy.state, deploy.reason, deploy.liveAt, deploy.health.status], ['unknown', 'glab was not found.', undefined, 200], 'each record replaces what GitLab said before, and keeps the last health check');
+  // A new deploy starts again from nothing.
+  await chat.recordDeploy(run.id, '.', { from: 'dev', to: 'build-dev', url: 'https://gitlab.example.com/a/b/-/merge_requests/5' });
+  deploy = await view();
+  assert.deepEqual([deploy.state, deploy.mergedAt, deploy.liveAt, deploy.pipeline, deploy.reason], [undefined, undefined, undefined, undefined, undefined]);
+});
+
 test('merge, push, and deploy ask the user every time, in the client or in VS Code, and pass the target and title', { timeout: 20_000 }, async t => {
   const xdevMcpTools = loadTools(t, { window: { showWarningMessage: async () => { throw new Error('No VS Code dialog is expected.'); } } });
   const { chat, accounts, profiles } = await squadWith();

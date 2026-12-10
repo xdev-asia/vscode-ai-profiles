@@ -44,6 +44,7 @@ import { defaultSkills } from './default-skills';
 import { execCli, runCheck, writeChangelog } from './sdlc-check';
 import { commentIssue, fetchIssue, parseIssueRef, type IssueClis, type IssueRef } from './sdlc-issues';
 import { readSpecFile } from './spec-kit';
+import { DeployWatches, GlabMissing, readOpen } from './deploy-link';
 
 const viewId = 'xdevAi.squad';
 type SquadTab = 'chat' | 'workflow' | 'customizations' | 'memory' | 'project' | 'mcp';
@@ -191,26 +192,50 @@ export interface DeployTarget {
   to?: string;
   /** An https address that answers when the deployed app is up. */
   health?: string;
+  /** The address a person opens for the deployed app, shown with a QR code on the operations web. */
+  open?: string;
 }
 
-/** xdevAi.squad.deployTargets, validated: { repo: { from, to?, health? } }. */
-function deployTargets(): Record<string, DeployTarget> {
+/**
+ * xdevAi.squad.deployTargets, validated: { repo: { from, to?, health?, open? } }, and for each target whose `open` is
+ * set but is not a plain http or https address, why it is ignored.
+ */
+function readDeployTargets(): { targets: Record<string, DeployTarget>; openIgnored: Record<string, string> } {
   const configured = squadSetting<Record<string, unknown>>('deployTargets', {});
-  if (!configured || typeof configured !== 'object' || Array.isArray(configured)) return {};
-  return Object.fromEntries(Object.entries(configured).flatMap(([repo, value]) => {
+  const targets: Record<string, DeployTarget> = {}, openIgnored: Record<string, string> = {};
+  if (!configured || typeof configured !== 'object' || Array.isArray(configured)) return { targets, openIgnored };
+  for (const [repo, value] of Object.entries(configured)) {
     const entry = value as Record<string, unknown> | null;
-    if (!entry || typeof entry !== 'object' || !repo.trim()) return [];
+    if (!entry || typeof entry !== 'object' || !repo.trim()) continue;
     const from = typeof entry.from === 'string' && validBranch(entry.from.trim()) ? entry.from.trim() : undefined;
     const to = typeof entry.to === 'string' && validBranch(entry.to.trim()) ? entry.to.trim() : undefined;
     const health = typeof entry.health === 'string' && /^https?:\/\/[^\s]+$/i.test(entry.health.trim()) ? entry.health.trim() : undefined;
-    if (!from || from === to) return [];
-    return [[repo.trim().replace(/\/+$/, ''), { from, ...(to ? { to } : {}), ...(health ? { health } : {}) }]];
-  }));
+    if (!from || from === to) continue;
+    const key = repo.trim().replace(/\/+$/, '');
+    const { open, problem } = readOpen(entry.open);
+    targets[key] = { from, ...(to ? { to } : {}), ...(health ? { health } : {}), ...(open ? { open } : {}) };
+    if (problem) openIgnored[key] = problem;
+    else delete openIgnored[key];
+  }
+  return { targets, openIgnored };
+}
+
+function deployTargets(): Record<string, DeployTarget> {
+  return readDeployTargets().targets;
 }
 
 function deployFor(repo: string): DeployTarget | undefined {
   const targets = deployTargets();
   return targets[repo] ?? targets[repo.split('/').at(-1)!];
+}
+
+/** Calls a health address from the extension host: the HTTP status, or 0 when it does not answer within 15 seconds. */
+async function callHealth(url: string): Promise<number> {
+  try {
+    return (await fetch(url, { signal: AbortSignal.timeout(15_000), redirect: 'manual' })).status;
+  } catch {
+    return 0;
+  }
 }
 
 /** Base branches per repository (xdevAi.squad.repositoryBaseBranches), keyed by path or folder name. */
@@ -379,14 +404,14 @@ function issueClis(): IssueClis {
   return { github: config.get<string>('githubCli', 'gh').trim() || 'gh', gitlab: config.get<string>('gitlabCli', 'glab').trim() || 'glab' };
 }
 
-/** Runs gh or glab in the workspace folder, and says how to fix a missing CLI or a missing sign-in. */
-function issueExec(provider: IssueRef['provider']) {
+/** Runs gh or glab in a folder (the workspace folder by default), and says how to fix a missing CLI or a missing sign-in. */
+function issueExec(provider: IssueRef['provider'], folder?: string) {
   const cli = provider === 'github' ? 'GitHub CLI (gh)' : 'GitLab CLI (glab)';
   const setting = provider === 'github' ? 'xdevAi.sdlc.githubCli' : 'xdevAi.sdlc.gitlabCli';
   return async (command: string, args: readonly string[], input?: string) => {
     if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace to read or comment on issues.');
     try {
-      return await execCli(command, args, { cwd: workspaceFolder(), input, timeoutMs: 30_000, product: { name: cli, setting } });
+      return await execCli(command, args, { cwd: folder ?? workspaceFolder(), input, timeoutMs: 30_000, product: { name: cli, setting } });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (/was not found/.test(message)) throw new Error(`${message} Install the ${cli} on the workspace host, or set ${setting} to its path.`);
@@ -394,6 +419,20 @@ function issueExec(provider: IssueRef['provider']) {
       throw new Error(message);
     }
   };
+}
+
+/**
+ * `glab api <endpoint>` on a GitLab host, with the glab and the sign-in that read issues (xdevAi.sdlc.gitlabCli), in the
+ * repository's folder. A glab that cannot run here is a GlabMissing: asking again would not help.
+ */
+async function glabApi(folder: string, host: string, endpoint: string): Promise<string> {
+  try {
+    return await issueExec('gitlab', folder)(issueClis().gitlab, ['api', '--hostname', host, endpoint]);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/was not found|\.cmd script|Trust this workspace/.test(message)) throw new GlabMissing(message);
+    throw error;
+  }
 }
 
 function checkTimeoutMs(): number {
@@ -529,6 +568,8 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
   private ready = false;
   private refreshId = 0;
   private actions = Promise.resolve();
+  /** The deploys this window follows in GitLab: the ones it recorded, and the ones Check health started again. */
+  private readonly deployWatches = new DeployWatches();
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -763,6 +804,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     const keys = ['baseBranch', 'mergeRequests', 'mergeRequestTarget', 'workerBudgetUsd', 'workerTimeoutMinutes', 'workerAllowedCommands',
       'repositoryAllowedCommands', 'worktreeLinks', 'worktreeSetupCommands', 'commitTrailers', 'commitConvention', 'codegraph', 'mcpServers', 'cleanupAfterDays', 'minFreeDiskGb', 'workerEnvFiles', 'deployTargets', 'repositoryBaseBranches'];
     const free = await freeBytes(this.worktreeRoot).catch(() => undefined);
+    const deploy = readDeployTargets();
     return {
       name: vscode.workspace.name ?? (folder ? basename(folder) : ''),
       folder: folder ?? '',
@@ -794,7 +836,9 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       // Variable names only; values never leave the extension host.
       envFiles: folder && vscode.workspace.isTrusted ? allEnvFiles(squadSetting<unknown>('workerEnvFiles', {}), folder, repositoryPath)
         .map(({ repo, file, names, skipped, problem }) => ({ repo, file, names, skipped, problem })) : [],
-      deploy: deployTargets(),
+      deploy: deploy.targets,
+      // Why the address to open of a target is ignored; the value itself may hold a password and is not repeated.
+      deployOpenIgnored: deploy.openIgnored,
       mcpFile: Boolean(folder && existsSync(join(folder, '.mcp.json'))),
       mcpAvailable: projectServers.filter(name => !grants.some(grant => grant.name === name)),
       disk: { free, minimum: minFreeBytes() },
@@ -1352,6 +1396,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     clearTimeout(this.remotePoll);
     clearTimeout(this.pruneTimer);
     clearInterval(this.pruneTimer);
+    this.deployWatches.dispose();
     this.stateWatch?.dispose();
     this.view = undefined;
     this.board?.dispose();
@@ -2372,18 +2417,23 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       label: requests.length ? (requests.length > 1 ? 'Open deploy merge requests' : 'Open deploy merge request') : 'Check health',
       apply: async () => {
         const mode = squadSetting<MergeRequestMode>('mergeRequests', 'auto');
+        const recorded: string[] = [];
         for (const plan of plans) {
+          const open = plan.target.open;
           if (plan.target.to && plan.behind !== 0) {
             const result = await this.worktrees.deploy(plan.tree.repo, {
               from: plan.target.from, to: plan.target.to, branch: `xdev/deploy/${run.id.slice(0, 8)}`,
               title: `Deploy ${plan.target.from} → ${plan.target.to}: ${runName(run)}`, mode
             });
-            await this.teamChat.recordDeploy(run.id, plan.tree.target, { from: plan.target.from, to: plan.target.to, url: result.url }, gateOrigin(source));
+            await this.teamChat.recordDeploy(run.id, plan.tree.target, { from: plan.target.from, to: plan.target.to, url: result.url, ...(open ? { open } : {}) }, gateOrigin(source));
+            recorded.push(plan.tree.target);
           } else if (!plan.target.to && plan.merged) {
             // Merging into `from` is the deploy; until the run's merge request is merged there is nothing to record.
-            await this.teamChat.recordDeploy(run.id, plan.tree.target, { from: plan.target.from }, gateOrigin(source));
+            await this.teamChat.recordDeploy(run.id, plan.tree.target, { from: plan.target.from, ...(open ? { open } : {}) }, gateOrigin(source));
+            recorded.push(plan.tree.target);
           }
         }
+        for (const repo of recorded) this.watchDeploy(run.id, repo);
         await this.checkHealth(run.id, false);
         const record = this.teamChat.run(run.id);
         const links = record?.trees?.flatMap(tree => tree.deploy?.url ? [tree.deploy.url] : []) ?? [];
@@ -2393,30 +2443,58 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     };
   }
 
-  /** Calls each deployed repository's health address and records the HTTP status (0 when it does not answer). */
+  /**
+   * Calls each deployed repository's health address and records the HTTP status (0 when it does not answer). A deploy
+   * whose watch had stopped is followed again.
+   */
   private async checkHealth(id: unknown, report: boolean, required = report): Promise<string[]> {
     const run = this.requireRun(id);
     const checks = (run.trees ?? []).flatMap(tree => {
       const health = deployFor(tree.target)?.health;
       return health ? [{ tree, health }] : [];
     });
+    for (const tree of run.trees ?? []) this.watchDeploy(run.id, tree.target, true);
     if (!checks.length) {
       if (required) throw new Error('Set a "health" address for this repository in xdevAi.squad.deployTargets.');
       return [];
     }
     const results: string[] = [];
     for (const { tree, health } of checks) {
-      let status = 0;
-      try {
-        status = (await fetch(health, { signal: AbortSignal.timeout(15_000), redirect: 'manual' })).status;
-      } catch {
-        status = 0;
-      }
+      const status = await callHealth(health);
       await this.teamChat.recordHealth(run.id, tree.target, { url: health, status });
       results.push(`${tree.target}: ${status || 'no answer'}`);
     }
     if (report) void vscode.window.showInformationMessage(`Health: ${results.join(' · ')}`);
     return results;
+  }
+
+  /**
+   * Follows a deploy of a repository in GitLab with glab, once a minute for 2 hours, so the operations web knows when this
+   * run's version is live and answers (DeployWatches). The merge request that carries the run to the environment is the
+   * deploy merge request with `to`, else the run's own merge request into `from`. Only this window watches: the one that
+   * recorded the deploy, or where Check health started the watch again (`again`: only when none runs; a minute later
+   * when the version is already live, since the check just called the health address). A newer deploy replaces it.
+   */
+  private watchDeploy(id: string, repo: string, again = false): void {
+    const key = `${id}\n${repo}`;
+    const tree = this.teamChat.run(id)?.trees?.find(candidate => candidate.target === repo);
+    const deploy = tree?.deploy;
+    if (!tree || !deploy?.from || (again && this.deployWatches.watching(key))) return;
+    const since = deploy.time;
+    this.deployWatches.watch(key, {
+      request: deploy.to ? deploy.url : tree.pushed?.url,
+      // A deploy merge request is always opened on GitLab; a run's own one only when its push opened it there.
+      gitlab: deploy.to ? true : tree.pushed?.mergeRequest === true,
+      branch: deploy.to ?? deploy.from,
+      known: { mergedAt: deploy.mergedAt, liveAt: deploy.liveAt, pipeline: deploy.pipeline },
+      wait: again && deploy.liveAt !== undefined && Boolean(deployFor(repo)?.health),
+      api: (host, endpoint) => glabApi(tree.repo, host, endpoint),
+      health: async () => {
+        const health = deployFor(repo)?.health;
+        return health ? { url: health, status: await callHealth(health) } : undefined;
+      },
+      save: progress => this.teamChat.recordDeployProgress(id, repo, since, progress)
+    });
   }
 
   private requireArtifacts(): SquadArtifacts {

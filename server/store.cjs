@@ -30,7 +30,7 @@ const checkActions = raw => Array.isArray(raw) && raw.length >= 1 && raw.length 
   ? CHECK_ACTIONS.filter(action => raw.includes(action)) : undefined;
 const staleMs = 15 * 60_000;
 const limits = {
-  runs: 50, steps: 40, accounts: 40, audit: 300, documents: 12, documentChars: 200_000, live: 8, liveItems: 300,
+  runs: 50, steps: 40, deploys: 20, accounts: 40, audit: 300, documents: 12, documentChars: 200_000, live: 8, liveItems: 300,
   /** Lines of one run's log: kept in its file, sent to a browser at once, and shown on the monitoring wall. */
   logFile: 4000, logServed: 1000, logTail: 14,
   served: { runs: 500, audit: 1000, days: 90 }
@@ -49,6 +49,39 @@ function moment(value) {
   return Number.isFinite(time) && time > 0 ? time : undefined;
 }
 const link = value => typeof value === 'string' && value.length <= 300 && /^https?:\/\/[^\s<>"']+$/.test(value) ? value : undefined;
+/** An address a person opens from the page and a phone reads from a QR code: a link that names a host and carries no user name or password. */
+function address(value) {
+  const plain = link(value);
+  // An "@" before the path is sign-in data, or a host dressed up as another: "\@" too, which some readers take for one.
+  if (!plain || /^https?:\/\/[^/?#]*@/.test(plain)) return undefined;
+  try {
+    const url = new URL(plain);
+    return url.hostname && !url.username && !url.password ? plain : undefined;
+  } catch {
+    return undefined;
+  }
+}
+/** Where a deploy stands, as the extension learns it from GitLab and the health address. */
+const DEPLOY_STATES = ['waiting', 'closed', 'deploying', 'pipelineFailed', 'deployed', 'up', 'down', 'unknown'];
+/** The statuses GitLab gives a pipeline. */
+const PIPELINE_STATES = ['created', 'waiting_for_resource', 'preparing', 'pending', 'running', 'success', 'failed', 'canceled', 'skipped', 'manual', 'scheduled'];
+/**
+ * What a run deployed, one entry per repository. The entry is kept without a field that is not what it should be, and
+ * dropped when it names no repository or no branch. The address of the health check is never read.
+ */
+function readDeploys(raw) {
+  const deploys = list(raw, limits.deploys).map(item => {
+    const health = item.health && typeof item.health === 'object' && moment(item.health.time) ? { status: count(item.health.status, 999), time: moment(item.health.time) } : undefined;
+    const sent = item.pipeline && typeof item.pipeline === 'object' && !Array.isArray(item.pipeline) ? item.pipeline : {};
+    const pipeline = { status: oneOf(sent.status, PIPELINE_STATES, undefined), url: link(sent.url) };
+    return {
+      repo: line(item.repo, 120), from: line(item.from, 120), to: line(item.to, 120) || undefined, mr: link(item.mergeRequest), open: address(item.open),
+      time: moment(item.time), health, state: oneOf(item.state, DEPLOY_STATES, undefined), mergedAt: moment(item.mergedAt), liveAt: moment(item.liveAt),
+      pipeline: pipeline.status || pipeline.url ? pipeline : undefined
+    };
+  }).filter(item => item.repo && item.from);
+  return deploys.length ? deploys : undefined;
+}
 
 function dayOf(time) {
   const date = new Date(time);
@@ -95,7 +128,9 @@ function readPayload(body, now = Date.now()) {
         id: run.id, title: line(run.title, 160) || 'Run', status,
         state: status === 'active' ? oneOf(run.state, RUN_STATES.slice(0, 5), 'waiting') : status,
         at: Math.min(Math.max(0, steps.length - 1), count(run.step, 99)), time: moment(run.startedAt) ?? now, finished: moment(run.finishedAt),
-        branch: line(run.branch, 120) || undefined, note: line(run.note, 300) || undefined, mr: link(run.mergeRequest), verify, check, steps
+        branch: line(run.branch, 120) || undefined, note: line(run.note, 300) || undefined, mr: link(run.mergeRequest), verify, check, steps,
+        // Older versions of xDev AI send none.
+        deploys: readDeploys(run.deploys)
       };
     }),
     workflow: workflow && stages.length ? {

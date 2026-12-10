@@ -68,7 +68,7 @@ async function site(t) {
     virtualConsole.on('jsdomError', error => problems.push(error.detail?.stack ?? error.message));
     virtualConsole.on('error', (...args) => problems.push(args.join(' ')));
     let jar = '';
-    const dom = new JSDOM(readFileSync(join(publicDir, 'index.html'), 'utf8').replace('<script src="/app.js"></script>', ''), {
+    const dom = new JSDOM(readFileSync(join(publicDir, 'index.html'), 'utf8').replace('<script src="/qr.js"></script>', '').replace('<script src="/app.js"></script>', ''), {
       url: `${base}/${query}`, runScripts: 'outside-only', pretendToBeVisual: true, virtualConsole,
       beforeParse(window) {
         // jsdom lays nothing out, so it has nowhere to scroll to.
@@ -81,6 +81,8 @@ async function site(t) {
       }
     });
     windows.push(dom.window);
+    // In the order of the page's own script tags: the QR encoder, then the page.
+    dom.window.eval(readFileSync(join(publicDir, 'qr.js'), 'utf8'));
     dom.window.eval(readFileSync(join(publicDir, 'app.js'), 'utf8'));
     const { document } = dom.window;
     const until = async (check, what) => {
@@ -572,4 +574,136 @@ test('the value page shows what each change took as text, a saving once a projec
   assert.equal(page.window.pwned, undefined);
   assert.equal(guest.window.pwned, undefined);
   assert.deepEqual([...page.problems, ...guest.problems], []);
+});
+
+test('a deployed run shows where to open it and what GitLab says of the deploy, and its QR code only once this run\'s version is live and answers 2xx', { timeout: 60_000 }, async t => {
+  const { open, send } = await site(t);
+  const now = Date.now(), iso = time => new Date(time).toISOString();
+  const deployed = now - 600_000, address = 'https://shop.dev.example.com/orders?tab=open';
+  const request = 'https://gitlab.example.com/shop/api/-/merge_requests/4', pipeline = 'https://gitlab.example.com/shop/api/-/pipelines/9';
+  const live = { mergedAt: iso(now - 420_000), liveAt: iso(now - 300_000), pipeline: { status: 'success', url: pipeline } };
+  const answered = status => ({ health: { status, time: iso(now - 120_000) } });
+  const deploy = extra => ({ repo: 'services/api', from: 'dev', to: 'build-dev', mergeRequest: request, open: address, time: iso(deployed), ...extra });
+  const run = (id, title, deploys) => ({
+    id, title, status: 'done', state: 'done', step: 0, startedAt: iso(now - 900_000), finishedAt: iso(now - 800_000), mergeRequest: 'https://gitlab.example.com/shop/api/-/merge_requests/3',
+    steps: [{ role: 'Implement', model: 'opus', effort: 'high', status: 'done', attempts: 1, costUsd: 1, tokens: 100, ms: 60_000 }], ...(deploys ? { deploys } : {})
+  });
+  const long = `https://shop.dev.example.com/${'a'.repeat(200)}`;
+  assert.equal((await send('/api/ingest', {
+    v: 1, extension: '0.40.0', project, planTasks: 0,
+    runs: [
+      run('dep-wait', 'Waits for its merge', [deploy({ state: 'waiting' })]),
+      // What this guards against: while the pipeline runs, the environment still runs the version before, and it answers 200.
+      run('dep-before', 'Still the version before', [deploy({ state: 'deploying', mergedAt: live.mergedAt, pipeline: { status: 'running', url: pipeline }, ...answered(200) })]),
+      run('dep-up', 'Answers', [deploy({ state: 'up', ...live, ...answered(200) })]),
+      run('dep-down', 'Does not answer', [deploy({ state: 'down', ...live, ...answered(503) })]),
+      run('dep-long', 'Too long for a code', [deploy({ open: long, state: 'up', ...live, ...answered(204) })]),
+      run('dep-merge', 'Deployed by its merge', [deploy({ state: 'up', mergedAt: live.mergedAt, liveAt: live.mergedAt, ...answered(200) })]),
+      run('dep-failed', 'Pipeline failed', [deploy({ state: 'pipelineFailed', mergedAt: live.mergedAt, pipeline: { status: 'failed', url: pipeline } })]),
+      run('dep-closed', 'Closed request', [deploy({ state: 'closed' })]),
+      run('dep-deployed', 'No health address', [deploy({ state: 'deployed', ...live })]),
+      run('dep-unknown', 'Not known', [deploy({ state: 'unknown', ...answered(200) })]),
+      // An older extension sends no state: its 2xx can come from the version before.
+      run('dep-old', 'Older extension', [deploy(answered(200))]),
+      run('dep-forged', 'Up without live', [deploy({ state: 'up', mergedAt: live.mergedAt, ...answered(200) })]),
+      run('dep-two', 'Two repositories', [
+        deploy({ repo: `api ${hostile}`, from: `dev${hostile}`, to: undefined, mergeRequest: 'javascript:window.pwned=4', state: 'down', ...live, health: { status: 0, time: iso(now - 60_000) } }),
+        deploy({ repo: 'web', open: 'https://deploy:hunter2@web.dev.example.com', state: 'up', ...live, health: { status: 200, time: iso(now - 60_000) } })
+      ]),
+      run('dep-none', 'Never deployed')
+    ]
+  })).status, 200);
+
+  for (const username of ['admin', 'guest']) {
+    const page = await open();
+    await page.signIn(username);
+    const drawer = page.document.getElementById('drawer');
+    const show = async title => {
+      await page.go('Run');
+      const row = [...page.document.querySelectorAll('#main tr')].find(item => item.textContent.includes(title));
+      assert.ok(row, `no row for ${title}`);
+      row.click();
+      await page.until(() => !drawer.hidden && drawer.textContent.includes(title), `the drawer of ${title}`);
+      const term = [...drawer.querySelectorAll('dt')].find(item => item.textContent === 'Bản đã deploy');
+      return term && { term, part: term.nextElementSibling, entries: [...term.nextElementSibling.querySelectorAll('.deploy')] };
+    };
+    const links = entry => [...entry.querySelectorAll('a')].map(link => [link.textContent, link.getAttribute('href'), link.getAttribute('target'), link.getAttribute('rel')]);
+    const sentence = 'Địa chỉ của môi trường build-dev: có cả các thay đổi khác đã merge vào đó.';
+
+    const waiting = await show('Waits for its merge');
+    assert.ok(waiting, `${username} sees what the run deployed`);
+    assert.equal(waiting.term.previousElementSibling.previousElementSibling.textContent, 'Merge request', 'the part is under the merge request');
+    assert.equal(waiting.entries.length, 1);
+    const [first] = waiting.entries;
+    assert.match(first.textContent, /services\/api · dev → build-dev/);
+    assert.deepEqual(links(first), [[address, address, '_blank', 'noopener noreferrer'], ['yêu cầu deploy', request, '_blank', 'noopener noreferrer']]);
+    assert.equal(first.querySelector('.deploy-state').textContent, 'Chờ merge yêu cầu deploy');
+    assert.ok(first.textContent.includes(sentence));
+    assert.equal(first.querySelector('svg'), null, 'no code before the request is merged');
+
+    const before = (await show('Still the version before')).entries[0];
+    assert.equal(before.querySelector('.deploy-state').textContent, 'Đang deploy · pipeline running', 'a 2xx while the pipeline runs is the version before');
+    assert.deepEqual(links(before), [[address, address, '_blank', 'noopener noreferrer'], ['pipeline running', pipeline, '_blank', 'noopener noreferrer']]);
+    assert.equal(before.querySelector('svg'), null);
+
+    const states = {
+      'Pipeline failed': ['Pipeline lỗi · failed', [['Pipeline lỗi', pipeline]]],
+      'Closed request': ['Yêu cầu deploy đã đóng, không merge', [['Yêu cầu deploy', request]]],
+      'No health address': ['Đã deploy · 5 phút trước', []],
+      'Not known': ['Chưa biết bản nào đang chạy trên môi trường', []],
+      'Older extension': ['Chưa biết bản nào đang chạy trên môi trường', []],
+      'Up without live': ['Chưa biết bản nào đang chạy trên môi trường', []]
+    };
+    for (const [title, [words, more]] of Object.entries(states)) {
+      const entry = (await show(title)).entries[0];
+      assert.equal(entry.querySelector('.deploy-state').textContent, words, title);
+      assert.deepEqual(links(entry).map(([text, href]) => [text, href]), [[address, address], ...more], `${title}: the address to open, without a code`);
+      assert.equal(entry.querySelector('svg'), null, title);
+    }
+
+    const merge = (await show('Deployed by its merge')).entries[0];
+    assert.equal(merge.querySelector('.deploy-state').textContent, 'Đang chạy · 200 · 2 phút trước');
+    assert.ok(merge.textContent.includes('Không thấy pipeline: tính từ lúc merge'));
+    assert.ok(merge.querySelector('svg.qr'));
+
+    const up = (await show('Answers')).entries[0];
+    assert.ok(!up.textContent.includes('Không thấy pipeline'));
+    assert.equal(up.querySelector('.deploy-state').textContent, 'Đang chạy · 200 · 2 phút trước');
+    assert.deepEqual(links(up), [[address, address, '_blank', 'noopener noreferrer']]);
+    assert.ok(up.textContent.includes(sentence));
+    const code = up.querySelector('svg.qr');
+    assert.ok(code, 'the code once the version is live and answers 2xx');
+    assert.equal(code.getAttribute('aria-label'), `Mã QR của ${address}`);
+    // The code drawn is the code of the address, module by module, inside the light border of four modules a reader needs.
+    const expected = page.window.QR.matrix(address);
+    assert.equal(code.getAttribute('viewBox'), `0 0 ${expected.size + 8} ${expected.size + 8}`);
+    const drawn = new Array(expected.size ** 2).fill(0);
+    for (const [, x, y, width] of code.querySelector('path').getAttribute('d').matchAll(/M(\d+) (\d+)h(\d+)v1h-\3z/g)) {
+      for (let at = 0; at < Number(width); at++) drawn[(Number(y) - 4) * expected.size + Number(x) - 4 + at] = 1;
+    }
+    assert.deepEqual(drawn, [...expected.modules]);
+
+    const down = (await show('Does not answer')).entries[0];
+    assert.equal(down.querySelector('.deploy-state').textContent, 'Không trả lời · 503 · 2 phút trước');
+    assert.equal(down.querySelector('svg'), null);
+
+    const tooLong = (await show('Too long for a code')).entries[0];
+    assert.equal(tooLong.querySelector('.deploy-state').textContent, 'Đang chạy · 204 · 2 phút trước');
+    assert.deepEqual(links(tooLong).map(([text]) => text), [long], 'an address longer than a code holds gets the link only');
+    assert.equal(tooLong.querySelector('svg'), null);
+
+    const [hostileEntry, web] = (await show('Two repositories')).entries;
+    assert.ok(hostileEntry.textContent.includes(`api ${hostile}`), 'a repository name is text');
+    assert.equal(hostileEntry.querySelector('.deploy-state').textContent, 'Không trả lời · 1 phút trước', 'no answer at all has no status');
+    assert.ok(hostileEntry.textContent.includes('Địa chỉ của môi trường dev'), 'without "to", the environment is "from"');
+    assert.deepEqual(links(web), [], 'the server dropped the address with a password, and a request that is not http is no link');
+    assert.equal(web.querySelector('.deploy-state').textContent, 'Đang chạy · 200 · 1 phút trước');
+    assert.equal(web.querySelector('svg'), null, 'no address, no code');
+    assert.equal(page.document.querySelector('#drawer img, #drawer [onerror], #drawer a[href^="javascript"]'), null);
+    assert.ok(!drawer.textContent.includes('hunter2'));
+
+    assert.equal(await show('Never deployed'), undefined, 'a run without a deploy has no part');
+    assert.equal(page.window.pwned, undefined);
+    assert.deepEqual(page.problems, []);
+  }
 });
