@@ -1531,6 +1531,7 @@ test('the site installs as an app: the manifest, the worker, and the icons are s
 
   // Kubernetes gets every file the site serves, and the server's push module.
   const kustomization = readFileSync(join(__dirname, '..', 'server', 'kustomization.yaml'), 'utf8');
-  for (const name of readdirSync(join(__dirname, '..', 'server', 'public'))) assert.match(kustomization, new RegExp(`- public/${name.replace('.', '\\.')}\\n`), name);
-  assert.match(kustomization, /- push\.cjs\n/);
+  // A checkout on Windows may end the lines with \r\n.
+  for (const name of readdirSync(join(__dirname, '..', 'server', 'public'))) assert.match(kustomization, new RegExp(`- public/${name.replace('.', '\\.')}\\r?\\n`), name);
+  assert.match(kustomization, /- push\.cjs\r?\n/);
 });
