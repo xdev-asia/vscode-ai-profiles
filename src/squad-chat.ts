@@ -5,6 +5,7 @@ import { basename, join } from 'node:path';
 import type { Memento } from 'vscode';
 import { Accounts, type Account } from './accounts';
 import { chat } from './core';
+import type { HolderState } from './git-bash-holder';
 import { isRole, roles, SquadStore, type Role } from './squad';
 import { SquadCustomizations, type Skill } from './squad-customizations';
 import { taskSkillRule, taskSkills } from './default-skills';
@@ -460,6 +461,8 @@ export interface WorkerHost {
    * fault. False when there is nothing to probe (not Windows), when the probe says nothing, and after its own time limit.
    */
   shellStuck?(repo: string, signal: AbortSignal): Promise<boolean>;
+  /** The state of the window's Git Bash holder (git-bash-holder.ts). The check of the setup has a note while it is `stuck`. */
+  gitBashHolder?(): HolderState;
   /** The branch new worktrees start from, such as origin/dev; HEAD when undefined. */
   baseBranch?(repo?: string): string | undefined;
   /** Allowed commands per repository that differ from the workspace default. */
@@ -1082,9 +1085,18 @@ export class SquadChat {
       if (probed && host.shellStuck) entry.probe = running ?? host.shellStuck(probed.repo ?? '.', new AbortController().signal).catch(() => false);
       const [facts, directory] = await Promise.all([repos.length ? host.preflight(repos) : { repos: {} }, this.directory()]);
       const stuck = entry.probe ? await entry.probe : false;
-      return preflight({ tasks, repos: facts.repos, ...(stuck ? { shell: { stuck } } : {}), accountsAvailable: usableAccounts(directory) });
+      return preflight({ tasks, repos: facts.repos, ...(stuck ? { shell: { stuck } } : {}), holder: this.holderState(), accountsAvailable: usableAccounts(directory) });
     } catch {
       return [];
+    }
+  }
+
+  /** What the host says about the Git Bash holder; nothing from a host that cannot say. Reads a state, starts nothing. */
+  private holderState(): HolderState | undefined {
+    try {
+      return this.host?.gitBashHolder?.();
+    } catch {
+      return undefined;
     }
   }
 
@@ -1102,7 +1114,7 @@ export class SquadChat {
     const claude = pool.length ? pool.some(profile => profile.provider === 'claude')
       : [...seats.map(seat => seat.agent), this.agentFor('Tests', directory)].some(agent => agent && workerCli({ kind: agent.kind, accountId: agent.id }) === 'claude');
     const [facts, stuck] = await Promise.all([host.preflight(repositories), claude && host.shellStuck ? host.shellStuck(repositories[0], signal).catch(() => false) : false]);
-    return { repositories, findings: preflight({ workspace: true, tasks, repos: facts.repos, ...(stuck ? { shell: { stuck } } : {}), accountsAvailable: usableAccounts(directory) }) };
+    return { repositories, findings: preflight({ workspace: true, tasks, repos: facts.repos, ...(stuck ? { shell: { stuck } } : {}), holder: this.holderState(), accountsAvailable: usableAccounts(directory) }) };
   }
 
   /** The other window's run when its heartbeat is recent. */

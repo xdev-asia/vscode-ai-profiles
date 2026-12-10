@@ -24,6 +24,7 @@ import { registerSquadTools } from './squad-tools';
 import { squadPage } from './squad-html';
 import { registerXdevParticipant } from './xdev-participant';
 import type { AuditLog } from './audit';
+import type { GitBashHolder } from './git-bash-holder';
 import { memberId, type TeamAction } from './team-board';
 import { poolTermsMessage, poolTermsWarning } from './terms';
 import { detectCommands, gitHost, parseSetupValue, presetChanges, setupField, setupFields, setupPreset, showSetupValue, type DetectedCommands, type GitHost, type PresetChange } from './project-setup';
@@ -408,10 +409,11 @@ function workspaceIdentity(): string | undefined {
 
 export function registerSquad(
   context: vscode.ExtensionContext, accounts: Accounts, profiles: TerminalProfiles, onProfilesChanged: vscode.Event<void>,
-  usage?: Pick<UsageStatus, 'usage'>, audit?: AuditLog
+  usage?: Pick<UsageStatus, 'usage'>, audit?: AuditLog, gitBash?: Pick<GitBashHolder, 'state'>
 ): SquadChat {
   const view = new SquadView(context, accounts, profiles, usage);
   view.audit = audit;
+  view.gitBash = gitBash;
   context.subscriptions.push(
     view,
     vscode.window.registerWebviewViewProvider(viewId, view),
@@ -510,6 +512,8 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
   private view?: vscode.WebviewView;
   private board?: vscode.WebviewPanel;
   audit?: AuditLog;
+  /** The Git Bash holder of this window, whose state the check of the setup reads. */
+  gitBash?: Pick<GitBashHolder, 'state'>;
   private team?: TeamSync;
   private teamConfig = '';
   private teamTimer?: ReturnType<typeof setInterval>;
@@ -583,6 +587,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       verifyCommands: verifyCommandsFor,
       preflight: preflightFacts,
       shellStuck: probeShell,
+      gitBashHolder: () => this.gitBash?.state() ?? 'none',
       services: () => ({ trusted: vscode.workspace.isTrusted, setting: squadSetting<unknown>('services', {}) }),
       check: (cwd, command, signal, extra) => {
         if (!vscode.workspace.isTrusted) return Promise.reject(new Error('Trust this workspace to run checks.'));

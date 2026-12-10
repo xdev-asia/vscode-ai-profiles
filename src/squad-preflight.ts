@@ -1,3 +1,4 @@
+import type { HolderState } from './git-bash-holder';
 import { readService } from './squad-services';
 import { allowedFor, listFor, repositoryLists, verifyPlanFor } from './squad-verify';
 import { readCommands, splitCommand, type DroppedCommand } from './squad-worker';
@@ -8,7 +9,7 @@ import { readCommands, splitCommand, type DroppedCommand } from './squad-worker'
  * says what will go wrong; a `note` says what cannot be done, such as checking a run.
  */
 export type PreflightLevel = 'stop' | 'warn' | 'note';
-export type PreflightCode = 'shell' | 'dropped-command' | 'no-verify' | 'same-account' | 'command-not-allowed' | 'service';
+export type PreflightCode = 'shell' | 'dropped-command' | 'no-verify' | 'same-account' | 'command-not-allowed' | 'service' | 'git-bash-holder';
 
 export interface PreflightFinding {
   level: PreflightLevel;
@@ -55,6 +56,8 @@ export interface PreflightInput {
   repos: Readonly<Record<string, PreflightRepo>>;
   /** Whether the worker's shell could not start, when it was probed. */
   shell?: { stuck: boolean };
+  /** The state of the window's Git Bash holder (git-bash-holder.ts), when the host knows it. Only `stuck` is a finding. */
+  holder?: HolderState;
   /** How many accounts the person can use in all; with one, Review and Implement cannot be on different ones. */
   accountsAvailable?: number;
 }
@@ -64,12 +67,19 @@ export interface PreflightFacts {
   repos: Record<string, PreflightRepo>;
 }
 
+/** What to do about the fault; the same words as in shellStuckMessage (squad-worker.ts). */
+const shellAdvice = 'Close other Git Bash windows and programs that use it, or wait a few minutes';
+
 export const shellFindingText = 'Git Bash could not start on this machine (its shared state is stuck: "add_item … errno 1"), so a worker could run no command. '
-  + 'Close other Git Bash windows and programs that use it, or wait a few minutes, then approve again.';
+  + `${shellAdvice}, then approve again.`;
+
+/** The note while the holder's last start ended with the fault. No probe ran for it, so it refuses nothing. */
+export const holderFindingText = 'The Git Bash process that xDev AI keeps running could not start (its shared state is stuck: "add_item … errno 1"), so commands that need Git Bash may fail. '
+  + `xDev AI tries again by itself. ${shellAdvice}.`;
 
 const names: Record<PreflightCode, string> = {
   shell: 'Shell cannot start', 'dropped-command': 'Dropped command', 'no-verify': 'No checks',
-  'same-account': 'Same account', 'command-not-allowed': 'Command not allowed', service: 'Service'
+  'same-account': 'Same account', 'command-not-allowed': 'Command not allowed', service: 'Service', 'git-bash-holder': 'Git Bash holder'
 };
 
 /** The short plain name of a finding's code. */
@@ -192,6 +202,7 @@ export function preflight(input: PreflightInput): PreflightFinding[] {
   const found: PreflightFinding[] = [];
   const tasks = input.tasks;
   if (input.shell?.stuck) found.push({ level: 'stop', code: 'shell', text: shellFindingText });
+  if (input.holder === 'stuck') found.push({ level: 'note', code: 'git-bash-holder', text: holderFindingText });
   // The repositories the tasks work in; for the workspace, every repository given.
   const used = input.workspace ? Object.keys(input.repos) : [...new Set(tasks.flatMap(task => task.repo ? [task.repo] : []))].filter(repo => Object.hasOwn(input.repos, repo));
   const seen = new Set<string>();
