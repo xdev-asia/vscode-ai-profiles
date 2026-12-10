@@ -24,6 +24,8 @@
 
 - **Squad on Windows: a worker whose shell cannot start no longer works blind.** Git Bash sometimes cannot start for a few minutes (its error names `add_item` and `errno 1`), and every command of a worker then fails. Before a work step starts, xDev AI now checks that Git Bash can start. It tries four times, 15 seconds apart, and then stops the step and says what to do, before the worker spends anything. A step whose commands hit this says how many did not run.
 
+- **Windows: Git Bash keeps starting while xDev AI runs.** Git Bash could stop starting for minutes (`fatal error - add_item … errno 1`), which stopped workers, the status line of Claude Code terminals, and the team sync. The cause is a fault in Git for Windows: a Git Bash program that is ended while it starts leaves the state all of them share broken, and with one of them already running this does not happen. So each trusted window now starts one idle `bash.exe` when xDev AI activates and keeps it while the window is open. It uses no processor time and ends with the window. When it cannot start, xDev AI tries again after 60 seconds, then less often; **xDev AI: Check Setup** and the check of a plan then have a note, and `xdev_overview` returns the state as `gitBash`. The new setting `xdevAi.gitBashHolder` turns it off; it is read from your user settings only, and `xdev_settings_set` writes it there.
+
 ## 0.39.1 - 2026-12-09
 
 ### Changed
