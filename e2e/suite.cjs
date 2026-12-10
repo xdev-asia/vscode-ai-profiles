@@ -558,11 +558,13 @@ exports.run = async () => {
       if (!/E2E_SERVICE_URL/.test(received.system) || received.system.includes(short)) throw new Error(`the worker's instructions: ${received.system.slice(-300)}`);
       const running = await call('xdev_squad_run', { runId: run.id });
       const service = running.services?.[0];
-      if (!service?.started || service.ready !== true || service.stopped) throw new Error(`the run's services: ${JSON.stringify(running.services)}`);
+      // A plan of one task closes its run with the step, and closing the run stops the service.
+      const open = running.status === 'active';
+      if (!service?.started || service.ready !== true || (open && service.stopped)) throw new Error(`the run's services: ${JSON.stringify(running.services)}`);
       if (!existsSync(join(running.repositories[0].worktree, '.service-up'))) throw new Error('the start marker is not in the worktree');
-      if (existsSync(stopped)) throw new Error('the service was stopped before the run ended');
+      if (open && existsSync(stopped)) throw new Error('the service was stopped before the run ended');
 
-      const closed = running.status === 'active' ? (await within(call('xdev_squad_finish_run', { runId: run.id }), 60_000, 'Finishing the run')).run : running;
+      const closed = open ? (await within(call('xdev_squad_finish_run', { runId: run.id }), 60_000, 'Finishing the run')).run : running;
       const lines = () => (existsSync(stopped) ? readFileSync(stopped, 'utf8') : '').split('\n').filter(Boolean);
       await until(() => lines().length >= 1, 10_000, 'The stop marker');
       if (lines().length !== 1) throw new Error(`stop ran ${lines().length} times`);
