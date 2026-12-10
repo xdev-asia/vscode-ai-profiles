@@ -284,6 +284,11 @@ export interface GateOrigin {
 
 /** A yes that nothing else is said about was given in VS Code, at this computer. */
 const inVsCode: GateOrigin = { from: 'vscode' };
+
+/** How a person who said yes on the operations web is named on a gate or a stage, as a teammate on the board is `team: <name>`. */
+export function webBy(name: string): string {
+  return `web: ${name.replace(/\s+/g, ' ').trim().slice(0, 80)}`;
+}
 /** The most gates a run keeps; the oldest go first. */
 const gateLimit = 50;
 /** How long a gate or a stage approval waits for git to name the person. After that it names no one and goes on. */
@@ -852,6 +857,21 @@ export interface SquadDelivery {
   removeMcpServer?(name: string): Promise<void>;
   /** Syncs skills and memory with the sync folder when one is set, and shares enabled skills with the Claude Code accounts. Never pushes. */
   syncSkills?(): Promise<SkillSyncResult>;
+  /** Merging, pushing, and deploying for a yes on the operations web: the plans the buttons confirm, recorded with source web. */
+  web?: SquadWebDelivery;
+}
+
+/** What a yes on the operations web merges, pushes, or deploys with, and what it is shown first. Nothing here opens a dialog. */
+export interface SquadWebDelivery {
+  /** `by` is the name of the person who said yes on the web; the gate on the run names them. */
+  merge(runId: string, by: string): Promise<DeliveryPlan>;
+  push(runId: string, options: { target?: string; title?: string }, by: string): Promise<DeliveryPlan>;
+  /** A string when there is nothing to deploy. */
+  deploy(runId: string, by: string): Promise<DeliveryPlan | string>;
+  /** What the push button proposes: the target branch when the repositories share one, and the title. */
+  pushTarget(runId: string): Promise<{ target?: string; title: string }>;
+  /** The deploy targets (`from → to`) of the repositories this run pushed. */
+  deployTargets(runId: string): { repo: string; from: string; to?: string }[];
 }
 
 export interface SquadMcpServers {

@@ -10,7 +10,7 @@ import {
 import { chat, providers } from './core';
 import { isRole, noteLimit, readTask, roles, SquadStore, type Role } from './squad';
 import { guardDelivery, type DeliveryGuard } from './run-check';
-import { approvalSettings, checksStopped, disposableRun, limitActions, poolModes, runName, settledAt, SquadChat, type DeliveryPlan, type GateOrigin, type RunRecord, type RunTree, type SquadDelivery, type SquadOptions, type SquadStorage, type WorkerHost, type SkillSyncResult, type SquadMcpServers } from './squad-chat';
+import { approvalSettings, checksStopped, disposableRun, limitActions, poolModes, runName, settledAt, SquadChat, webBy, type DeliveryPlan, type GateOrigin, type RunRecord, type RunTree, type SquadDelivery, type SquadOptions, type SquadStorage, type WorkerHost, type SkillSyncResult, type SquadMcpServers } from './squad-chat';
 import { readClaudeQuota } from './account-usage';
 import { highestUse, type UsageStatus } from './usage-status';
 import { allEnvFiles, envFilesFor, loadEnv } from './squad-env';
@@ -78,8 +78,13 @@ function workspaceFolder(): string | undefined {
   return folder?.scheme === 'file' ? folder.fsPath : undefined;
 }
 
-/** Where the yes to a merge, push, or deploy is recorded as given: an MCP client asked for it, or the person at this view. */
-function gateOrigin(source: DeliveryGuard['source']): GateOrigin {
+/**
+ * Where the yes to a merge, push, or deploy is recorded as given: an MCP client asked for it, the person at this view,
+ * or a person on the operations web, whose name is `by`. A yes from the web names that person, not the one git names
+ * on this computer, because a Lead may say yes for another person's machine.
+ */
+function gateOrigin(source: DeliveryGuard['source'], by?: string): GateOrigin {
+  if (source === 'web') return { from: 'web', ...(by ? { by: webBy(by) } : {}) };
   return { from: source === 'mcp' ? 'mcp' : 'vscode' };
 }
 
@@ -2258,15 +2263,39 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       await this.removeMcpGrant(name);
       await this.refresh();
     },
-    syncSkills: () => this.syncSkillsQuietly()
+    syncSkills: () => this.syncSkillsQuietly(),
+    // A yes on the operations web: the same plans as the buttons, without their dialogs; what the dialogs would ask is shown on the web.
+    web: {
+      merge: (runId, by) => this.mergePlan(runId, 'web', by),
+      push: (runId, options, by) => this.pushPlan(runId, options, 'web', by),
+      deploy: (runId, by) => this.deployPlan(runId, 'web', by),
+      pushTarget: runId => this.pushProposal(runId),
+      deployTargets: runId => this.deployTargetsOf(runId)
+    }
   };
+
+  /** What the push button proposes before its dialogs: the target branch when the repositories share one, and the title. */
+  private async pushProposal(id: string): Promise<{ target?: string; title: string }> {
+    const run = this.requireRun(id);
+    const preview = await this.pushTargets(run);
+    return { ...(preview.differ ? {} : { target: preview.plans[0].target }), title: runName(run) };
+  }
+
+  /** The deploy targets of the repositories this run pushed, as the deploy button reads them. */
+  private deployTargetsOf(id: string): { repo: string; from: string; to?: string }[] {
+    const run = this.requireRun(id);
+    return (run.trees ?? []).flatMap(tree => {
+      const target = deployFor(tree.target);
+      return target && tree.pushed ? [{ repo: tree.target, from: target.from, ...(target.to ? { to: target.to } : {}) }] : [];
+    });
+  }
 
   private async mergeRun(id: unknown): Promise<void> {
     await this.confirmDelivery(await this.mergePlan(id, 'user'), 'Open');
   }
 
   /** Merges every committed repository of the run into the branch its checkout is on, locally. */
-  private async mergePlan(id: unknown, source: DeliveryGuard['source']): Promise<DeliveryPlan> {
+  private async mergePlan(id: unknown, source: DeliveryGuard['source'], by?: string): Promise<DeliveryPlan> {
     const run = this.requireRun(id);
     const trees = (run.trees ?? []).filter(tree => tree.commit && !tree.merged);
     if (!trees.length) throw new Error('This run has no committed changes to merge.');
@@ -2287,7 +2316,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
           } catch (error) {
             throw new Error(`${multiple ? `${tree.target}: ` : ''}${error instanceof Error ? error.message : 'Merge failed.'}${merged.length ? ` Already merged: ${merged.join(', ')}.` : ''}`);
           }
-          await this.teamChat.recordMerge(run.id, tree.target, into, gateOrigin(source));
+          await this.teamChat.recordMerge(run.id, tree.target, into, gateOrigin(source, by));
           merged.push(multiple ? tree.target : into);
         }
         return { summary: `Merged ${trees[0].branch}${multiple ? ` in ${merged.join(', ')}` : ` into ${merged[0]}`}. Remove the run when you no longer need its worktree.`, links: [] };
@@ -2335,7 +2364,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     return { mode, plans, mergeRequests, differ: new Set(plans.map(plan => plan.target)).size > 1 };
   }
 
-  private async pushPlan(id: unknown, options: { target?: string; title?: string }, source: DeliveryGuard['source']): Promise<DeliveryPlan> {
+  private async pushPlan(id: unknown, options: { target?: string; title?: string }, source: DeliveryGuard['source'], by?: string): Promise<DeliveryPlan> {
     const run = this.requireRun(id);
     const { mode, plans, mergeRequests, differ } = await this.pushTargets(run);
     const target = options.target?.trim();
@@ -2354,7 +2383,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       apply: async () => {
         for (const plan of plans) {
           const result = await this.worktrees.push(plan.tree, { target: plan.target, title, mode });
-          await this.teamChat.recordPush(run.id, plan.tree.target, result, gateOrigin(source));
+          await this.teamChat.recordPush(run.id, plan.tree.target, result, gateOrigin(source, by));
         }
         const links = this.teamChat.run(run.id)?.trees?.flatMap(tree => tree.pushed?.url ? [tree.pushed.url] : []) ?? [];
         return { summary: `Pushed ${plans[0].tree.branch}.`, links };
@@ -2382,7 +2411,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     await this.confirmDelivery(await this.deployPlan(id, 'user'), 'Open merge request');
   }
 
-  private async deployPlan(id: unknown, source: DeliveryGuard['source']): Promise<DeliveryPlan | string> {
+  private async deployPlan(id: unknown, source: DeliveryGuard['source'], by?: string): Promise<DeliveryPlan | string> {
     const run = this.requireRun(id);
     const items = (run.trees ?? []).flatMap(tree => {
       const target = deployFor(tree.target);
@@ -2425,11 +2454,11 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
               from: plan.target.from, to: plan.target.to, branch: `xdev/deploy/${run.id.slice(0, 8)}`,
               title: `Deploy ${plan.target.from} → ${plan.target.to}: ${runName(run)}`, mode
             });
-            await this.teamChat.recordDeploy(run.id, plan.tree.target, { from: plan.target.from, to: plan.target.to, url: result.url, ...(open ? { open } : {}) }, gateOrigin(source));
+            await this.teamChat.recordDeploy(run.id, plan.tree.target, { from: plan.target.from, to: plan.target.to, url: result.url, ...(open ? { open } : {}) }, gateOrigin(source, by));
             recorded.push(plan.tree.target);
           } else if (!plan.target.to && plan.merged) {
             // Merging into `from` is the deploy; until the run's merge request is merged there is nothing to record.
-            await this.teamChat.recordDeploy(run.id, plan.tree.target, { from: plan.target.from, ...(open ? { open } : {}) }, gateOrigin(source));
+            await this.teamChat.recordDeploy(run.id, plan.tree.target, { from: plan.target.from, ...(open ? { open } : {}) }, gateOrigin(source, by));
             recorded.push(plan.tree.target);
           }
         }

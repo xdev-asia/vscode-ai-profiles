@@ -308,6 +308,93 @@ test('the consent text says what goes and what never goes', () => {
   assert.match(all, /your agents receive those skills and notes as instructions/);
 });
 
+test('the consent text names approvals from the web, what they allow, and what the site then gets', () => {
+  const off = observeConsent({ activity: false, documents: false, library: false });
+  assert.doesNotMatch(off, /approve/i);
+  const on = observeConsent({ activity: false, documents: false, library: false, approvals: true, approvalKinds: ['plan', 'step', 'stage'] });
+  assert.ok(on.includes('People who may approve on that site can then start work on this computer, and, for the kinds you add, merge, push with your git sign-in, and ask for a deploy. So can someone who takes over that site.'));
+  assert.match(on, /plan, step, stage/);
+  assert.match(on, /not its brief/);
+  assert.match(on, /draft of a stage/);
+  assert.match(on, /VS Code or in the Lead session/);
+});
+
+/** A Squad picture with one of each thing a person can say yes to. */
+function approvable(extra = {}) {
+  const trees = [{ target: '.', repo: '/r', path: '/w', base: 'b0', branch: 'xdev/squad/r2', commit: 'c2', files: 3 }];
+  return {
+    kinds: ['plan', 'step', 'stage', 'merge', 'push', 'deploy'],
+    runs: [
+      { id: 'r1', prompt: 'Add /healthz', time: now - 9_000, status: 'active', steps: [
+        { role: 'Implement', status: 'done', brief: 'secret brief one' }, { role: 'Review', status: 'pending', brief: 'Review the change. Read secret brief two', model: 'sonnet', accountId: 'a2' }
+      ] },
+      { id: 'r2', prompt: 'Ship the probe', time: now - 9_000, finished: now - 1000, status: 'done', steps: [{ role: 'Implement', status: 'done', tests: '' }], trees },
+      { id: 'r3', prompt: 'Pushed', time: now - 9_000, finished: now - 1000, status: 'done', steps: [{ role: 'Implement', status: 'done', tests: '' }],
+        trees: [{ ...trees[0], branch: 'xdev/squad/r3', merged: now - 500, pushed: { remote: 'origin', target: 'main', mergeRequest: true, time: now - 400 } }] }
+    ],
+    busyRuns: [], currentStep: run => run.steps.findIndex(step => step.status !== 'done' && step.status !== 'skipped'),
+    workflow: { id: 'w1', brief: 'Readiness', approved: ['REQ-1: health'], version: 2, draft: 'Design: add a probe. token=abc123' },
+    plan: { id: 'p1', jobs: [
+      { role: 'Implement', brief: 'Add the health endpoint. Then secret brief three with token=abc123', repo: '.', model: 'opus', accountId: 'a1', profile: 'Max' },
+      { role: 'Review', brief: 'Review the change\nsecret brief four', model: 'sonnet', accountId: 'a2' }
+    ], preflight: [{ level: 'warn', code: 'no-verify', text: 'No verify command ran in api.' }] },
+    approver: 'human', pushes: { r2: { target: 'main', title: 'Ship the probe' } }, deploys: { r3: [{ repo: '.', from: 'main', to: 'production' }] },
+    ...extra
+  };
+}
+
+test('offers name what a person may say yes to on the web, sealed by what the yes depends on, and never carry a brief', () => {
+  const { observeOffers, offerSubject } = require('../dist/observe.js');
+  const offers = observeOffers(approvable());
+  assert.deepEqual(offers.map(offer => [offer.kind, offerSubject(offer)]), [['plan', 'p1'], ['stage', 'w1'], ['step', 'r1'], ['merge', 'r2'], ['push', 'r2'], ['deploy', 'r3']]);
+  for (const offer of offers) {
+    assert.match(offer.id, /^[0-9a-f]{16}$/);
+    assert.match(offer.seal, /^[0-9a-f]{64}$/);
+  }
+  const [plan, stage, step, merge, push, deploy] = offers;
+  assert.deepEqual(plan.shown.tasks, [{ role: 'Implement', title: 'Add the health endpoint', repo: '.', model: 'opus' }, { role: 'Review', title: 'Review the change', model: 'sonnet' }]);
+  assert.deepEqual(plan.shown.findings, [{ level: 'warn', text: 'No verify command ran in api.' }]);
+  assert.equal(plan.shown.approver, 'human');
+  assert.deepEqual(stage.shown.stage, { name: 'Design', index: 1, draft: 'Design: add a probe. token=***' });
+  assert.deepEqual(step.shown.step, { role: 'Review', title: 'Review the change', index: 1, count: 2, model: 'sonnet' });
+  assert.equal(merge.check.state, 'unchecked', 'a run that nothing checked says so');
+  assert.deepEqual(merge.shown.trees, [{ repo: '.', branch: 'xdev/squad/r2', files: 3 }]);
+  assert.equal(push.shown.target, 'main');
+  assert.equal(push.shown.title, 'Ship the probe');
+  assert.deepEqual(deploy.shown.deploys, [{ repo: '.', from: 'main', to: 'production' }]);
+  const text = JSON.stringify(offers);
+  for (const secret of ['secret brief', 'abc123']) assert.ok(!text.includes(secret), secret);
+
+  // The same state is the same offer; what the yes depends on changes its seal, and so its id.
+  assert.deepEqual(observeOffers(approvable()), offers);
+  const replaced = approvable();
+  replaced.plan.jobs[1].brief = 'Review the change\nand the tests';
+  const again = observeOffers(replaced)[0];
+  assert.notEqual(again.seal, plan.seal);
+  assert.notEqual(again.id, plan.id);
+  const edited = approvable({ workflow: { ...approvable().workflow, draft: 'Design: another probe.' } });
+  assert.notEqual(observeOffers(edited)[1].seal, stage.seal);
+
+  // Only the kinds this computer allows; a working run waits for no one; a run that is pushed is not offered for a push.
+  assert.deepEqual(observeOffers(approvable({ kinds: ['plan'] })).map(offer => offer.kind), ['plan']);
+  assert.deepEqual(observeOffers(approvable({ kinds: [] })), []);
+  assert.ok(!observeOffers(approvable({ busyRuns: ['r1'] })).some(offer => offer.kind === 'step'));
+  assert.ok(!observeOffers(approvable({ pushes: {} })).some(offer => offer.kind === 'push'), 'no push without the target the Squad view proposes');
+  assert.ok(!observeOffers(approvable()).some(offer => offer.kind === 'push' && offer.run === 'r3'));
+});
+
+test('the payload carries offers and the answers to decisions only when there are some', () => {
+  const { observeOffers } = require('../dist/observe.js');
+  const offers = observeOffers(approvable());
+  const decided = [{ id: 'd'.repeat(16), ok: false, message: 'The chat is busy.' }];
+  const payload = observePayload(source({ offers, decided }));
+  assert.deepEqual(payload.offers, offers);
+  assert.deepEqual(payload.decided, decided);
+  const plain = observePayload(source());
+  assert.equal(plain.offers, undefined);
+  assert.equal(plain.decided, undefined);
+});
+
 test('one item syncs by what changed since both sides agreed', () => {
   assert.equal(syncAction('a', 'a', undefined), 'same');
   assert.equal(syncAction(undefined, undefined, 'a'), 'same');

@@ -1300,3 +1300,237 @@ test('the page gets its QR encoder from the server, under the same rule for scri
   assert.ok(html.indexOf('<script src="/qr.js"></script>') > 0 && html.indexOf('<script src="/qr.js"></script>') < html.indexOf('<script src="/app.js"></script>'), 'the page loads the encoder before the script that uses it');
   assert.match(readFileSync(join(__dirname, '..', 'server', 'kustomization.yaml'), 'utf8'), /^\s+- public\/qr\.js$/m, 'and the Kubernetes deploy carries the file');
 });
+
+/** What a machine with approvals on offers: one of each kind, each with an id of 16 and a seal of 64 hex digits. */
+function offerOf(digit, kind, extra = {}) {
+  const subject = kind === 'plan' ? { plan: 'plan-1', shown: { tasks: [{ role: 'Implement', title: 'Add <b>the</b> endpoint', repo: '.', model: 'opus' }], approver: 'human' } }
+    : kind === 'stage' ? { workflow: 'wf-1', shown: { stage: { name: 'Design', index: 1, draft: '# Design <script>x</script>' } } }
+      : kind === 'step' ? { run: 'run-1', shown: { step: { role: 'Review', title: 'Review it', index: 1, count: 2 } } }
+        : kind === 'deploy' ? { run: 'run-1', shown: { deploys: [{ repo: '.', from: 'main', to: 'production' }] } }
+          : { run: 'run-1', shown: { trees: [{ repo: '.', branch: 'xdev/squad/run-1', files: 2 }], ...(kind === 'push' ? { target: 'main', title: 'Add /healthz' } : {}) } };
+  return { id: digit.repeat(16), kind, title: 'Add /healthz', seal: digit.repeat(64), ...subject, ...extra };
+}
+const offered = () => [
+  offerOf('1', 'plan'), offerOf('2', 'step'), offerOf('3', 'stage'),
+  offerOf('4', 'merge', { check: { state: 'unchecked', reasons: ['No verify command ran on this run.'] } }),
+  offerOf('5', 'push', { check: { state: 'passed', reasons: [] } }), offerOf('6', 'deploy')
+];
+
+test('an offer is read strictly: a wrong id, seal, kind, or subject leaves it out, and the payload still stands', () => {
+  const now = Date.parse('2026-12-09T08:00:00Z');
+  const read = offers => readPayload({ ...picture(now, projectA), offers }, now).offers;
+  assert.deepEqual(read(undefined), [], 'a machine from before approvals offers nothing');
+  assert.deepEqual(read('everything'), []);
+  const good = read(offered());
+  assert.deepEqual(good.map(offer => offer.kind), ['plan', 'step', 'stage', 'merge', 'push', 'deploy']);
+  assert.equal(good[3].unchecked, true, 'a merge of a run that is not checked needs the person to go ahead');
+  assert.equal(good[4].unchecked, false);
+  assert.equal(good[2].shown.stage.draft, '# Design <script>x</script>', 'a draft is kept as text');
+  const bad = [
+    { ...offerOf('1', 'plan'), id: 'G'.repeat(16) }, { ...offerOf('1', 'plan'), id: ['1'.repeat(16)] }, { ...offerOf('1', 'plan'), seal: 'short' },
+    { ...offerOf('1', 'plan'), kind: 'delete' }, { ...offerOf('1', 'plan'), kind: 'Plan' }, { ...offerOf('1', 'plan'), plan: undefined },
+    { ...offerOf('2', 'step'), run: ['run-1'] }, { ...offerOf('3', 'stage'), workflow: 7 }, null, 'offer', 7
+  ];
+  assert.deepEqual(read(bad), []);
+  const huge = read([{ ...offerOf('1', 'plan'), title: 'x'.repeat(5000), shown: { tasks: Array.from({ length: 500 }, () => ({ role: 'Implement', title: 't'.repeat(900), brief: 'never kept' })), findings: 'x' } }]);
+  assert.ok(huge[0].title.length <= 200 && huge[0].shown.tasks.length <= 20 && huge[0].shown.tasks.every(task => task.title.length <= 200));
+  assert.ok(!JSON.stringify(huge).includes('never kept'));
+  const decided = readPayload({ ...picture(now, projectA), decided: [{ id: 'a'.repeat(16), ok: true, message: 'm'.repeat(900) }, { id: 'nope', ok: true }, { id: ['a'.repeat(16)] }] }, now).decided;
+  assert.deepEqual(decided.map(item => [item.id, item.ok, item.message.length <= 200]), [['a'.repeat(16), true, true]]);
+});
+
+test('a person who may decide says yes once on the web, and the machine that offered it fetches the decision and answers', async t => {
+  const site = await withAdmin(t), { clock, admin, addUser, addMachine } = site;
+  const linh = await addUser('linh', 'Member'), khoa = await addUser('khoa', 'Member'), lead = await addUser('lan', 'Lead'), guest = await addUser('guest', 'Viewer');
+  const mine = await addMachine('linh'), theirs = await addMachine('khoa');
+  const offers = offered();
+  assert.equal((await mine.send('/api/ingest', picture(clock.now, projectA, { offers }))).status, 200);
+  assert.equal((await theirs.send('/api/ingest', picture(clock.now, projectA))).status, 200);
+
+  const kinds = async page => ((await page('/api/state')).data.offers ?? []).map(item => item.kind);
+  assert.deepEqual(await kinds(linh), ['plan', 'step', 'stage', 'merge', 'push', 'deploy'], 'the owner of the machine may press every kind');
+  assert.deepEqual(await kinds(lead), ['plan', 'step', 'stage'], 'a lead presses plan, step, and stage for any machine of the workspace');
+  assert.deepEqual(await kinds(admin), ['plan', 'step', 'stage']);
+  assert.deepEqual(await kinds(khoa), [], 'a member sees the buttons of their own machines only');
+  assert.deepEqual(await kinds(guest), [], 'a viewer sees none');
+  const shown = (await linh('/api/state')).data.offers[0];
+  assert.deepEqual([shown.machine, shown.m, shown.p, shown.key], ['linh-pc', 'linh', projectA, `${projectA}/linh/plan-1`]);
+
+  const decide = (page, index, body = {}) => page('/api/decide', { offer: offers[index].id, seal: offers[index].seal, ...body });
+  assert.equal((await decide(guest, 0)).status, 403);
+  assert.equal((await decide(khoa, 0)).status, 403);
+  assert.equal((await decide(lead, 3, { unchecked: true })).status, 403, 'a merge uses the owner\'s git sign-in and stays with the owner');
+  for (const index of [4, 5]) assert.equal((await decide(lead, index)).status, 403);
+  // As every change: the page's own header and the same origin.
+  assert.equal((await linh('/api/decide', { offer: offers[0].id, seal: offers[0].seal }, 'POST', { 'X-Requested-With': 'other' })).status, 403);
+  assert.equal((await linh('/api/decide', { offer: offers[0].id, seal: offers[0].seal }, 'POST', { Origin: 'https://evil.example' })).status, 403);
+  assert.equal((await site.browser()('/api/decide', { offer: offers[0].id, seal: offers[0].seal })).status, 401, 'a session is needed');
+  for (const body of [{ offer: 'x', seal: offers[0].seal }, { offer: [offers[0].id], seal: offers[0].seal }, { offer: offers[0].id, seal: [offers[0].seal] }, {}]) {
+    assert.equal((await linh('/api/decide', body)).status, 400, JSON.stringify(body));
+  }
+  assert.equal((await linh('/api/decide', { offer: 'f'.repeat(16), seal: 'f'.repeat(64) })).status, 404, 'an offer the machine never made');
+  assert.equal((await linh('/api/decide', { offer: offers[0].id, seal: 'f'.repeat(64) })).status, 409, 'a seal that is not the one the machine sent');
+
+  // The first yes wins.
+  const yes = await decide(lead, 0);
+  assert.equal(yes.status, 200);
+  assert.match(yes.data.decision.id, /^[0-9a-f]{16}$/);
+  assert.equal((await decide(linh, 0)).status, 409);
+
+  // The machine that offered it fetches it, with its age by the server's clock; another machine gets nothing.
+  clock.now += 2000;
+  const asked = await mine.send(`/api/machine/decisions?project=${projectA}`);
+  assert.equal(asked.status, 200);
+  assert.equal(asked.data.next, 3, 'a machine asks every three seconds');
+  assert.deepEqual(asked.data.decisions, [{ id: yes.data.decision.id, offer: offers[0].id, kind: 'plan', seal: offers[0].seal, unchecked: false, by: 'LAN', user: 'lan', age: 2000 }]);
+  assert.deepEqual((await theirs.send(`/api/machine/decisions?project=${projectA}`)).data.decisions, []);
+  assert.equal((await mine.send('/api/machine/decisions?project=nope')).status, 400);
+  assert.equal((await mine.send('/api/machine/decisions')).status, 400);
+
+  // The machine answers with its next picture; the plan no longer waits, so its offer is gone.
+  assert.equal((await mine.send('/api/ingest', picture(clock.now, projectA, { offers: offers.slice(1), decided: [{ id: yes.data.decision.id, ok: true, message: 'Plan approved.' }] }))).status, 200);
+  const record = (await lead('/api/state')).data.decisions;
+  assert.deepEqual(record.map(item => [item.kind, item.by, item.byName, item.state, item.result.message, item.machine, item.title]), [['plan', 'lan', 'LAN', 'done', 'Plan approved.', 'linh-pc', 'Add /healthz']]);
+  assert.match(record[0].from, /127\.0\.0\.1/, 'a lead and an admin see from which address');
+  assert.deepEqual(await kinds(lead), ['step', 'stage']);
+  assert.equal((await decide(linh, 0)).status, 409, 'an offer that is no longer the newest one is refused');
+  assert.deepEqual((await mine.send(`/api/machine/decisions?project=${projectA}`)).data.decisions, [], 'a decision is answered once');
+  // A member sees the decisions on their own machines, without the address; a viewer sees none.
+  const own = (await linh('/api/state')).data.decisions;
+  assert.deepEqual([own.length, own[0].from], [1, undefined]);
+  assert.deepEqual((await guest('/api/state')).data.decisions, []);
+  assert.deepEqual((await khoa('/api/state')).data.decisions, []);
+
+  // A machine that a revoked token belonged to offers nothing any more.
+  assert.equal((await admin(`/api/admin/machines/${mine.id}`, undefined, 'DELETE')).status, 200);
+  assert.deepEqual(await kinds(linh), []);
+  assert.equal((await decide(linh, 1)).status, 404);
+});
+
+test('merge, push, and deploy need a password typed in the last ten minutes, and a run that is not checked needs a yes to go ahead', async t => {
+  const { clock, addUser, addMachine } = await withAdmin(t);
+  const linh = await addUser('linh', 'Member'), pc = await addMachine('linh');
+  const offers = offered();
+  await pc.send('/api/ingest', picture(clock.now, projectA, { offers }));
+  const decide = (index, body = {}) => linh('/api/decide', { offer: offers[index].id, seal: offers[index].seal, ...body });
+
+  // Ten minutes after signing in, a merge asks for the password again; a step does not.
+  clock.now += 11 * 60_000;
+  await pc.send('/api/ingest', picture(clock.now, projectA, { offers }));
+  for (const index of [3, 4, 5]) {
+    const asked = await decide(index, { unchecked: true });
+    assert.equal(asked.status, 401, offers[index].kind);
+    assert.equal(asked.data.again, true, 'the page asks for the password; the session stays');
+  }
+  assert.equal((await linh('/api/state')).status, 200, 'still signed in');
+  assert.equal((await decide(3, { unchecked: true, password: 'not the password' })).status, 401);
+  assert.equal((await decide(3, { unchecked: true, password: ['x'] })).status, 401);
+
+  // With the password, a run that is not checked still needs the person to say they go ahead.
+  assert.equal((await decide(3, { password })).status, 400);
+  const merged = await decide(3, { unchecked: true });
+  assert.equal(merged.status, 200, 'the password was typed a moment ago');
+  assert.equal((await decide(4)).status, 200, 'a checked run needs no more');
+  assert.equal((await decide(1)).status, 200);
+  const record = (await linh('/api/state')).data.decisions;
+  assert.deepEqual(record.map(item => [item.kind, item.unchecked]), [['step', false], ['push', false], ['merge', true]]);
+  const asked = (await pc.send(`/api/machine/decisions?project=${projectA}`)).data.decisions;
+  assert.deepEqual(asked.map(item => [item.kind, item.unchecked]), [['merge', true], ['push', false], ['step', false]]);
+
+  // Five wrong passwords lock it for a quarter of an hour, as at sign-in.
+  clock.now += 11 * 60_000;
+  await pc.send('/api/ingest', picture(clock.now, projectA, { offers: offers.map(offer => ({ ...offer, id: offer.id.replace(/./, 'a'), seal: offer.seal.replace(/./, 'a') })) }));
+  const fresh = (await linh('/api/state')).data.offers.find(offer => offer.kind === 'deploy');
+  for (let attempt = 0; attempt < 5; attempt++) assert.equal((await linh('/api/decide', { offer: fresh.id, seal: fresh.seal, password: 'wrong wrong' })).status, 401);
+  assert.equal((await linh('/api/decide', { offer: fresh.id, seal: fresh.seal, password })).status, 429);
+});
+
+test('a decision waits ten minutes; the record of decisions is kept with the audit and survives a restart', async t => {
+  const site = await withAdmin(t), { clock, addUser, addMachine } = site;
+  const linh = await addUser('linh', 'Member'), pc = await addMachine('linh');
+  const offers = offered();
+  await pc.send('/api/ingest', picture(clock.now, projectA, { offers }));
+  const yes = await linh('/api/decide', { offer: offers[1].id, seal: offers[1].seal });
+  assert.equal(yes.status, 200);
+  clock.now += 10 * 60_000 + 1000;
+  assert.deepEqual((await pc.send(`/api/machine/decisions?project=${projectA}`)).data.decisions, [], 'a yes does not fire the next morning');
+  assert.equal((await linh('/api/state')).data.decisions[0].state, 'expired');
+  // An answer that comes anyway is kept: the machine knows what it did.
+  await pc.send('/api/ingest', picture(clock.now, projectA, { offers, decided: [{ id: yes.data.decision.id, ok: false, message: 'Older than ten minutes.' }] }));
+  assert.equal((await linh('/api/state')).data.decisions[0].state, 'refused');
+  // A decision that expired does not hold the offer: the person may say yes again.
+  assert.equal((await linh('/api/decide', { offer: offers[1].id, seal: offers[1].seal })).status, 200);
+  await site.stop();
+  const again = await withAdmin2(t, site.dataDir);
+  assert.deepEqual((await again('/api/state')).data.decisions.map(item => [item.kind, item.state]), [['step', 'waiting'], ['step', 'refused']]);
+  await again.site.stop();
+});
+
+test('a user of another workspace sees no offer and cannot decide one', async t => {
+  const site = await withAdmin(t), { admin, clock } = site;
+  const second = (await admin('/api/admin/workspaces', { name: 'Team B' })).data.workspace.id;
+  assert.equal((await admin(`/api/admin/users?w=${second}`, { username: 'bao', name: 'Bảo', role: 'Admin', password })).status, 200);
+  const bao = site.browser();
+  await bao('/api/login', { username: 'bao', password });
+  const pc = await site.addMachine('admin');
+  const offers = offered();
+  await pc.send('/api/ingest', picture(clock.now, projectA, { offers }));
+  assert.equal((await admin('/api/state')).data.offers.length, 6, 'the owner of the machine');
+  assert.deepEqual((await bao('/api/state')).data.offers, []);
+  assert.equal((await bao('/api/decide', { offer: offers[0].id, seal: offers[0].seal })).status, 404);
+  assert.deepEqual((await admin(`/api/state?w=${second}`)).data.offers, [], 'even an owner of the server decides in the workspace it has open');
+  assert.equal((await admin(`/api/decide?w=${second}`, { offer: offers[0].id, seal: offers[0].seal })).status, 404);
+});
+
+test('a machine is told to ask every five seconds when more than fifty machines send', async t => {
+  const { clock, addMachine } = await withAdmin(t);
+  const pcs = [];
+  for (let index = 0; index < 51; index++) pcs.push(await addMachine('admin', `PC-${index}`));
+  for (const pc of pcs.slice(0, 50)) await pc.send('/api/ingest', picture(clock.now, projectA));
+  assert.equal((await pcs[0].send(`/api/machine/decisions?project=${projectA}`)).data.next, 3);
+  await pcs[50].send('/api/ingest', picture(clock.now, projectA));
+  assert.equal((await pcs[0].send(`/api/machine/decisions?project=${projectA}`)).data.next, 5);
+});
+
+test('the site installs as an app: the manifest, the worker, and the icons are served with their types, and the policy lets only those in', async t => {
+  const { base } = await serve(t);
+  const policy = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+  const sizes = { '/icon-192.png': 192, '/icon-512.png': 512, '/icon-maskable-512.png': 512, '/apple-touch-icon.png': 180 };
+  for (const [path, type] of [
+    ['/', 'text/html; charset=utf-8'], ['/manifest.webmanifest', 'application/manifest+json'], ['/sw.js', 'text/javascript; charset=utf-8'], ['/offline.html', 'text/html; charset=utf-8'],
+    ['/icon-192.png', 'image/png'], ['/icon-512.png', 'image/png'], ['/icon-maskable-512.png', 'image/png'], ['/apple-touch-icon.png', 'image/png']
+  ]) {
+    const response = await fetch(base + path);
+    assert.equal(response.status, 200, path);
+    assert.equal(response.headers.get('content-type'), type, path);
+    assert.equal(response.headers.get('cache-control'), 'no-cache', path);
+    assert.equal(response.headers.get('content-security-policy'), policy, path);
+    const body = Buffer.from(await response.arrayBuffer());
+    if (sizes[path]) {
+      assert.equal(body.subarray(1, 4).toString(), 'PNG', path);
+      assert.deepEqual([body.readUInt32BE(16), body.readUInt32BE(20)], [sizes[path], sizes[path]], path);
+    }
+  }
+  const manifest = await (await fetch(`${base}/manifest.webmanifest`)).json();
+  assert.equal(manifest.name, 'xDev AI');
+  assert.equal(manifest.short_name, 'xDev AI');
+  assert.equal(manifest.start_url, '/');
+  assert.equal(manifest.scope, '/');
+  assert.equal(manifest.display, 'standalone');
+  assert.equal(manifest.background_color, '#03103a');
+  assert.equal(manifest.theme_color, '#03103a');
+  assert.deepEqual(manifest.icons.map(icon => [icon.src, icon.purpose ?? 'any']), [['/icon.svg', 'any'], ['/icon-192.png', 'any'], ['/icon-512.png', 'any'], ['/icon-maskable-512.png', 'maskable']]);
+  const index = await (await fetch(`${base}/`)).text();
+  for (const tag of ['<link rel="manifest" href="/manifest.webmanifest">', '<meta name="theme-color" content="#03103a">', '<meta name="apple-mobile-web-app-capable" content="yes">', '<link rel="apple-touch-icon" href="/apple-touch-icon.png">']) {
+    assert.ok(index.includes(tag), tag);
+  }
+  // The worker keeps one page and asks the server for nothing but what waits.
+  const worker = await (await fetch(`${base}/sw.js`)).text();
+  assert.doesNotMatch(worker, /\.put\(/);
+  assert.match(worker, /cache\.add\(OFFLINE\)/);
+
+  // Kubernetes gets every file the site serves, and the server's push module.
+  const kustomization = readFileSync(join(__dirname, '..', 'server', 'kustomization.yaml'), 'utf8');
+  for (const name of readdirSync(join(__dirname, '..', 'server', 'public'))) assert.match(kustomization, new RegExp(`- public/${name.replace('.', '\\.')}\\n`), name);
+  assert.match(kustomization, /- push\.cjs\n/);
+});

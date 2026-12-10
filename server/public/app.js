@@ -1,6 +1,7 @@
 'use strict';
-/* The operations web of xDev AI. It only shows: every figure comes from /api/state, which the server cuts to what the
-   signed-in user may see. Text from machines is always set as text, never as HTML. */
+/* The operations web of xDev AI. Every figure comes from /api/state, which the server cuts to what the signed-in user
+   may see. The page says yes only to what a machine offers; that machine checks the yes and carries it out.
+   Text from machines is always set as text, never as HTML. */
 
 /* ---------- DOM ---------- */
 const NS = 'http://www.w3.org/2000/svg';
@@ -35,8 +36,9 @@ async function api(path, body, method) {
   const text = await response.text();
   let data = {};
   try { data = JSON.parse(text); } catch { /* Not JSON: the status says what happened. */ }
-  if (response.status === 401 && user) { signedOut(); throw new Unauthorized(data.error || 'Hãy đăng nhập lại.'); }
-  if (!response.ok) throw new Error(data.error || `Máy chủ trả lời ${response.status}.`);
+  // Máy chủ chỉ hỏi lại mật khẩu (again) thì phiên vẫn còn: không đăng xuất.
+  if (response.status === 401 && user && data.again !== true) { signedOut(); throw new Unauthorized(data.error || 'Hãy đăng nhập lại.'); }
+  if (!response.ok) throw Object.assign(new Error(data.error || `Máy chủ trả lời ${response.status}.`), { again: data.again === true });
   return { data, text };
 }
 
@@ -317,11 +319,12 @@ const VIEWS = {
         tile('Token', compact(now.tokens), now.tokens, before.tokens, false, series('tokens')),
         tile('Lead time trung bình', now.runs ? (now.lead / now.runs).toFixed(1) + ' giờ' : 'Chưa có', now.runs ? now.lead / now.runs : 0, before.runs ? before.lead / before.runs : 0, false),
         tile('Bước đạt lần đầu', now.done ? Math.round(now.first / now.done * 100) + '%' : 'Chưa có', now.done ? now.first / now.done : 0, before.done ? before.first / before.done : 0, true)),
+      offerCard(),
       card('c5', `Cần người xử lý · ${todo.length}`, el('span', { class: 'sub', text: 'Gấp nhất ở trên' }),
         todo.length ? el('div', { class: 'rows' }, (todoAll ? todo : todo.slice(0, 6)).map(item => el(item.open ? 'button' : 'div', { class: `row todorow ${item.kind[0]}`, type: item.open && 'button', onclick: item.open },
           icon(...item.kind), el('span', {}, item.text, el('span', { class: 's', text: `Máy của ${item.where}` })), el('span', { class: 'when sub', text: ago(item.when) })))) : nothing('Không có gì đang chờ.'),
         todo.length > 6 && el('button', { class: 'btn', type: 'button', style: 'align-self:start', 'aria-expanded': String(todoAll), text: todoAll ? 'Thu gọn' : `Xem cả ${todo.length} việc`, onclick: () => { todoAll = !todoAll; render(); } }),
-        el('p', { class: 'sub', style: 'font-size:12px', text: 'Trả lời và duyệt ở VS Code hoặc qua MCP. Web chỉ hiển thị.' })),
+        el('p', { class: 'sub', style: 'font-size:12px', text: 'Trả lời câu hỏi ở VS Code hoặc qua MCP. Duyệt ở đây được khi máy của chủ run bật “Approve on the web”.' })),
       card('c7', `Run đang mở · ${active.length}`, el('button', { class: 'btn', type: 'button', text: 'Giám sát', onclick: () => go('monitor') }), runCards(active)),
       costCard('c7'),
       card('c5', 'Chi phí đi đâu', el('span', { class: 'sub', text: 'role · model · effort' }), rank(top.rows, top.unit),
@@ -513,12 +516,12 @@ const VIEWS = {
     ];
   }],
   audit: ['Audit', () => {
-    const all = S.audit.filter(entry => (F.member === 'all' || F.member === entry.m) && mins(entry.t) <= F.range * 1440), filters = [['all', 'Tất cả'], ['mcp', 'MCP'], ['user', 'Người dùng'], ['team', 'Nhóm'], ['failed', 'Thất bại']];
+    const all = S.audit.filter(entry => (F.member === 'all' || F.member === entry.m) && mins(entry.t) <= F.range * 1440), filters = [['all', 'Tất cả'], ['mcp', 'MCP'], ['user', 'Người dùng'], ['team', 'Nhóm'], ['web', 'Web'], ['failed', 'Thất bại']];
     const list = all.filter(entry => auditFilter === 'all' || (auditFilter === 'failed' ? !entry.ok : entry.source === auditFilter));
     return [card('', `Audit trong ${F.range} ngày`, el('span', { class: 'seg' }, filters.map(([key, label]) => el('button', { type: 'button', 'aria-pressed': String(auditFilter === key), text: label, onclick: () => { auditFilter = key; render(); } }))),
       table([['Lúc'], ['Nguồn'], ['Hành động'], ['Ai'], ['Máy'], ['Kết quả']], list.slice(0, 400).map(entry => ({ cells: [ago(mins(entry.t)), el('span', { class: 'tag', text: entry.source }), el('code', { text: entry.action }), nameOf(entry.m), entry.machine,
         el('span', { class: 'st' }, icon(entry.ok ? 'good' : 'crit', entry.ok ? '✓' : '✕'), entry.ok ? 'Thành công' : entry.error || 'Thất bại')] }))),
-      el('p', { class: 'sub', style: 'font-size:12px', text: 'Audit ghi theo máy, không theo dự án, nên bộ lọc dự án không áp dụng ở đây.' }))];
+      el('p', { class: 'sub', style: 'font-size:12px', text: 'Audit ghi theo máy, không theo dự án, nên bộ lọc dự án không áp dụng ở đây.' })), decisionCard()];
   }],
   admin: ['Quản trị', () => {
     if (!ADMIN) return [card('', 'Quản trị', null, nothing('Đang tải…'))];
@@ -539,7 +542,8 @@ const VIEWS = {
         ADMIN.users.map(item => ({ cells: [two(item.username, item.name), item.disabled ? el('span', { class: 'st' }, icon('idle', '■'), `${roleOf(item)} · đã khoá`) : roleOf(item), seen(item), item.lastLogin ? ago(mins(item.lastLogin)) : 'Chưa từng',
           el('span', { class: 'acts' }, button('Sửa', () => userForm(item)), item.username !== user.username && button('Xoá', () => removeUser(item), 'danger'))] })))),
       card('c5', 'Vai trò', null, table([['Vai trò'], ['Được làm gì']], [['Admin', 'Mọi dự án, người dùng, máy của workspace'], ['Lead', 'Mọi số liệu của các dự án được giao; quản lý thư viện dùng chung'], ['Member', 'Dự án máy mình gửi và dự án được giao'], ['Viewer', 'Tổng quan và chi phí; không mở log, tài liệu']].map(cells => ({ cells }))),
-        el('p', { class: 'note', text: 'Vai trò tính theo từng workspace: một người có thể là Lead ở workspace này và Viewer ở workspace khác. Chủ máy chủ là Admin ở mọi workspace. Không vai trò nào duyệt, merge hay deploy được từ web.' })),
+        el('p', { class: 'note', text: 'Vai trò tính theo từng workspace: một người có thể là Lead ở workspace này và Viewer ở workspace khác. Chủ máy chủ là Admin ở mọi workspace.' }),
+        el('p', { class: 'note', text: 'Duyệt trên web, chỉ với máy đã bật “Approve on the web”: chủ máy duyệt mọi loại máy đó cho phép; Lead và Admin duyệt plan, bước và giai đoạn trên mọi máy của workspace. Merge, push và deploy dùng tài khoản git của chủ máy nên chỉ chủ máy duyệt. Viewer không duyệt.' })),
       card('', `Máy gửi dữ liệu vào ${space.name}`, el('button', { class: 'btn', type: 'button', text: 'Cấp token cho máy', onclick: () => machineForm() }), table([['Máy'], ['Chủ máy'], ['xDev AI'], ['Dự án gần nhất'], ['Lần gửi cuối', true], ['Trạng thái'], ['', true]],
         ADMIN.machines.map(machine => ({ cells: [el('code', { text: machine.label }), names.get(machine.owner) ?? machine.owner, machine.version || '–', machine.project ? projects.get(machine.project) ?? machine.project : '–', machine.last ? ago(mins(machine.last)) : 'Chưa từng',
           !machine.last ? el('span', { class: 'st' }, icon('idle', '·'), 'Chưa gửi') : mins(machine.last) > 1440 ? el('span', { class: 'st' }, icon('idle', '·'), 'Im lặng') : el('span', { class: 'st' }, icon('good', '✓'), 'Bình thường'),
@@ -549,6 +553,99 @@ const VIEWS = {
     ];
   }]
 };
+
+/* ---------- Duyệt trên web ---------- */
+/* Máy bật “Approve on the web” gửi những việc đang chờ người. Trang chỉ nhận lời cho đúng việc máy đã gửi; máy kiểm lại rồi mới làm. */
+const OFFER_WORDS = { plan: ['Duyệt', 'Duyệt plan'], step: ['Chạy bước', 'Chạy bước kế'], stage: ['Duyệt', 'Duyệt giai đoạn'], merge: ['Merge', 'Merge run'], push: ['Push', 'Push run'], deploy: ['Deploy', 'Yêu cầu deploy'] };
+/* Merge, push, deploy dùng tài khoản git của chủ máy: máy chủ hỏi lại mật khẩu khi lần nhập cuối đã hơn 10 phút. */
+const STRONG = ['merge', 'push', 'deploy'];
+const DECISION_WORDS = { waiting: ['Chờ máy nhận', 'info', '…'], taken: ['Máy đang làm', 'info', '▸'], done: ['Máy đã làm', 'good', '✓'], refused: ['Máy từ chối', 'crit', '✕'], expired: ['Hết hạn: máy không nhận trong 10 phút', 'idle', '·'] };
+const offerList = () => (S.offers ?? []).filter(offer => pass(offer.p, offer.m));
+/* Quyết định mới nhất cho một việc; quyết định bị từ chối hay hết hạn thì người đó duyệt lại được. */
+const decisionOf = id => (S.decisions ?? []).find(item => item.offer === id);
+const holding = id => ['waiting', 'taken', 'done'].includes(decisionOf(id)?.state);
+const decisionState = item => { const [label, kind, glyph] = DECISION_WORDS[item.state] ?? DECISION_WORDS.waiting; return el('span', { class: 'st' }, icon(kind, glyph), label); };
+const offerButton = offer => holding(offer.id) ? decisionState(decisionOf(offer.id))
+  : el('button', { class: `btn small decide ${STRONG.includes(offer.kind) ? '' : 'primary'}`, type: 'button', 'data-offer': offer.id, text: OFFER_WORDS[offer.kind]?.[0] ?? offer.kind, onclick: event => { event.stopPropagation(); openOffer(offer); } });
+function offerCard() {
+  const list = offerList();
+  if (!list.length) return null;
+  return card('', `Chờ bạn duyệt · ${list.length}`, el('span', { class: 'sub', text: 'Máy kiểm lại rồi mới làm' }), el('div', { class: 'rows', id: 'offers' }, list.map(offer => el('div', { class: 'row todorow info' },
+    icon('info', '!'), el('span', {}, `${OFFER_WORDS[offer.kind]?.[1] ?? offer.kind}: ${offer.title}`, el('span', { class: 's', text: `${projectOf(offer.p)} · máy ${offer.machine} của ${nameOf(offer.m)}` })), offerButton(offer)))));
+}
+/* Nút duyệt của một run, trong ngăn chi tiết run. */
+function runOffers(run) {
+  const list = (S.offers ?? []).filter(offer => offer.key === run.key);
+  return list.length ? el('div', { class: 'acts', style: 'display:flex;gap:8px;flex-wrap:wrap' }, list.map(offerButton)) : null;
+}
+/* Nút duyệt của một workflow: bản nháp của giai đoạn, và plan đang chờ trên cùng máy, cùng dự án. */
+function flowOffers(flow) {
+  const list = (S.offers ?? []).filter(offer => offer.key === flow.key || (offer.kind === 'plan' && flow.planWaiting && offer.p === flow.p && offer.m === flow.m));
+  return list.length ? el('div', { class: 'acts', style: 'display:flex;gap:8px;flex-wrap:wrap' }, list.map(offerButton)) : null;
+}
+/* Những gì người duyệt cần đọc, đúng như máy gửi: mọi chữ đặt bằng text. */
+function offerFacts(offer) {
+  const shown = offer.shown ?? {}, level = { stop: 'Chặn', warn: 'Lưu ý', note: 'Ghi chú' };
+  return [
+    el('dl', { class: 'kv' }, el('dt', { text: 'Việc' }), el('dd', { text: OFFER_WORDS[offer.kind]?.[1] ?? offer.kind }), el('dt', { text: 'Máy' }), el('dd', { text: `${offer.machine} · ${nameOf(offer.m)}` }),
+      el('dt', { text: 'Dự án' }), el('dd', { text: projectOf(offer.p) }),
+      shown.approver && [el('dt', { text: 'Ai duyệt từng bước' }), el('dd', { text: shown.approver })],
+      shown.parallel && [el('dt', { text: 'Chạy' }), el('dd', { text: 'Song song, mỗi task một run' })],
+      shown.step && [el('dt', { text: 'Bước' }), el('dd', { text: `${shown.step.index + 1}/${shown.step.count} · ${shown.step.role}${shown.step.title ? ` · ${shown.step.title}` : ''}${shown.step.model ? ` · ${shown.step.model}` : ''}` })],
+      shown.target && [el('dt', { text: 'Nhánh đích' }), el('dd', {}, el('code', { text: shown.target }))],
+      shown.title && [el('dt', { text: 'Tiêu đề merge request' }), el('dd', { text: shown.title })]),
+    shown.tasks?.length > 0 && table([['Task'], ['Role'], ['Repo'], ['Model']], shown.tasks.map(task => ({ cells: [task.title || '–', task.role, task.repo ?? '–', task.model ?? '–'] }))),
+    shown.tasks?.length > 0 && el('p', { class: 'sub', style: 'font-size:12px', text: 'Brief đầy đủ của từng task ở VS Code hoặc trong phiên của Lead; trang này chỉ nhận tiêu đề.' }),
+    shown.checking && el('p', { class: 'note', text: 'Máy đang kiểm tra môi trường cho plan này; máy kiểm lại lần nữa khi duyệt.' }),
+    shown.findings?.length > 0 && el('div', { class: 'note ask' }, el('b', { text: 'Kiểm tra môi trường' }), shown.findings.map(item => el('div', { text: `${level[item.level] ?? item.level}: ${item.text}` }))),
+    shown.stage && [el('h3', { style: 'font-size:14px', text: `Bản nháp · ${shown.stage.name}` }), el('pre', { class: 'doc', tabindex: 0, text: shown.stage.draft })],
+    shown.trees?.length > 0 && table([['Repo'], ['Nhánh'], ['File đổi', true]], shown.trees.map(tree => ({ cells: [tree.repo, el('code', { text: tree.branch }), String(tree.files)] }))),
+    shown.deploys?.length > 0 && table([['Repo'], ['Từ'], ['Sang']], shown.deploys.map(item => ({ cells: [item.repo, el('code', { text: item.from }), item.to ? el('code', { text: item.to }) : 'deploy khi nhánh này đổi'] })))
+  ].flat();
+}
+function offerStatus(id) {
+  const item = decisionOf(id);
+  if (!item) return [];
+  return [el('p', { class: `note ${item.state === 'refused' ? 'bad' : ''}` }, decisionState(item), ` · ${item.byName} · ${ago(mins(item.t))}`, item.result?.message ? ` · ${item.result.message}` : '')];
+}
+function openOffer(offer) {
+  const unchecked = offer.unchecked === true, strong = STRONG.includes(offer.kind), words = OFFER_WORDS[offer.kind] ?? [offer.kind, offer.kind];
+  const message = el('p', { class: 'msg', role: 'alert' }), state = el('div', { id: 'offer-state' }, offerStatus(offer.id));
+  const secret = strong ? el('input', { type: 'password', id: 'offer-password', autocomplete: 'current-password' }) : null;
+  const actions = el('div', { style: 'display:flex;gap:8px' });
+  const yes = el('button', { class: `btn ${unchecked ? 'danger' : 'primary'}`, type: 'button', id: 'offer-yes', text: unchecked ? `Vẫn ${words[0].toLowerCase()}` : words[1], onclick: async () => {
+    message.textContent = '';
+    yes.disabled = true;
+    try {
+      await api('/api/decide', { offer: offer.id, seal: offer.seal, ...(unchecked ? { unchecked: true } : {}), ...(secret?.value ? { password: secret.value } : {}) });
+      actions.replaceChildren(el('button', { class: 'btn', type: 'button', text: 'Đóng', onclick: closeDrawer }));
+      secret?.closest('label')?.remove();
+      await refresh(true);
+    } catch (error) {
+      message.textContent = error.message;
+      if (error.again && secret) { secret.value = ''; secret.focus(); }
+    } finally {
+      yes.disabled = false;
+    }
+  } });
+  actions.append(yes, el('button', { class: 'btn', type: 'button', text: 'Huỷ', onclick: closeDrawer }));
+  showDrawer(false, drawerHead(words[1], offer.title), offerFacts(offer),
+    unchecked && el('div', { class: 'note bad', id: 'offer-unchecked' }, el('b', { text: offer.check?.state === 'failed' ? 'Kiểm tra của run này thất bại.' : 'Run này chưa được kiểm tra.' }),
+      (offer.check?.reasons ?? []).map(reason => el('div', { text: reason })), el('div', { text: `Bấm “Vẫn ${words[0].toLowerCase()}” là bạn vẫn đi tiếp; máy ghi lại như khi bấm “${offer.kind === 'merge' ? 'Merge' : 'Push'} Anyway” trong VS Code.` })),
+    el('p', { class: 'note', text: `Máy ${offer.machine} kiểm lại rồi mới làm, như nút trong VS Code: việc đã đổi sau khi bạn mở, đã quá 10 phút, hoặc máy không cho phép loại việc này thì máy từ chối.${strong ? ' Merge, push và deploy dùng tài khoản git của chủ máy.' : ''}` }),
+    secret && el('label', { class: 'field' }, el('span', { text: 'Mật khẩu của bạn (cần khi lần nhập cuối đã hơn 10 phút)' }), secret),
+    actions, message, state);
+  shown = { offer: offer.id, state };
+}
+/* Bản ghi quyết định trên web, cho Admin và Lead: ai, việc gì, lúc nào, từ địa chỉ nào, máy trả lời gì. */
+function decisionCard() {
+  if (user.role !== 'Admin' && user.role !== 'Lead') return null;
+  const list = (S.decisions ?? []).filter(item => (F.member === 'all' || F.member === item.m) && mins(item.t) <= F.range * 1440);
+  return card('', `Quyết định trên web · ${list.length}`, el('span', { class: 'sub', text: 'Ai duyệt gì, lúc nào, từ đâu, và máy trả lời gì' }),
+    table([['Lúc'], ['Ai'], ['Việc'], ['Máy'], ['Từ địa chỉ'], ['Kết quả']], list.slice(0, 400).map(item => ({ cells: [ago(mins(item.t)), two(item.byName, item.by),
+      two(`${OFFER_WORDS[item.kind]?.[1] ?? item.kind}${item.unchecked ? ' · khi chưa kiểm' : ''}`, item.title), item.machine, el('code', { text: item.from ?? '–' }),
+      el('span', {}, decisionState(item), item.result?.message ? ` · ${item.result.message}` : '')] })), 'Chưa có quyết định nào trên web trong phạm vi lọc này.'));
+}
 
 /* ---------- Ngăn bên: chi tiết run, log, tài liệu, biểu mẫu ---------- */
 const drawer = $('#drawer');
@@ -625,8 +722,9 @@ function openRun(run) {
   const facts = el('div', { id: 'run-facts', style: 'display:grid;gap:14px' }, runFacts(run)), hasLog = S.me.details && run.lines > 0;
   const list = actLog([], true), state = el('p', { class: 'sub', style: 'font-size:12px' });
   showDrawer(hasLog, drawerHead(run.title, `${short(run.id)} · ${where(run)}`), facts,
+    runOffers(run),
     hasLog ? [el('h3', { style: 'font-size:14px', text: 'Log của các bước' }), list, state] : S.me.details && el('p', { class: 'note', text: 'Chưa có log nào của run này. Máy gửi log khi bật xdevAi.observe.activity.' }),
-    el('p', { class: 'note', text: 'Web chỉ hiển thị. Trả lời câu hỏi, duyệt, merge và deploy làm trên máy của chủ run, trong VS Code hoặc qua MCP.' }));
+    el('p', { class: 'note', text: 'Trả lời câu hỏi làm trên máy của chủ run, trong VS Code hoặc qua MCP. Nút duyệt chỉ hiện khi máy đó bật “Approve on the web” và bạn được duyệt việc ấy; máy kiểm lại rồi mới làm.' }));
   shown = { key: run.key, facts };
   if (!hasLog) return;
   let next = 0, busy = false, again = false;
@@ -696,7 +794,7 @@ async function openRemote(title, sub, path, pick) {
 function openFlow(flow) {
   const body = el('pre', { class: 'doc', tabindex: 0, text: 'Chọn một tài liệu ở trên.' });
   const pick = async doc => { body.textContent = 'Đang tải…'; try { body.textContent = (await api(`/api/document?workflow=${encodeURIComponent(flow.key)}&name=${encodeURIComponent(doc.name)}`)).data.text; } catch (error) { body.textContent = error.message; } };
-  showDrawer(true, drawerHead(flow.title, `${flow.issue ? flow.issue + ' · ' : ''}${where(flow)}`),
+  showDrawer(true, drawerHead(flow.title, `${flow.issue ? flow.issue + ' · ' : ''}${where(flow)}`), flowOffers(flow),
     el('div', { style: 'display:flex;flex-wrap:wrap;gap:6px' }, flow.docs.map(doc => el('button', { class: 'btn', type: 'button', text: `${doc.name} · ${bytes(doc.size)}`, onclick: () => pick(doc) }))), body);
   if (flow.docs[0]) void pick(flow.docs[0]);
 }
@@ -837,6 +935,91 @@ $('#password').addEventListener('click', () => form('Đổi mật khẩu', `${us
 }));
 addEventListener('keydown', event => event.key === 'Escape' && closeDrawer());
 
+/* ---------- Ứng dụng trên điện thoại, và thông báo ---------- */
+/* Service worker giữ một trang báo mất mạng và hiện thông báo khi máy chủ đẩy tới. Tải trang không xin quyền nào. */
+const PUSH_WORDS = [['plan', 'Plan chờ duyệt'], ['stage', 'Bản nháp của giai đoạn chờ duyệt'], ['question', 'Bước đang hỏi'], ['step', 'Run chờ chạy bước kế'], ['failed', 'Run lỗi'],
+  ['merge', 'Merge chờ duyệt, trên máy của bạn'], ['push', 'Push chờ duyệt, trên máy của bạn'], ['deploy', 'Deploy chờ duyệt, trên máy của bạn']];
+let installPrompt = null;
+const worker = () => navigator.serviceWorker;
+if (worker()) {
+  worker().register('/sw.js').catch(() => undefined);
+  // Bấm vào thông báo khi ứng dụng đang mở: service worker đưa trang tới việc ấy.
+  worker().addEventListener('message', event => { if (user && typeof event.data?.open === 'string') void openRequest(new URL(event.data.open, location.origin).searchParams, false); });
+}
+// Trình duyệt mời cài trang thành ứng dụng: nút “Cài ứng dụng” trong menu thông báo dùng lời mời này.
+addEventListener('beforeinstallprompt', event => { event.preventDefault(); installPrompt = event; });
+const keyBytes = key => Uint8Array.from(atob(key.replace(/-/g, '+').replace(/_/g, '/')), char => char.charCodeAt(0));
+/* Thông báo mở trang tại việc đang chờ: ?open=run/<id> hoặc ?open=flow/<id>, kèm ?w=<workspace> của việc ấy. Đọc một lần khi tải trang, như ?connect=. */
+async function openRequest(params = new URLSearchParams(location.search), fromAddress = true) {
+  const wanted = params.get('open'), space = params.get('w');
+  if (!wanted && !space) return;
+  if (fromAddress) history.replaceState(null, '', location.pathname);
+  if (space && space !== SPACE && SPACES.some(item => item.id === space)) await switchSpace(space);
+  if (!wanted) return;
+  const [kind, ...rest] = wanted.split('/'), id = rest.join('/');
+  const run = kind === 'run' && S.runs.find(item => item.id === id), flow = kind === 'flow' && S.workflows.find(item => item.id === id);
+  if (run) return openRun(run);
+  if (flow) return openFlow(flow);
+  showDrawer(false, drawerHead('Không mở được việc này', wanted),
+    el('p', { class: 'note bad', text: kind === 'run' || kind === 'flow' ? 'Không còn việc này, hoặc bạn không được xem.' : 'Đường dẫn không nêu run hay workflow nào.' }));
+}
+/* Menu thông báo: bật hoặc tắt trên máy này, các loại việc báo cho bạn, và cài ứng dụng. Trình duyệt chỉ được hỏi quyền khi người dùng bấm bật. */
+async function openPush() {
+  const message = el('p', { class: 'msg', role: 'alert', id: 'push-msg' });
+  const ios = /iPhone|iPad|iPod/.test(navigator.userAgent), standalone = navigator.standalone === true || Boolean(window.matchMedia?.('(display-mode: standalone)')?.matches);
+  const able = Boolean(worker()) && 'PushManager' in window && 'Notification' in window;
+  let info = { kinds: PUSH_WORDS.map(([kind]) => kind), devices: 0 }, subscription = null, hint = false;
+  try { info = (await api('/api/push/key')).data; } catch (error) { message.textContent = error.message; }
+  if (able) try { subscription = await (await worker().ready).pushManager.getSubscription(); } catch { subscription = null; }
+  // Trên iPhone chưa thêm vào màn hình chính: nói cách thêm, một lần.
+  if (ios && !standalone) try { hint = !localStorage.getItem('xdev-ops-ios-hint'); localStorage.setItem('xdev-ops-ios-hint', '1'); } catch { hint = true; }
+  const turn = on => async () => {
+    message.textContent = '';
+    try {
+      const registration = await worker().ready;
+      if (on) {
+        if (await Notification.requestPermission() !== 'granted') throw new Error('Trình duyệt chưa cho phép thông báo. Cho phép trong cài đặt của trình duyệt rồi bật lại.');
+        const made = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(info.key) });
+        await api('/api/push/subscribe', made.toJSON());
+      } else {
+        const current = await registration.pushManager.getSubscription();
+        if (current) {
+          await api('/api/push/subscribe', { endpoint: current.endpoint }, 'DELETE');
+          await current.unsubscribe();
+        }
+      }
+      await openPush();
+    } catch (error) {
+      message.textContent = error.message;
+    }
+  };
+  const kinds = el('div', { class: 'checks', id: 'push-kinds' }, PUSH_WORDS.map(([kind, label]) => el('label', {}, el('input', { type: 'checkbox', value: kind, checked: info.kinds.includes(kind), onchange: async () => {
+    message.textContent = '';
+    try {
+      await api('/api/push/kinds', { kinds: [...kinds.querySelectorAll('input:checked')].map(input => input.value) });
+      message.textContent = 'Đã lưu.';
+    } catch (error) {
+      message.textContent = error.message;
+    }
+  } }), label)));
+  showDrawer(false, drawerHead('Thông báo', `${user.name} · ${info.devices ? `${info.devices} máy nhận thông báo` : 'chưa máy nào nhận thông báo'}`),
+    able ? el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, subscription
+      ? el('button', { class: 'btn', type: 'button', id: 'push-off', text: 'Tắt thông báo trên máy này', onclick: turn(false) })
+      : el('button', { class: 'btn primary', type: 'button', id: 'push-on', text: 'Bật thông báo trên máy này', onclick: turn(true) }))
+      : el('p', { class: 'note', text: ios && !standalone ? 'Trên iPhone, thông báo chỉ có khi mở xDev AI từ màn hình chính (iOS 16.4 trở lên).' : 'Trình duyệt này không nhận được thông báo đẩy.' }),
+    hint && el('p', { class: 'note ask', text: 'Cài lên iPhone: Chia sẻ → Thêm vào MH chính, rồi mở xDev AI từ màn hình chính.' }),
+    el('h3', { style: 'font-size:14px', text: 'Báo cho bạn khi có' }), kinds,
+    el('p', { class: 'sub', style: 'font-size:12px', text: 'Lời báo không mang nội dung của run qua dịch vụ đẩy: điện thoại hỏi máy chủ này việc gì đang chờ. Merge, push và deploy chỉ báo cho chủ máy.' }),
+    installPrompt && el('button', { class: 'btn', type: 'button', id: 'install', text: 'Cài ứng dụng', onclick: async () => {
+      const offered = installPrompt;
+      installPrompt = null;
+      await offered.prompt();
+      closeDrawer();
+    } }),
+    message);
+}
+$('#notify').addEventListener('click', () => void openPush());
+
 /* ---------- Khung ---------- */
 function go(next) {
   view = next; closeDrawer(); render(); scrollTo(0, 0);
@@ -873,6 +1056,8 @@ function render() {
     const run = S.runs.find(item => item.key === shown.key);
     if (run) shown.facts.replaceChildren(...runFacts(run).flat().filter(Boolean));
   }
+  // Việc đang mở để duyệt: trạng thái của quyết định, như máy báo về.
+  if (shown?.offer && !drawer.hidden) shown.state.replaceChildren(...offerStatus(shown.offer));
 }
 /* What changes on every answer is the server's clock; the page is drawn again only when something else did. */
 const meaning = text => text.replace(/^\{"now":\d+,/, '{');
@@ -1043,6 +1228,7 @@ async function enter(data) {
   if (first && VIEWS[first] && (first !== 'admin' || user.role === 'Admin')) go(first); else go('overview');
   listen();
   void connectRequest();
+  void openRequest();
 }
 function signIn(formId, messageId, path, read) {
   $(formId).addEventListener('submit', async event => {

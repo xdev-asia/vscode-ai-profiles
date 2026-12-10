@@ -61,8 +61,8 @@ async function site(t) {
     artifacts: { upsert: [{ name: 'Design doc', kind: 'html', description: `About ${hostile}`, content: hostile }] }
   })).status, 200);
 
-  /** One browser window on the site. Scripts run as in a browser; requests go to the real server with the window's cookie. */
-  const open = async (query = '') => {
+  /** One browser window on the site. Scripts run as in a browser; requests go to the real server with the window's cookie. `setup` adds what a phone's browser has. */
+  const open = async (query = '', setup) => {
     const problems = [];
     const virtualConsole = new VirtualConsole();
     virtualConsole.on('jsdomError', error => problems.push(error.detail?.stack ?? error.message));
@@ -78,6 +78,7 @@ async function site(t) {
           jar = response.headers.get('set-cookie')?.split(';')[0] ?? jar;
           return response;
         };
+        setup?.(window);
       }
     });
     windows.push(dom.window);
@@ -179,6 +180,177 @@ test('the page shows every view, and text a machine sent is never read as markup
   // Signing out goes back to the form and forgets what was shown.
   page.document.getElementById('logout').click();
   await page.until(() => !page.document.getElementById('login').hidden && page.document.getElementById('app').hidden, 'signing out');
+});
+
+test('the owner of a machine approves on the page what it offers, read as text; a merge of an unchecked run says so; a viewer sees no button', { timeout: 60_000 }, async t => {
+  const { open, send } = await site(t);
+  const now = Date.now();
+  const offers = [
+    { id: '1'.repeat(16), kind: 'plan', plan: 'plan-1', title: `Plan ${hostile}`, seal: '1'.repeat(64), shown: {
+      tasks: [{ role: 'Implement', title: `Task ${hostile}`, repo: '.', model: 'opus' }], findings: [{ level: 'warn', text: `Warn ${hostile}` }], approver: 'human' } },
+    { id: '2'.repeat(16), kind: 'stage', workflow: 'wf-1', title: `Flow ${hostile}`, seal: '2'.repeat(64), shown: { stage: { name: 'Plan', index: 2, draft: `# Draft ${hostile}` } } },
+    { id: '3'.repeat(16), kind: 'merge', run: 'run-1', title: `Working ${hostile}`, seal: '3'.repeat(64), check: { state: 'unchecked', reasons: [`No verify ${hostile}`] },
+      shown: { trees: [{ repo: '.', branch: `b${hostile}`, files: 2 }] } }
+  ];
+  assert.equal((await send('/api/ingest', {
+    v: 1, extension: '0.39.0', project, planTasks: 1, offers,
+    runs: [{ id: 'run-1', title: `Working ${hostile}`, status: 'active', state: 'waiting', step: 0, startedAt: new Date(now - 600_000).toISOString(), steps: [{ role: 'Implement', status: 'pending' }] }]
+  })).status, 200);
+
+  const page = await open();
+  await page.signIn('admin');
+  const { document } = page, drawer = document.getElementById('drawer');
+  await page.until(() => document.querySelectorAll('#offers .decide').length === 3, 'the buttons of the offers');
+  assert.match(page.text(), /Chờ bạn duyệt · 3/);
+  assert.match(page.text(), /Duyệt plan: Plan <img/);
+  assert.deepEqual([...document.querySelectorAll('#offers .decide')].map(button => button.textContent), ['Duyệt', 'Duyệt', 'Merge']);
+
+  // A plan: its tasks and the findings of the check of the setup, as text; one press says yes.
+  document.querySelector(`#offers .decide[data-offer="${'1'.repeat(16)}"]`).click();
+  await page.until(() => !drawer.hidden && document.getElementById('offer-yes'), 'the plan to approve');
+  assert.match(drawer.textContent, /Task <img/);
+  assert.match(drawer.textContent, /Lưu ý: Warn <img/);
+  assert.match(drawer.textContent, /Brief đầy đủ/);
+  assert.equal(document.getElementById('offer-password'), null, 'a plan needs no password');
+  document.getElementById('offer-yes').click();
+  await page.until(() => /Chờ máy nhận/.test(document.getElementById('offer-state').textContent), 'the decision waiting for the machine');
+  assert.equal(document.getElementById('offer-yes'), null, 'a yes is sent once');
+
+  // A stage: its draft, as text.
+  page.document.querySelector('#drawer header .btn').click();
+  await page.until(() => document.querySelectorAll('#offers .decide').length === 2, 'the plan offer is decided');
+  document.querySelector(`#offers .decide[data-offer="${'2'.repeat(16)}"]`).click();
+  await page.until(() => !drawer.hidden && /# Draft <img/.test(drawer.textContent), 'the stage draft');
+  page.document.querySelector('#drawer header .btn').click();
+
+  // A merge of a run that nothing checked: the warning of VS Code, a button to go ahead, and the password when the server asks for it again.
+  document.querySelector(`#offers .decide[data-offer="${'3'.repeat(16)}"]`).click();
+  await page.until(() => !drawer.hidden && document.getElementById('offer-unchecked'), 'the warning of an unchecked run');
+  assert.match(document.getElementById('offer-unchecked').textContent, /Run này chưa được kiểm tra\.No verify <img/);
+  assert.equal(document.getElementById('offer-yes').textContent, 'Vẫn merge');
+  assert.ok(document.getElementById('offer-password'), 'a merge has a password field');
+  const real = page.window.fetch;
+  const bodies = [];
+  page.window.fetch = async (path, init = {}) => {
+    if (String(path).startsWith('/api/decide')) {
+      bodies.push(JSON.parse(init.body));
+      if (!bodies.at(-1).password) return { status: 401, ok: false, text: async () => JSON.stringify({ error: 'Nhập lại mật khẩu để duyệt việc này.', again: true }) };
+    }
+    return real(path, init);
+  };
+  document.getElementById('offer-yes').click();
+  await page.until(() => /Nhập lại mật khẩu/.test(drawer.textContent), 'the password asked again');
+  assert.equal(document.getElementById('app').hidden, false, 'asking for the password again does not sign out');
+  document.getElementById('offer-password').value = password;
+  document.getElementById('offer-yes').click();
+  await page.until(() => /Chờ máy nhận/.test(document.getElementById('offer-state').textContent), 'the merge waiting for the machine');
+  assert.deepEqual(bodies.map(body => [body.offer, body.unchecked, Boolean(body.password)]), [['3'.repeat(16), true, false], ['3'.repeat(16), true, true]]);
+  page.window.fetch = real;
+
+  // The audit view of an admin records both decisions, and from which address.
+  await page.go('Audit');
+  await page.until(() => /Quyết định trên web · 2/.test(page.text()), 'the record of decisions');
+  assert.match(page.text(), /Merge run · khi chưa kiểm/);
+  assert.match(page.text(), /127\.0\.0\.1/);
+  for (const selector of ['img', 'script:not([src])', 'i']) {
+    assert.deepEqual([...document.querySelectorAll(`#main ${selector}, #drawer ${selector}`)].filter(node => /pwned/.test(node.outerHTML)).map(node => node.outerHTML), [], selector);
+  }
+  assert.equal(page.window.pwned, undefined);
+  assert.deepEqual(page.problems, []);
+
+  // A viewer sees no button and no record.
+  const guest = await open();
+  await guest.signIn('guest');
+  await guest.until(() => /run đang mở/.test(guest.text()), 'the overview');
+  assert.equal(guest.document.querySelectorAll('.decide').length, 0);
+  assert.doesNotMatch(guest.text(), /Chờ bạn duyệt/);
+});
+
+/** What a phone's browser has for notifications: it counts the times the page asks for permission. */
+function phone(state) {
+  return window => {
+    window.Notification = { permission: 'default', requestPermission: async () => { state.asked++; window.Notification.permission = 'granted'; return 'granted'; } };
+    window.PushManager = function PushManager() {};
+    const endpoint = 'https://fcm.googleapis.com/fcm/send/phone-1';
+    const registration = { pushManager: {
+      getSubscription: async () => state.current,
+      subscribe: async options => {
+        state.options = options;
+        state.current = { endpoint, toJSON: () => ({ endpoint, expirationTime: null, keys: { p256dh: 'B'.repeat(87), auth: 'A'.repeat(22) } }), unsubscribe: async () => { state.current = null; return true; } };
+        return state.current;
+      }
+    } };
+    Object.defineProperty(window.navigator, 'serviceWorker', { configurable: true, value: { register: async path => { state.registered = path; return registration; }, ready: Promise.resolve(registration), addEventListener: () => {} } });
+  };
+}
+
+test('a link from a notification opens its run or workflow and leaves the address; the menu asks to notify only on a tap', { timeout: 60_000 }, async t => {
+  const { open } = await site(t);
+  const state = { asked: 0, current: null };
+  const page = await open('?open=run/run-2', phone(state));
+  await page.signIn('admin');
+  const { document } = page, drawer = document.getElementById('drawer');
+  await page.until(() => !drawer.hidden && /^Asks/.test(drawer.querySelector('h2')?.textContent ?? ''), 'the run the link names');
+  assert.equal(page.window.location.search, '', 'the link leaves the address bar');
+  assert.equal(state.registered, '/sw.js');
+  assert.equal(state.asked, 0, 'loading the page asks nothing');
+
+  document.getElementById('notify').click();
+  await page.until(() => document.getElementById('push-on'), 'the menu');
+  assert.equal(state.asked, 0, 'opening the menu asks nothing');
+  assert.equal(document.querySelectorAll('#push-kinds input[type=checkbox]:checked').length, 8);
+  assert.equal(document.getElementById('install'), null, 'no install button until the browser offers one');
+  document.getElementById('push-on').click();
+  await page.until(() => document.getElementById('push-off'), 'notifications turned on');
+  assert.equal(state.asked, 1);
+  assert.equal(state.options.userVisibleOnly, true);
+  assert.equal(state.options.applicationServerKey.length, 65, 'the server key as bytes');
+  const key = async () => (await (await page.window.fetch('/api/push/key')).json());
+  assert.equal((await key()).devices, 1);
+  const merge = [...document.querySelectorAll('#push-kinds input')].find(input => input.value === 'merge');
+  merge.click();
+  await page.until(() => document.getElementById('push-msg')?.textContent === 'Đã lưu.', 'the kinds saved');
+  assert.deepEqual((await key()).kinds, ['plan', 'stage', 'question', 'step', 'failed', 'push', 'deploy']);
+  document.getElementById('push-off').click();
+  await page.until(() => document.getElementById('push-on'), 'notifications turned off');
+  assert.equal((await key()).devices, 0);
+  assert.equal(state.asked, 1);
+
+  // The browser offers to install: the menu has the button, and it asks the browser.
+  let prompted = 0;
+  page.window.dispatchEvent(Object.assign(new page.window.Event('beforeinstallprompt', { cancelable: true }), { prompt: async () => { prompted++; }, userChoice: Promise.resolve({ outcome: 'accepted' }) }));
+  document.getElementById('notify').click();
+  await page.until(() => document.getElementById('install'), 'the install button');
+  assert.equal(document.getElementById('install').textContent, 'Cài ứng dụng');
+  document.getElementById('install').click();
+  await page.until(() => prompted === 1, 'the browser asked to install');
+
+  // A workflow opens with its title as text; an id that is not there says so.
+  const flow = await open('?open=flow/wf-1');
+  await flow.signIn('admin');
+  await flow.until(() => /^Flow <img/.test(flow.document.querySelector('#drawer h2')?.textContent ?? ''), 'the workflow the link names');
+  const lost = await open('?open=run/nope');
+  await lost.signIn('admin');
+  await lost.until(() => /Không còn việc này, hoặc bạn không được xem\./.test(lost.document.getElementById('drawer').textContent), 'the item that is not there');
+  assert.equal(lost.window.location.search, '');
+  for (const opened of [page, flow, lost]) {
+    assert.equal(opened.window.pwned, undefined);
+    assert.deepEqual(opened.problems, []);
+  }
+});
+
+test('on an iPhone that has not added the app, the menu says once how to add it', { timeout: 60_000 }, async t => {
+  const { open } = await site(t);
+  const page = await open('', window => Object.defineProperty(window.navigator, 'userAgent', { configurable: true, value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1' }));
+  await page.signIn('admin');
+  const drawer = page.document.getElementById('drawer');
+  page.document.getElementById('notify').click();
+  await page.until(() => !drawer.hidden && /Chia sẻ → Thêm vào MH chính/.test(drawer.textContent), 'the hint');
+  assert.equal(page.document.getElementById('push-on'), null, 'Safari outside the home screen cannot notify');
+  page.document.querySelector('#drawer header .btn').click();
+  page.document.getElementById('notify').click();
+  await page.until(() => !drawer.hidden && /Thông báo/.test(drawer.textContent), 'the menu again');
+  assert.doesNotMatch(drawer.textContent, /Chia sẻ → Thêm vào MH chính/);
 });
 
 test('a machine that asks to connect is allowed by its code on the page, and a viewer cannot allow one', { timeout: 60_000 }, async t => {

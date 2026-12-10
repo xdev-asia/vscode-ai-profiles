@@ -720,6 +720,16 @@ test('gates of the same millisecond keep the order of the log, with the gates of
   ], 'a stage Squad completed never goes after a stage approved after it');
 });
 
+test('the evidence file names a yes given on the operations web, for a stage and for a gate of a run, as given there', () => {
+  const { workflow, runs } = evidenceInput();
+  workflow.log[1] = { stage: 'Design', time: day + 2_000, by: 'web: Linh', person: 'web: Linh', from: 'web' };
+  runs[0].gates = [{ kind: 'plan', time: day + 3_000, by: 'web: Linh', from: 'web' }];
+  const { markdown } = evidenceFile(workflow, runs);
+  assert.match(markdown, /\| Stage Design approved \| web: Linh \| Operations web \| +\|/);
+  assert.match(markdown, /\| Plan approved · Add GET \/health \| web: Linh \| Operations web \| +\|/);
+  assert.doesNotMatch(markdown.split('## What is not covered\n')[1], /Design|Plan approved/);
+});
+
 test('the evidence file shows a stage approved through MCP or by a teammate with who and where, and one from before with "not recorded"', () => {
   const { workflow, runs } = evidenceInput();
   workflow.log = [

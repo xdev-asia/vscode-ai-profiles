@@ -198,6 +198,16 @@ test('the Merge button of the Squad view asks with the warning, and the audit lo
   assert.deepEqual(chat.run('r1').gates.map(gate => [gate.kind, gate.from, gate.by, gate.override?.state]), [['merge', 'vscode', 'Test', 'unchecked']]);
 });
 
+test('a merge for a yes on the operations web names the person on the web, not the one git names here, and opens no dialog', { timeout: 60_000 }, async t => {
+  const { chat, audit, dialogs, repo, sh } = squadWithRun(t);
+  const merge = await chat.delivery.web.merge('r1', 'Linh  Tran');
+  await merge.apply();
+  assert.match(sh(repo, 'log', '--oneline', '-1', 'main'), /Merge branch 'xdev\/squad\/1'/);
+  assert.equal(dialogs.length, 0);
+  assert.deepEqual(audit.map(entry => [entry.source, entry.action, entry.ok]), [['web', 'squad_merge_warned', true], ['web', 'squad_merge_unchecked', true]]);
+  assert.deepEqual(chat.run('r1').gates.map(gate => [gate.kind, gate.from, gate.by, gate.override?.state]), [['merge', 'web', 'web: Linh Tran', 'unchecked']]);
+});
+
 test('declining the dialog of the Squad view merges nothing and records no yes', { timeout: 60_000 }, async t => {
   const { chat, audit, dialogs, press, repo, sh } = squadWithRun(t, () => undefined);
   await press({ type: 'squadChat', action: 'runMerge', id: 'r1' });
