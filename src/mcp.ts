@@ -1827,7 +1827,8 @@ export function registerXdevMcp(
   const ready = () => vscode.workspace.isTrusted && Boolean(vscode.workspace.workspaceFolders?.length);
 
   /** The .mcp.json of a workspace folder: the given one, else the first. */
-  const folderFile = (chosen?: string) => mcpFileFor((vscode.workspace.workspaceFolders ?? []).map(folder => folder.uri.fsPath), chosen);
+  const localFolders = () => (vscode.workspace.workspaceFolders ?? []).filter(folder => folder.uri.scheme === 'file');
+  const folderFile = (chosen?: string) => mcpFileFor(localFolders().map(folder => folder.uri.fsPath), chosen);
   const readFolderFile = (chosen?: string) => {
     try {
       const file = folderFile(chosen);
@@ -1890,7 +1891,7 @@ export function registerXdevMcp(
       if (!fileCache || Date.now() - fileCache.time > 2_000) {
         fileCache = {
           time: Date.now(), setUp: hasXdevServer(readFolderFile()),
-          folders: (vscode.workspace.workspaceFolders ?? []).map(folder => ({ name: folder.name, setUp: hasXdevServer(readFolderFile(folder.uri.fsPath)) }))
+          folders: localFolders().map(folder => ({ name: folder.name, setUp: hasXdevServer(readFolderFile(folder.uri.fsPath)) }))
         };
       }
       return {
@@ -1923,12 +1924,21 @@ export function registerXdevMcp(
     copyConfiguration,
     configureFolder,
     async setUpFolder(chosenFolder?: string) {
-      const all = vscode.workspace.workspaceFolders ?? [];
+      const all = localFolders();
       if (!ready() || !all.length) throw new Error('Open a trusted workspace folder to set up xDev AI MCP.');
       let folder: vscode.WorkspaceFolder | undefined = all[0];
       if (chosenFolder !== undefined) {
-        folder = all.find(candidate => isAbsolute(chosenFolder) && relative(candidate.uri.fsPath, chosenFolder) === '') ?? all.find(candidate => candidate.name === chosenFolder);
-        if (!folder) throw new Error(`“${chosenFolder.slice(0, 200)}” is not a folder of this workspace. Folders: ${all.map(candidate => candidate.name).join(', ')}.`);
+        const shown = chosenFolder.slice(0, 200);
+        const byPath = all.find(candidate => isAbsolute(chosenFolder) && relative(candidate.uri.fsPath, chosenFolder) === '');
+        const byName = all.filter(candidate => candidate.name === chosenFolder);
+        if (byPath) folder = byPath;
+        else if (byName.length > 1) throw new Error(`More than one folder is named “${shown}”. Give the path of the one to set up.`);
+        else folder = byName[0];
+        if (!folder) {
+          const remote = (vscode.workspace.workspaceFolders ?? []).find(candidate => candidate.uri.scheme !== 'file' && (candidate.name === chosenFolder || candidate.uri.fsPath === chosenFolder));
+          throw new Error(remote ? `“${shown}” is not on this computer, so xDev AI cannot write a .mcp.json there.`
+            : `“${shown}” is not a folder of this workspace. Folders: ${all.map(candidate => candidate.name).join(', ')}.`);
+        }
       } else if (all.length > 1) {
         const picked = await vscode.window.showQuickPick(all.map(candidate => ({
           label: candidate.name, description: candidate.uri.fsPath,
@@ -1947,7 +1957,7 @@ export function registerXdevMcp(
       const pick = await vscode.window.showQuickPick([
         ...setupPresets.map(({ label, description, detail }) => ({ label, description, detail })),
         { label: keep, detail: `Accounts: ${settings.level} · Squad: ${settings.squadLevel} · Confirm in: ${settings.confirmIn === 'client' ? 'the AI client' : 'VS Code'}` }
-      ], { title: `Set up xDev AI MCP for ${folder.name}`, placeHolder: 'What may AI clients connected to this folder do?' });
+      ], { title: `Set up xDev AI MCP in ${folder.name}`, placeHolder: 'The .mcp.json is written in this folder; what clients may do applies to every folder.' });
       if (!pick || disposed) return;
       const preset = setupPresets.find(candidate => candidate.label === pick.label);
       await configureFolder(preset?.values ?? {}, pick.label, chosen);

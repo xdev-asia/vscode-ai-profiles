@@ -54,7 +54,14 @@ after(() => { for (const root of roots) rmSync(root, { recursive: true, force: t
 async function open(t, names, answers = []) {
   const root = mkdtempSync(join(tmpdir(), 'xdev-mcp-folders-'));
   roots.push(root);
-  const folders = names.map(name => { const path = join(root, name); mkdirSync(path); return { name, index: 0, uri: { scheme: 'file', fsPath: path } }; });
+  // A name may be 'dir/name': two folders of one name in different directories. 'vfs:name' is a folder that is not on disk.
+  const folders = names.map(entry => {
+    if (entry.startsWith('vfs:')) return { name: entry.slice(4), index: 0, uri: { scheme: 'vscode-vfs', fsPath: `/${entry.slice(4)}` } };
+    const [dir, name] = entry.includes('/') ? entry.split('/') : ['', entry];
+    const path = join(root, dir, name);
+    mkdirSync(path, { recursive: true });
+    return { name, index: 0, uri: { scheme: 'file', fsPath: path } };
+  });
   const asked = [];
   window = {
     folders, config: { 'xdevAi.mcp.autoStart': false }, said: [], commands: new Map(),
@@ -144,4 +151,57 @@ test('the panel state lists the folders and whether each is set up', async t => 
   assert.equal(state.folder, 'a');
   assert.equal(state.folderSetUp, false, 'the first folder, as before');
   assert.deepEqual(state.folders, [{ name: 'a', setUp: false }, { name: 'b', setUp: true }]);
+});
+
+test('folders that are not on the local disk are left out of the pick and the list, and refused as an argument', async t => {
+  const { asked, command, file, window, folders } = await open(t, ['a', 'vfs:remote', 'b'], [undefined]);
+  await command();
+  assert.deepEqual(asked[0].items.map(item => item.label), ['a', 'b']);
+  assert.deepEqual(mcpControl().state().folders.map(folder => folder.name), ['a', 'b']);
+  asked.length = 0;
+  await command('remote');
+  await command('/remote');
+  assert.equal(asked.length, 0, 'no pick and no preset');
+  assert.equal(existsSync(file(0)) || existsSync(file(2)), false);
+  assert.equal(window.said.filter(message => /is not on this computer/.test(message)).length, 2, window.said.join(' | '));
+  assert.equal(folders.length, 3);
+});
+
+test('with one local folder and one that is not local there is no pick', async t => {
+  const { asked, command, file } = await open(t, ['vfs:remote', 'only'], [keep]);
+  await command();
+  assert.equal(asked.length, 1);
+  assert.ok(asked[0].items.some(item => item.label === 'Keep current settings'));
+  assert.ok(existsSync(file(1)));
+});
+
+test('a path with .. segments is accepted when it resolves to a workspace folder and refused when it does not', async t => {
+  const { asked, command, file, folders, window } = await open(t, ['a', 'b'], [keep]);
+  await command(join(folders[1].uri.fsPath, '..', 'a'));
+  assert.ok(existsSync(file(0)), 'the folder\'s own path is written');
+  assert.equal(existsSync(join(folders[0].uri.fsPath, '..', '.mcp.json')), false);
+  assert.equal(existsSync(file(1)), false);
+  asked.length = 0;
+  await command(join(folders[0].uri.fsPath, '..', '..', 'elsewhere'));
+  await command(join(folders[0].uri.fsPath, 'sub', '..', '..'));
+  assert.equal(asked.length, 0);
+  assert.equal(window.said.filter(message => /is not a folder of this workspace/.test(message)).length, 2);
+});
+
+test('a name that two folders have is refused, and the path chooses', async t => {
+  const { asked, command, file, folders, window } = await open(t, ['one/x', 'two/x'], [keep]);
+  await command('x');
+  assert.equal(asked.length, 0);
+  assert.equal(existsSync(file(0)) || existsSync(file(1)), false);
+  assert.ok(window.said.some(message => /More than one folder is named “x”.*path/.test(message)), window.said.join(' | '));
+  await command(folders[1].uri.fsPath);
+  assert.ok(existsSync(file(1)));
+  assert.equal(existsSync(file(0)), false);
+});
+
+test('the permission pick says that the permissions apply to every folder', async t => {
+  const { asked, command } = await open(t, ['a', 'b'], [items => items[0], undefined]);
+  await command();
+  assert.match(asked[1].options.title, /in a$/);
+  assert.match(asked[1].options.placeHolder, /every folder/);
 });

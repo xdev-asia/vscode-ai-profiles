@@ -10,7 +10,7 @@
 
 ### Changed
 
-- **Several folders in one workspace: Set up for this folder asks which folder, and CodeGraph is used per folder.** **Set up MCP for This Folder** (and the button on the MCP tab, which then reads **Set up a folder…** and lists which folders are set up) asks which folder when the workspace has several; the command also takes a folder as an argument. Squad explores a plan with CodeGraph in the repositories the plan is about, within the same time limit in total, and a worker gets CodeGraph only when its own repository has an index. After a timeout, only the folder that was slow is paused for 10 minutes, not CodeGraph for all folders.
+- **Several folders in one workspace: Set up for this folder asks which folder, and CodeGraph is used per folder.** **Set up MCP for This Folder** (and the button on the MCP tab, which then reads **Set up a folder…** and lists which folders are set up) asks which folder when the workspace has several; the command also takes a folder as an argument. The permissions you pick apply to every folder; only the `.mcp.json` is written in the chosen one. Squad explores a plan with CodeGraph in each repository that has an index, those the request names first, within the same time limit and the same size limit in total, and a worker gets CodeGraph only when its own repository has an index. After a timeout, only a folder that had at least half of the time to itself is paused for 10 minutes, not CodeGraph for all folders.
 
 ### Fixed
 

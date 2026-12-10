@@ -481,7 +481,7 @@ test('Lead gets the code map and repositories, the plan suggests a repository, a
   assert.match(runs[1].system, /root of the repository "services\/billing-api"/);
   assert.equal(JSON.parse(runs[1].prompt).repository, 'services/billing-api');
   assert.equal(runs[1].settings.codegraph, true);
-  assert.deepEqual(asked.code, [repos], 'Lead explores the repositories the request may be about');
+  assert.deepEqual(asked.code, [repos], 'Lead explores every repository, the ones the request names first');
   assert.ok(asked.root.includes('services/billing-api'), 'a worker is given CodeGraph of its own repository');
   assert.equal(JSON.parse(runs[1].prompt).changed_files, undefined, 'Implement starts from the task');
 

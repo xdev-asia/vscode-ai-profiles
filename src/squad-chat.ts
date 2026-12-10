@@ -13,7 +13,7 @@ import { deliveryCheck, overrideActions, repoName, runCheckState, shownCheck, ty
 import { SquadMemory } from './squad-memory';
 import { sessionFolder } from './squad-storage';
 import { readCodexTranscript, readTranscript, type TranscriptItem } from './squad-transcript';
-import { mentionedRepositories, suggestRepository } from './squad-codegraph';
+import { namedFirst, suggestRepository } from './squad-codegraph';
 import { codexGitReadOnly } from './squad-codex';
 import {
   cannotClose, editsFiles, limitReached, parseGateOutput, parsePlanOutput, parseWorkerOutput, sameFolder, shellProblem, shellStuck, summaryLimit, withTrailers, workerEffort, workerEfforts, workerModel, type ActivityKind, type WorkerEffort, type WorkerActivity, type WorkerMode, type WorkerRequest,
@@ -446,8 +446,8 @@ export interface WorkerHost {
    */
   fingerprint?(folder: string): Promise<string | undefined>;
   /**
-   * A CodeGraph excerpt relevant to the request, or undefined when unavailable. `repositories` are those the plan
-   * may be about (the ones the request names, else all): each that has CodeGraph is explored in its own folder.
+   * A CodeGraph excerpt relevant to the request, or undefined when unavailable. `repositories` are all of them, the
+   * ones the request names first: each that has CodeGraph is explored in its own folder, within one time limit.
    */
   codeContext?(request: string, signal: AbortSignal, repositories?: readonly string[]): Promise<string | undefined>;
   /** The folder holding a CodeGraph index workers may query, if enabled: that of `repo` when given, else the first folder's. */
@@ -1009,8 +1009,7 @@ export class SquadChat {
         if (role !== 'Lead' || !this.host?.codeContext) return undefined;
         run.status = 'Lead is reading the code map…';
         this.changed();
-        const named = mentionedRepositories(repositories, [prompt]);
-        const excerpt = await this.host.codeContext(prompt, run.signal, named.length ? named : repositories).catch(() => undefined);
+        const excerpt = await this.host.codeContext(prompt, run.signal, namedFirst(repositories, [prompt])).catch(() => undefined);
         run.signal.throwIfAborted();
         run.status = 'Lead is responding…';
         this.changed();

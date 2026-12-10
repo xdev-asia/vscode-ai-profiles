@@ -168,13 +168,13 @@ export async function exploreRepositories(
     explore?: (folder: string, request: string, options: { signal?: AbortSignal; timeoutMs: number }) => Promise<string | undefined>;
     has?: (folder: string) => Promise<boolean>;
   }
-): Promise<{ text?: string; slow: string[] }> {
+): Promise<{ text?: string; slow: { folder: string; ms: number }[] }> {
   const now = options.now ?? Date.now;
   const explore = options.explore ?? ((folder, text, opts) => exploreCode(folder, text, opts));
   const begin = now();
   const done = new Set<string>();
   const parts: { repo: string; text: string }[] = [];
-  const slow: string[] = [];
+  const slow: { folder: string; ms: number }[] = [];
   for (const repo of repositories) {
     const folder = await codegraphFolder(roots, repo, options.has);
     if (!folder || done.has(folder) || options.pauses.paused(folder, now())) continue;
@@ -184,21 +184,30 @@ export async function exploreRepositories(
     const started = now();
     const text = await explore(folder, request, { signal: options.signal, timeoutMs: budget });
     if (text) parts.push({ repo, text });
-    else if (!options.signal?.aborted && now() - started > budget * 0.75) {
+    // Only a folder that had at least half of the total time to itself is slow; one that got the leftover is not.
+    else if (!options.signal?.aborted && budget >= options.totalMs / 2 && now() - started > budget * 0.75) {
       options.pauses.pause(folder, codegraphPauseMs, now());
-      slow.push(folder);
+      slow.push({ folder, ms: budget });
     }
   }
-  const text = parts.length > 1 ? parts.map(part => `[${part.repo}]\n${part.text}`).join('\n\n') : parts[0]?.text;
+  if (parts.length < 2) return { text: parts[0]?.text, slow };
+  // The limit is shared by the parts, their headings included.
+  const heads = parts.map(part => `[${part.repo}]\n`);
+  const room = Math.floor((codeContextLimit - heads.reduce((sum, head) => sum + head.length, 0) - 2 * (parts.length - 1)) / parts.length);
+  const text = parts.map((part, index) => `${heads[index]}${part.text.length > room ? part.text.slice(0, Math.max(0, room)) : part.text}`).join('\n\n');
   return { text, slow };
 }
 
-/** The repositories whose path or name a request's text mentions, in the order of `repositories`. */
-export function mentionedRepositories(repositories: readonly string[], texts: readonly string[]): string[] {
+/**
+ * The repositories in the order to explore them: those a request names (whole words, any case, by path or by
+ * last name) first, then the others in their order. Names order the list; none is left out.
+ */
+export function namedFirst(repositories: readonly string[], texts: readonly string[]): string[] {
   const text = texts.join('\n').replace(/\\/g, '/');
   const escaped = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return repositories.filter(repo => repo !== '.' && [repo, repo.split('/').at(-1)!].some(name =>
-    new RegExp(`(^|[^\\w-])${escaped(name)}(?![\\w-])`).test(text)));
+  const named = (repo: string) => repo !== '.' && [repo, repo.split('/').at(-1)!].some(name =>
+    new RegExp(`(^|[^\\w-])${escaped(name)}(?![\\w-])`, 'i').test(text));
+  return [...repositories.filter(named), ...repositories.filter(repo => !named(repo))];
 }
 
 /** Picks the repository a plan most likely targets from the paths its text mentions. */

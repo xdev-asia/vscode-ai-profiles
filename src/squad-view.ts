@@ -481,9 +481,9 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
         const timeoutMs = codegraphTimeoutMs();
         // The repositories the plan may be about, each in its own folder, within one time limit.
         const { text, slow } = await exploreRepositories(roots, repositories?.length ? repositories : ['.'], request, { signal, totalMs: timeoutMs, pauses: this.codegraphPauses });
-        for (const folder of slow) {
+        for (const { folder, ms } of slow) {
           // A busy, locked, or very large index would otherwise delay every message by the full timeout; only its folder pauses.
-          void vscode.window.showWarningMessage(`CodeGraph did not answer in ${basename(folder)} within ${Math.round(timeoutMs / 1000)} seconds. Squad plans without it there for the next 10 minutes. A large index may need a longer xdevAi.squad.codegraphTimeoutSeconds; a stale lock clears with "codegraph unlock".`);
+          void vscode.window.showWarningMessage(`CodeGraph did not answer in ${basename(folder)} within ${Math.round(ms / 1000)} seconds. Squad plans without it there for the next 10 minutes. A large index may need a longer xdevAi.squad.codegraphTimeoutSeconds; a stale lock clears with "codegraph unlock".`);
         }
         return text;
       },

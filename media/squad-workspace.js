@@ -235,7 +235,7 @@ function mountSquadWorkspace(vscode) {
         : `Not set up for ${mcp.folder} yet. Set up asks what clients may do, keeps a fixed port, starts the server, and adds it to .mcp.json without the token.`;
     const folders = Array.isArray(mcp?.folders) && mcp.folders.length > 1 ? mcp.folders : [];
     if (usable && folders.length) {
-      byId('mcp-folder').textContent = `${folders.filter(folder => folder.setUp).length} of ${folders.length} folders have the xDev AI server in .mcp.json. Set up asks which folder, then what clients may do, keeps a fixed port, starts the server, and adds it to that folder's .mcp.json without the token.`;
+      byId('mcp-folder').textContent = `${folders.filter(folder => folder.setUp).length} of ${folders.length} folders have the xDev AI server in .mcp.json. Set up asks which folder gets the .mcp.json; what clients may do applies to every folder.`;
     }
     byId('mcp-folders').hidden = !(usable && folders.length);
     byId('mcp-folders').replaceChildren(...(usable ? folders : []).map(folder => {

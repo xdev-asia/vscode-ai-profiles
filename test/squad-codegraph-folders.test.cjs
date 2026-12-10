@@ -87,7 +87,7 @@ test('a slow folder is paused alone', async () => {
     };
     const run = repos => cg.exploreRepositories(roots, repos, 'req', { explore, totalMs: 20_000, pauses, now: () => clock });
     const first = await run(['b']);
-    assert.deepEqual(first.slow, [roots[1].path]);
+    assert.deepEqual(first.slow, [{ folder: roots[1].path, ms: 20_000 }]);
     assert.equal(first.text, undefined);
     calls.length = 0;
     const next = await run(['.', 'b']);
@@ -102,8 +102,68 @@ test('a slow folder is paused alone', async () => {
   }
 });
 
-test('the repositories a request names are told apart from those it does not', () => {
-  const repos = ['.', 'api', 'web/app'];
-  assert.deepEqual(cg.mentionedRepositories(repos, ['change web/app and api']), ['api', 'web/app']);
-  assert.deepEqual(cg.mentionedRepositories(repos, ['something']), []);
+test('a repository that only got the leftover of the shared time is not paused', async () => {
+  const { base, roots } = await folders([['a', true], ['b', true]]);
+  try {
+    let clock = 0;
+    const pauses = new cg.CodegraphPauses();
+    const explore = async (folder, request, options) => {
+      if (folder === roots[0].path) { clock += 18_000; return 'ok'; }
+      clock += options.timeoutMs;
+      return undefined;
+    };
+    const result = await cg.exploreRepositories(roots, ['.', 'b'], 'req', { explore, totalMs: 20_000, pauses, now: () => clock });
+    assert.deepEqual(result.slow, [], 'b had 2 s of 20 s');
+    assert.equal(pauses.paused(roots[1].path, clock), false);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('the joined excerpt stays within the limit, each part present', async () => {
+  const { base, roots } = await folders([['a', true], ['b', true], ['c', true]]);
+  try {
+    const explore = async () => 'x'.repeat(6_000);
+    const { text } = await cg.exploreRepositories(roots, ['.', 'b', 'c'], 'req', { explore, totalMs: 20_000, pauses: new cg.CodegraphPauses() });
+    assert.ok(text.length <= cg.codeContextLimit, `${text.length}`);
+    for (const head of ['[.]', '[b]', '[c]']) assert.ok(text.includes(head), head);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('naming a repository puts it first and drops none', () => {
+  const repos = ['.', 'api', 'web', 'docs'];
+  assert.deepEqual(cg.namedFirst(repos, ['add a web form and update the docs']), ['web', 'docs', '.', 'api']);
+  assert.deepEqual(cg.namedFirst(repos, ['the API client']), ['api', '.', 'web', 'docs']);
+  assert.deepEqual(cg.namedFirst(repos, ['something']), repos);
+  assert.deepEqual(cg.namedFirst(['.'], ['web']), ['.']);
+  assert.deepEqual(cg.namedFirst(['x/web-app', 'web'], ['change web/app and x/web-app']), ['x/web-app', 'web']);
+});
+
+test('a named repository without an index still leaves the excerpt of the others', async () => {
+  const { base, roots } = await folders([['a', true], ['plain', false], ['c', true]]);
+  try {
+    const asked = [];
+    const explore = async folder => { asked.push(folder); return `map ${folder.length}`; };
+    const repos = cg.namedFirst(['.', 'plain', 'c'], ['fix plain']);
+    const { text } = await cg.exploreRepositories(roots, repos, 'req', { explore, totalMs: 20_000, pauses: new cg.CodegraphPauses() });
+    assert.deepEqual(asked, [roots[0].path, roots[2].path]);
+    assert.match(text, /\[\.\]/);
+    assert.match(text, /\[c\]/);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('one folder makes one explore call', async () => {
+  const { base, roots } = await folders([['a', true]]);
+  try {
+    let calls = 0;
+    const { text } = await cg.exploreRepositories(roots, cg.namedFirst(['.'], ['anything']), 'req', { explore: async () => { calls++; return 'map'; }, totalMs: 20_000, pauses: new cg.CodegraphPauses() });
+    assert.equal(calls, 1);
+    assert.equal(text, 'map');
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
 });
