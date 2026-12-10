@@ -802,6 +802,12 @@
           "default": true,
           "markdownDescription": "Open the AI terminals of this workspace again when VS Code starts, if they were open when it closed. Claude Code continues the same session, Codex continues the most recent session of the folder, and Gemini CLI starts a new one. A bypass session asks for confirmation again."
         },
+        "xdevAi.gitBashHolder": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "markdownDescription": "On Windows, keep one idle Git Bash process (`bash.exe`) running while a trusted window is open. Git Bash can stop starting for minutes after one of its programs was ended while it started (`fatal error - add_item … errno 1`); with one of them already running, this does not happen. The process uses no processor time and ends with the window. **xDev AI: Check Setup** and `xdev_overview` show when it could not start. Set only in user settings, not by a workspace."
+        },
         "xdevAi.quotaAlertPercent": {
           "type": "number",
           "default": 90,

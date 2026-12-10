@@ -588,7 +588,7 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
         ...transcriptView(fresh, last), entries: session.items.length, ...(seen === undefined ? {} : { new: fresh.length })
       };
     }, ['id']),
-    manageTool('settings_set', 'Change one xDev AI setting (xdevAi.*) for this workspace, or for the user when no folder is open. The user is asked to confirm with the old and new value. Settings that decide what MCP clients may do, and paths to executables, cannot be changed here (see lockedForClients in xdev_settings_get). Use only when the user asks.', false, {
+    manageTool('settings_set', 'Change one xDev AI setting (xdevAi.*) for this workspace, or for the user when no folder is open or the setting is one that only user settings hold (xdevAi.gitBashHolder). The user is asked to confirm with the old and new value. Settings that decide what MCP clients may do, and paths to executables, cannot be changed here (see lockedForClients in xdev_settings_get). Use only when the user asks.', false, {
       key: { type: 'string', maxLength: 100, description: 'The full key, such as xdevAi.squad.maxParallelRuns.' },
       value: { description: 'The new value, of the type the setting has. null puts the default back.' }
     }, async ({ key, value }, signal) => {
@@ -1573,6 +1573,17 @@ export interface SettingSchema {
   enum?: unknown[];
   minimum?: number;
   maximum?: number;
+  /** Where VS Code reads the setting from, such as "application". */
+  scope?: string;
+}
+
+/**
+ * Where a change of a setting is written: the workspace when a folder is open, else the user's settings. A setting of
+ * application scope, such as xdevAi.gitBashHolder, is read from the user's settings only, and VS Code refuses to
+ * write it to a workspace.
+ */
+export function settingTarget(schema: SettingSchema | undefined, folderOpen: boolean): 'user' | 'workspace' {
+  return folderOpen && schema?.scope !== 'application' ? 'workspace' : 'user';
 }
 
 /**
@@ -1773,7 +1784,8 @@ export function registerXdevMcp(
     setting(key, value) {
       const checked = checkSettingValue(settingSchemas, key, value);
       const config = vscode.workspace.getConfiguration();
-      const target = vscode.workspace.workspaceFolders?.length ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
+      const target = settingTarget(settingSchemas[key], Boolean(vscode.workspace.workspaceFolders?.length)) === 'workspace'
+        ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
       return { from: config.get(key), apply: async () => { await config.update(key, checked, target); } };
     },
     openTerminals: terminals?.openTerminals,
