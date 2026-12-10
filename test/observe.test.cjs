@@ -118,6 +118,36 @@ test('failed checks leave the machine as a count, never as the text of a command
   assert.ok(!JSON.stringify(payload).includes('hunter2'));
 });
 
+test('a run that was merged or pushed after it finished carries when it was delivered, its plan, the run it went into, and its cost', () => {
+  const base = { prompt: 'P', time: now - 9_000_000, finished: now - 60_000, status: 'done', sessions: [], costUsd: 0.75, steps: [{ role: 'Implement', status: 'done', costUsd: 0.5 }] };
+  const tree = (extra = {}) => ({ target: '.', branch: 'b', commit: 'c', ...extra });
+  const runs = [
+    { ...base, id: 'pushed', batch: 'plan-1', combinedInto: 'whole', costUsd: 1.23456, trees: [tree({ pushed: { url: 'https://git.example.com/mr/7', time: now - 30_000 } })] },
+    { ...base, id: 'merged', trees: [tree({ merged: now - 20_000 })] },
+    { ...base, id: 'two', trees: [tree({ merged: now - 50_000 }), tree({ target: 'api', pushed: { time: now - 10_000 } })] },
+    { ...base, id: 'half', trees: [tree({ merged: now - 50_000 }), tree({ target: 'api' })] },
+    { ...base, id: 'active', status: 'active', trees: [tree({ pushed: { time: now - 30_000 } })] },
+    { ...base, id: 'text' },
+    { ...base, id: 'again', finished: now - 10_000, trees: [tree({ pushed: { time: now - 30_000 } })] },
+    { ...base, id: 'released', finished: now - 10_000, trees: [tree({ merged: now - 30_000 })] },
+    { ...base, id: 'open', trees: [tree()] }
+  ];
+  const sent = Object.fromEntries(observePayload(source({ runs })).runs.map(run => [run.id, run]));
+  const at = time => new Date(time).toISOString();
+  assert.deepEqual([sent.pushed.deliveredAt, sent.pushed.batch, sent.pushed.combinedInto, sent.pushed.costUsd], [at(now - 30_000), 'plan-1', 'whole', 1.2346]);
+  assert.equal(sent.merged.deliveredAt, at(now - 20_000), 'a local merge delivers too');
+  assert.equal(sent.two.deliveredAt, at(now - 10_000), 'with several repositories, the last one that was merged or pushed');
+  assert.equal(sent.merged.costUsd, 0.75, 'the cost of the run as the machine counts it, with the reviews of an AI approver');
+  for (const id of ['merged', 'open']) assert.ok(!('batch' in sent[id]) && !('combinedInto' in sent[id]), `${id} is a run alone`);
+  for (const [id, why] of [['half', 'one repository is not delivered'], ['active', 'an active run'], ['text', 'a run without a worktree'],
+    ['again', 'a run that finished again after its push'], ['released', 'a run that was committed to after its merge'], ['open', 'a run that was neither merged nor pushed']]) {
+    assert.ok(!('deliveredAt' in sent[id]), why);
+  }
+  // Only two ids, one time and one number are added.
+  const { deliveredAt, batch, combinedInto, costUsd, ...rest } = sent.pushed;
+  assert.deepEqual(Object.keys(rest).sort(), Object.keys(sent.open).filter(key => key !== 'costUsd').sort());
+});
+
 test('the payload carries runs, steps, the workflow, quotas, and audit actions, and nothing a worker was told', () => {
   const payload = observePayload(source());
   assert.equal(payload.v, 1);
@@ -222,6 +252,7 @@ test('the sender skips an unchanged picture, sends only new log lines and docume
 test('the consent text says what goes and what never goes', () => {
   const plain = observeConsent({ activity: false, documents: false, library: false });
   assert.match(plain, /Never sent: API keys, sign-in data, source code, diffs, prompts, or chat text/);
+  assert.match(plain, /when it was merged or pushed after its last commit, the id of its parallel plan and of the run it was merged into, and its whole cost/, 'the fields of the value page are named');
   assert.doesNotMatch(plain, /live log|Squad memory/);
   const all = observeConsent({ activity: true, documents: true, library: true });
   assert.match(all, /live log of working steps/);
