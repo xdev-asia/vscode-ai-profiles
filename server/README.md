@@ -2,7 +2,7 @@
 
 One site where a team sees the work of every member's xDev AI: runs that are open or wait for a person, the log of a task while it works, the SDLC stage of each workflow, cost by role, model, effort, member and project, account quotas, and the audit log. It also keeps the project's skills, Squad memory and shared artifacts, and brings them to every member's machine.
 
-The site only shows. Answering a worker, approving, merging and deploying stay in VS Code and MCP, on the machine of the run's owner.
+The site says yes only to what a member's computer offers, and only when that member turned on approvals from the web at that computer (below). The computer checks the yes again and carries it out, as its own buttons in VS Code would. Answering a worker, rejecting a plan, and asking for changes stay in VS Code and MCP, on the machine of the run's owner.
 
 It is one Node.js program without dependencies. It is not part of the extension package: run it from a clone of this repository.
 
@@ -82,14 +82,14 @@ On the member's computer, in VS Code with the project open, run **xDev AI: Conne
 
 1. Paste the address of the site and choose **Sign in with the browser**.
 2. The site opens. Sign in with your own account, check that the code on the page is the code VS Code shows, and press **Cho phép**. The site hands the machine its token once; it is kept in VS Code secret storage, bound to that address. Admins, Leads, and Members can allow a machine; a Viewer cannot. What the machine sends is shown under the name of the person who allowed it. A person in several workspaces chooses on that page which one the machine sends into; VS Code names it before you confirm.
-3. Choose what else the project sends: the live log of working steps, the stage documents, the team library.
+3. Choose what else the project sends: the live log of working steps, the stage documents, the team library, and approvals from the web with the kinds this computer takes.
 4. Read what will be sent and confirm.
 
 A request to connect waits ten minutes. Allow one only when you started it yourself: a machine that is let in sends data under your name and can read the team library. **Paste a machine token** in step 1 uses a token an admin issued instead.
 
 A change in a run or the workflow is sent within a second, and the log of a working step every two seconds. The site tells open pages at once over one long-lived request per page (server-sent events); a proxy in front of it must not buffer responses. A page that cannot listen asks again every few seconds.
 
-Each project is agreed to by itself. Settings in `.vscode/settings.json` alone send nothing: without the token and the confirmation on that computer, the extension stays quiet. The same holds for the three extras: a setting that a teammate commits does not turn one on for a computer whose user did not pick it when connecting. **xDev AI: Disconnect Operations Web** stops sending.
+Each project is agreed to by itself. Settings in `.vscode/settings.json` alone send nothing: without the token and the confirmation on that computer, the extension stays quiet. The same holds for the four extras: a setting that a teammate commits does not turn one on for a computer whose user did not pick it when connecting, and a kind of approval counts only when it was picked there too. **xDev AI: Disconnect Operations Web** stops sending.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -99,8 +99,29 @@ Each project is agreed to by itself. Settings in `.vscode/settings.json` alone s
 | `xdevAi.observe.activity` | `false` | Also send the live log of working steps, every two seconds while a step works. |
 | `xdevAi.observe.documents` | `false` | Also send the approved result of each workflow stage and the SDLC report. |
 | `xdevAi.observe.library` | `false` | Keep skills, Squad memory and shared artifacts in step with the site. |
+| `xdevAi.observe.approvals` | `false` | Take a yes from the site for what this computer offers. |
+| `xdevAi.observe.approvalKinds` | `["plan", "step", "stage"]` | What the site may say yes to here: `plan`, `step`, `stage`, `merge`, `push`, `deploy`. |
 
-MCP clients can read these settings but not change them. Over MCP: `xdev_observe_status`, `xdev_observe_push`, `xdev_observe_sync_library`.
+MCP clients can read these settings but not change them. Over MCP: `xdev_observe_status` (it also reports whether approvals are on, the kinds, how often the computer asks, and what it offers now), `xdev_observe_push`, `xdev_observe_sync_library`.
+
+### Approve on the web
+
+With approvals on, a computer sends what waits for a person and what it would take a yes for: a plan to approve, the next step of a run, the draft of a stage, and, for the kinds its user added, a merge, a push, or a deploy request. Each offer carries a seal of what the yes depends on. The page shows a button for each offer the signed-in person may press: **Duyệt**, **Chạy bước**, **Merge**, **Push**, or **Deploy**, in **Điều hành** under **Chờ bạn duyệt** and in the run's details. The button opens what is approved, as text: the tasks of a plan (role, title, repository, model; the brief is read in VS Code or in the Lead session), what the setup check found, the draft of a stage, the branches of a merge, the target branch and title of a push, the deploys of a run.
+
+| Who | May say yes to |
+| --- | --- |
+| The person whose machine it is | Every kind that machine allows. |
+| Lead or Admin of the workspace | `plan`, `step`, and `stage` on any machine of the workspace. |
+| Member | Only on its own machines. |
+| Viewer | Nothing, and sees no offer. |
+
+- `merge`, `push`, and `deploy` act with the git sign-in of the machine's owner, so only that person presses them, and the site asks for the password again when it was last typed more than 10 minutes ago. Wrong passwords count toward the sign-in lock.
+- A run that is not checked, or whose checks failed, shows the warning VS Code shows. Pressing **Vẫn merge** or **Vẫn push** goes ahead anyway, and the run is recorded as merged or pushed unchecked.
+- The computer asks the site for decisions every 3 seconds while it has an offer out (every 5 when more than 50 machines send). Before it carries out a yes, it checks that it allows the kind, that it made the offer, that what was offered has not changed, that the yes is less than 10 minutes old, and that it has not carried it out before. Otherwise nothing is done and the site shows the decision as refused, with the reason.
+- A yes from the web never opens a VS Code dialog that waits for an answer: where the button in VS Code would ask (for example which repository a run works in), the computer refuses and says why.
+- Every yes shows a notice on the computer and is written to its audit log with source `web` and the person's name. On the site, **Audit** shows Admins and Leads every decision: who, what, when, from which address, and what the computer answered. A Member sees the decisions on its own machines.
+- A decision that no computer picks up within 10 minutes expires; the person may then say yes again.
+- A server from before this change ignores the offers; a computer from before it never sends any, so the page shows no button for it.
 
 ## What is sent
 
@@ -117,6 +138,7 @@ Only when the member turned it on:
 - **Live log:** one line per tool call of a working step: the file it read or edited, the search, the command. No file contents. Common secret shapes in a command (tokens, `password=…`, credentials in a URL) are hidden before the line leaves the machine. That is a net for the usual shapes, not a guarantee.
 - **Stage documents:** the approved result of each SDLC stage and the report.
 - **Library:** skills, Squad memory notes and shared artifacts.
+- **Approvals:** what waits for a yes. For a plan, each task's role, a title made from the first sentence of its brief, repository and model, and what the setup check found; for a stage, its draft; for a merge, push or deploy, the branches, the number of changed files, the target branch and the title.
 
 Never: API keys, sign-in data, source code, diffs, prompts, or chat text.
 
@@ -169,6 +191,8 @@ Everything is in the data folder. Back it up as files; stop the server or copy `
 | --- | --- |
 | Runs, steps, workflows, cost per day | 24 months |
 | Audit entries | 36 months |
+| Decisions on the site | 36 months, with the person, the address, and the computer's answer |
+| Offers | Until the computer sends its next picture |
 | Step logs | 3 months, 4,000 lines per run |
 | Stage documents | Until the folder is cleared |
 | Library | Until a member deletes the item in VS Code, or an Admin or a Lead takes a shared item back |
@@ -185,6 +209,10 @@ Removing a user from a workspace ends the tokens of the machines that person con
 - Every field a machine sends is checked and cut to size before it is stored; request bodies are limited to 2 MB for data and 8 MB for the library.
 
 The server has no built-in HTTPS redirect, rate limit for signed-in users, or audit of who read what. Put it behind your usual reverse proxy when it is reachable from outside the team's network.
+
+### What someone who took over the server could do
+
+For a computer with approvals on, and only for the kinds it allows: say yes to whatever that computer offers at that moment, under any user's name. Not possible: making a plan, changing what a plan or a commit holds, running a command, changing a setting, or reading code. Together with the library, which already comes down from the server, they could add a note for the agents and then approve a plan that waits. That is why `merge`, `push`, and `deploy` are off until a person adds them at the computer, and why every yes shows a notice there and is written to its audit log. Someone who takes over the account of a person who may approve can do the same within that person's rights.
 
 ## Tests
 
