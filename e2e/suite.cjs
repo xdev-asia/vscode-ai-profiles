@@ -505,6 +505,34 @@ exports.run = async () => {
     }
   });
 
+  await commandsStep('the verify commands of a repository replace the workspace list for that repository only', async () => {
+    if (!monorepoRun) throw new Error('the run of the step before is missing');
+    const sdlc = vscode.workspace.getConfiguration('xdevAi.sdlc');
+    // The window has one folder, so the run's repository is the first folder, ".". The workspace list would fail (broken.cjs).
+    await sdlc.update('verifyCommands', [{ cwd: 'api', command: 'node broken.cjs' }], vscode.ConfigurationTarget.Global);
+    await sdlc.update('repositoryVerifyCommands', { '.': [{ cwd: 'api', command: 'node check.cjs' }] }, vscode.ConfigurationTarget.Global);
+    const { client: session, call } = await client();
+    try {
+      const own = await within(call('xdev_squad_verify', { runId: monorepoRun, waitSeconds: 60 }), 70_000, 'The checks with an own list');
+      if (!own.finished || own.passed !== true || own.checks.length !== 1 || own.checks[0].command !== 'cd api && node check.cjs') {
+        throw new Error(`the own list did not replace the workspace list: ${JSON.stringify(own).slice(0, 400)}`);
+      }
+      // An empty own list means no checks: nothing runs and the workspace list is not used instead.
+      await sdlc.update('repositoryVerifyCommands', { '.': [] }, vscode.ConfigurationTarget.Global);
+      const none = await within(call('xdev_squad_verify', { runId: monorepoRun, waitSeconds: 60 }).catch(error => ({ refused: String(error?.message ?? error) })), 70_000, 'The checks with an empty list');
+      if (!/Set the checks to run/.test(none.refused ?? '')) {
+        throw new Error(`an empty own list still ran checks: ${JSON.stringify(none).slice(0, 400)}`);
+      }
+      const settings = await call('xdev_settings_get', { prefix: 'xdevAi.sdlc.repositoryVerifyCommands' });
+      if (!(JSON.stringify(settings.settings).includes('"."'))) throw new Error(`xdev_settings_get does not show the setting: ${JSON.stringify(settings)}`);
+      return `${own.checks[0].command} → ${own.checks[0].exitCode}; an empty list runs nothing`;
+    } finally {
+      await sdlc.update('verifyCommands', undefined, vscode.ConfigurationTarget.Global);
+      await sdlc.update('repositoryVerifyCommands', undefined, vscode.ConfigurationTarget.Global);
+      await session.close();
+    }
+  });
+
   await commandsStep('a failing worktree setup stops the step before the worker, and running the step again sets it up', async () => {
     await squadSettings({ worktreeSetupCommands: [{ cwd: 'api', command: 'node broken.cjs' }] });
     const { client: session, call } = await client();

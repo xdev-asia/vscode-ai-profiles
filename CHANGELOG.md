@@ -8,6 +8,8 @@
 
 - **A window that is older than the installed xDev AI says so.** VS Code can update xDev AI while a window stays open; that window then cannot save newer settings and misses newer features. xDev AI now notices this when it starts, when the installed extensions change, and when the window gets focus, and offers to reload the window.
 
+- **Checks per repository in a workspace with several folders.** The new setting `xdevAi.sdlc.repositoryVerifyCommands` gives a repository its own verify commands, keyed by folder name or path, and by `"."` for the first folder (its own name never matches). The list replaces `xdevAi.sdlc.verifyCommands` for that repository, and an empty list means it has no checks, so a run of that repository stays "not checked" and merging and pushing it warn. A list with a command that cannot be used is ignored as a whole, and the Project tab says so. A folder after the first that has no list still gets `xdevAi.sdlc.verifyCommands`, as before, but no longer falls back to the workspace's allowed commands. **Squad → Project** shows each folder with its checks, where they come from, and its allowed commands.
+
 ### Fixed
 
 - **Squad workers keep the knowledge repository unchanged.** The folders a worker is only given to read, the team's knowledge repository among them, are now closed to its tools by rules, not only by its instructions. A step also compares the knowledge repository before and after it ran and tells you when it changed. A knowledge repository that the rules cannot protect is not given to the worker, and Squad says why. A program started by an allowed command is still only detected, not stopped.
