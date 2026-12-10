@@ -6,6 +6,8 @@
 
 - **Squad workers keep the knowledge repository unchanged.** The folders a worker is only given to read, the team's knowledge repository among them, are now closed to its tools by rules, not only by its instructions. A step also compares the knowledge repository before and after it ran and tells you when it changed. A knowledge repository that the rules cannot protect is not given to the worker, and Squad says why. A program started by an allowed command is still only detected, not stopped.
 
+- **Squad on Windows: a worker whose shell cannot start no longer works blind.** Git Bash sometimes cannot start for a few minutes (its error names `add_item` and `errno 1`), and every command of a worker then fails. Before a work step starts, xDev AI now checks that Git Bash can start. It tries four times, 15 seconds apart, and then stops the step and says what to do, before the worker spends anything. A step whose commands hit this says how many did not run.
+
 ## 0.39.1 - 2026-12-09
 
 ### Changed
