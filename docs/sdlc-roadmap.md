@@ -35,6 +35,9 @@ Before anything new. Spec: `docs/specs/2026-12-09-platform-gaps-design.md`.
 - S5: split `squad-chat.ts`, `squad-view.ts`, and `mcp.ts` with no behaviour change.
 - S6: find the broken worker shell on Windows; tell the user when a window is older than the installed xDev AI.
 - S7: the rest of several folders in one workspace: MCP setup per folder, CodeGraph per folder.
+- S8: Git Bash keeps starting on Windows. The cause of the broken worker shell was found on 2026-12-10: a fault in Git for Windows that xDev AI's own status line and team sync set off. xDev AI keeps one idle Git Bash process while it runs, which keeps the fault away. Approved 2026-12-10.
+
+Order, decided by the reviewer on 2026-12-10: S8 and Phase V come before S5, for a date on 2026-12-17.
 
 Done on 2026-12-09, outside the roadmap: several folders in one workspace, and continuing a Remote SDLC Review after a restart (`docs/specs/2026-12-09-multi-root-design.md`).
 
@@ -58,6 +61,16 @@ Each machine holds the working copy; the operations server (`server/`) keeps the
 - U4: a first-run walkthrough and **xDev AI: Check Setup**.
 - U5: English on every surface, the operations web included.
 - U6: a worker that changes a screen adds a screenshot to its step.
+
+## Phase V: Proof (approved 2026-12-10, before S5)
+
+What a team shows to the person who decides about it: what the work cost and what it saved, who approved what, and the result running. Each line gets its own spec.
+
+- V1: a value page on the operations web. For each change: the time from the request to the merge request, the cost of the AI, the minutes a person spent at the gates, the tries, and the check state. Against a baseline the team enters, it shows the hours and the money saved. This brings forward the per-workflow figures of Phase 5.
+- V2: an evidence file for each release: every requirement (`REQ-n`) with its spec, tasks, commits, and check results, and who approved each gate and when. It is put together from what xDev AI already keeps.
+- V3: a run on the operations web shows the address of its deployed result as a link and a QR code.
+- V4: approve on the operations web. A person who may decide for a run approves its plan, a stage, a merge, a push, or a deploy on the site; the machine of the run's owner does it and records it. Until now the site only shows. The spec says who may approve what, how a machine agrees to take approvals from the site, and what someone who took over the server could then do. Approved 2026-12-10.
+- V5: the operations web as an app on a phone: it installs to the home screen, tells its user by a push notification when something waits for them, and opens at that item, where the user approves it (V4). No app for a store. Approved 2026-12-10, for 2026-12-17.
 
 A request that is not on this page gets a line here, approved by the reviewer, before its spec.
 
