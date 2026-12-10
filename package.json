@@ -1499,6 +1499,32 @@
           "default": false,
           "markdownDescription": "Keep this project's skills, Squad memory, and shared artifacts in step with the operations web: what changes here goes up, and teammates' changes come down to this machine about once a minute. Skills and notes that come down are given to your agents as instructions, so turn this on only for a server and a team you trust. When you and a teammate both changed a skill, yours is kept and theirs is added as a disabled “(sync copy)”."
         },
+        "xdevAi.observe.approvals": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Let people who may approve on the operations web say yes to what waits on this computer, of the kinds in `xdevAi.observe.approvalKinds`: a plan, the next step of a run, a workflow stage and, when you add them, a merge, a push with your git sign-in, or a deploy request. So can someone who takes over that site. The site gets the tasks of a waiting plan (role, title, repository, model; not the brief) and the draft of a stage. This computer checks each yes against what it offered, carries it out as its VS Code button does, shows a notice, and writes the audit log. Turned on only by **xDev AI: Connect Operations Web** on this computer; MCP clients cannot change it."
+        },
+        "xdevAi.observe.approvalKinds": {
+          "type": "array",
+          "default": [
+            "plan",
+            "step",
+            "stage"
+          ],
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "plan",
+              "step",
+              "stage",
+              "merge",
+              "push",
+              "deploy"
+            ]
+          },
+          "markdownDescription": "What a yes on the operations web may do on this computer when `xdevAi.observe.approvals` is on. `merge`, `push`, and `deploy` use your git sign-in and are added by you, at this computer, in **xDev AI: Connect Operations Web**: a kind counts only when it is also agreed to there."
+        },
         "xdevAi.knowledge.repository": {
           "type": "object",
           "default": {},

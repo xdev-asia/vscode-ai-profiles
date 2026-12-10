@@ -126,6 +126,8 @@ test('an MCP client adds the default skills, sees which skills write tasks, and 
 
   // What leaves the machine, and where instructions come from, is for the user to decide.
   for (const key of ['xdevAi.observe.enabled', 'xdevAi.observe.url', 'xdevAi.observe.activity', 'xdevAi.observe.documents', 'xdevAi.observe.library']) assert.equal(lockedSetting(key), true, key);
+  // And who may say yes from the web to what waits on this computer.
+  for (const key of ['xdevAi.observe.approvals', 'xdevAi.observe.approvalKinds']) assert.equal(lockedSetting(key), true, key);
   // So is the folder every worker may read: an agent must not name it for itself.
   assert.equal(lockedSetting('xdevAi.knowledge.repository'), true);
   assert.equal(lockedSetting('xdevAi.squad.team'), false);

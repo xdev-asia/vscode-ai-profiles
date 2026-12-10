@@ -2163,8 +2163,32 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       await this.removeMcpGrant(name);
       await this.refresh();
     },
-    syncSkills: () => this.syncSkillsQuietly()
+    syncSkills: () => this.syncSkillsQuietly(),
+    // A yes on the operations web: the same plans as the buttons, without their dialogs; what the dialogs would ask is shown on the web.
+    web: {
+      merge: runId => this.mergePlan(runId, 'web'),
+      push: (runId, options) => this.pushPlan(runId, options, 'web'),
+      deploy: runId => this.deployPlan(runId),
+      pushTarget: runId => this.pushProposal(runId),
+      deployTargets: runId => this.deployTargetsOf(runId)
+    }
   };
+
+  /** What the push button proposes before its dialogs: the target branch when the repositories share one, and the title. */
+  private async pushProposal(id: string): Promise<{ target?: string; title: string }> {
+    const run = this.requireRun(id);
+    const preview = await this.pushTargets(run);
+    return { ...(preview.differ ? {} : { target: preview.plans[0].target }), title: runName(run) };
+  }
+
+  /** The deploy targets of the repositories this run pushed, as the deploy button reads them. */
+  private deployTargetsOf(id: string): { repo: string; from: string; to?: string }[] {
+    const run = this.requireRun(id);
+    return (run.trees ?? []).flatMap(tree => {
+      const target = deployFor(tree.target);
+      return target && tree.pushed ? [{ repo: tree.target, from: target.from, ...(target.to ? { to: target.to } : {}) }] : [];
+    });
+  }
 
   private async mergeRun(id: unknown): Promise<void> {
     await this.confirmDelivery(await this.mergePlan(id, 'user'), 'Open');

@@ -7,6 +7,7 @@ import {
   observeAddress, observeConsent, observeDocuments, observePayload, observeProject, ObserveSender, observeTokenPattern,
   type ObserveLive, type ObservePayload, type ObserveResult
 } from './observe';
+import { approvalKinds, defaultApprovalKinds, observeOffers, offerSubject, redactSecrets, type ApprovalKind, type ObserveDecided, type ObserveOffer } from './observe';
 import {
   artifactHash, emptyLibraryBase, libraryBase, planCounts, planLibrarySync, type LibraryArtifact, type LibraryBase, type LibraryIndex, type LibraryLocal, type LibrarySkill
 } from './observe-library';
@@ -24,12 +25,15 @@ const secretKey = 'xdevAi.observe.connection';
  * repository (.vscode/settings.json), so a setting alone never widens what was agreed to on this computer.
  */
 const consentKey = 'xdevAi.observe.agreed';
-type Extra = 'activity' | 'documents' | 'library';
+type Extra = 'activity' | 'documents' | 'library' | 'approvals';
 interface Consent {
   base: string;
   activity: boolean;
   documents: boolean;
   library: boolean;
+  /** Yes from the web to what this computer offers, of these kinds only. Absent in an agreement from before approvals. */
+  approvals?: boolean;
+  approvalKinds?: ApprovalKind[];
   /** The workspace of the operations web that the token sends into, as the server named it when connecting. */
   workspace?: string;
 }
@@ -47,6 +51,55 @@ const requestMs = 15_000;
 const libraryMs = 60_000;
 /** The most characters of artifact content in one request. */
 const batchChars = 2_000_000;
+/** Decisions already carried out here, by id, so that one is never carried out twice, also after a restart. */
+const decidedKey = 'xdevAi.observe.decided';
+/** A decision older than this, by the server's count, is not carried out; an offer is remembered as long, and a little longer. */
+const decisionMs = 10 * 60_000;
+const madeMs = 15 * 60_000;
+/** An operations web from before approvals has no decisions to ask for: it is asked again after this long. */
+const oldServerMs = 10 * 60_000;
+/** What a push or a deploy would target is read again after this long, or when the run's commits change. */
+const proposalMs = 60_000;
+/** The kinds a yes on the web merges, pushes, or deploys with, which need the Squad view of this window. */
+const deliveryKinds: readonly ApprovalKind[] = ['merge', 'push', 'deploy'];
+
+/** A decision as the operations web hands it over, checked field by field: the server is another machine. */
+interface Decision {
+  id: string;
+  offer: string;
+  kind: ApprovalKind;
+  seal: string;
+  unchecked: boolean;
+  /** The name of the person who said yes, and their user name. */
+  by: string;
+  user: string;
+  /** How long ago the person said yes, by the server's clock. */
+  age: number;
+}
+
+function readDecisions(value: unknown): Decision[] {
+  const hex = (item: unknown, size: number): item is string => typeof item === 'string' && item.length === size && /^[0-9a-f]+$/.test(item);
+  const name = (item: unknown, max: number) => typeof item === 'string' ? item.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max) : '';
+  return (Array.isArray(value) ? value : []).slice(0, 20).flatMap((raw): Decision[] => {
+    const item = raw as Record<string, unknown> | null;
+    const kind = approvalKinds.find(candidate => candidate === item?.kind);
+    if (!item || typeof item !== 'object' || !hex(item.id, 16) || !hex(item.offer, 16) || !hex(item.seal, 64) || !kind) return [];
+    const age = typeof item.age === 'number' && Number.isFinite(item.age) && item.age >= 0 ? item.age : Number.POSITIVE_INFINITY;
+    return [{ id: item.id, offer: item.offer, kind, seal: item.seal, unchecked: item.unchecked === true, by: name(item.by, 60) || name(item.user, 40) || 'someone', user: name(item.user, 40), age }];
+  });
+}
+
+/** What a yes is about, in a sentence of the notice. */
+function whatOf(offer: ObserveOffer): string {
+  switch (offer.kind) {
+    case 'plan': return `the plan “${offer.title}”`;
+    case 'step': return `step ${(offer.shown.step?.index ?? 0) + 1} (${offer.shown.step?.role ?? 'step'}) of “${offer.title}”`;
+    case 'stage': return `the ${offer.shown.stage?.name ?? ''} stage of “${offer.title}”`;
+    case 'merge': return `merging “${offer.title}”`;
+    case 'push': return `pushing “${offer.title}”${offer.shown.target ? ` for ${offer.shown.target}` : ''}`;
+    case 'deploy': return `a deploy of “${offer.title}”`;
+  }
+}
 
 interface Link {
   base: string;
@@ -170,12 +223,68 @@ export function registerObserve(
   let syncing: Promise<Record<string, unknown>> | undefined;
   let named: { folder: string; time: number; project: { id: string; name: string } } | undefined;
   const hashes = new Map<string, string>();
+  /** The offers this window sent, by id, with when they were last in a picture: a yes is taken only for these. */
+  const made = new Map<string, { offer: ObserveOffer; at: number }>();
+  /** What this window did with decisions, sent with the next picture; and the decisions being carried out now. */
+  let answers: ObserveDecided[] = [];
+  const inFlight = new Set<string>();
+  const proposals = new Map<string, { key: string; at: number; push?: { target?: string; title: string }; deploys?: { repo: string; from: string; to?: string }[] }>();
+  /** Every how many looks decisions are asked for, as the server says; and when a server without decisions is asked again. */
+  let askEvery = 3, askTicks = 0, asking = false, askAgainAt = 0;
 
   const agreed = () => context.workspaceState.get<Consent>(consentKey);
   const turnedOn = (key: 'enabled' | Extra) => settings().get<boolean>(key, false) === true;
   /** An extra is sent when its setting is on and the user agreed to it when connecting. */
   const flag = (key: 'enabled' | Extra) => turnedOn(key) && (key === 'enabled' || agreed()?.[key] === true);
   const interval = () => Math.max(15, Math.min(3600, Number(settings().get<number>('intervalSeconds', 60)) || 60)) * 1000;
+  /**
+   * The kinds a person on the web may say yes to on this computer: approvals turned on and agreed to here, and each
+   * kind both in xdevAi.observe.approvalKinds and agreed to here. A merge, a push, and a deploy need the Squad view.
+   */
+  const allowedKinds = (): ApprovalKind[] => {
+    if (!flag('enabled') || !flag('approvals')) return [];
+    const wanted = settings().get<unknown>('approvalKinds', defaultApprovalKinds), mine = agreed()?.approvalKinds ?? [];
+    return approvalKinds.filter(kind => Array.isArray(wanted) && wanted.includes(kind) && mine.includes(kind) && (!deliveryKinds.includes(kind) || Boolean(squad.delivery?.web)));
+  };
+
+  /** What waits for a person here, as offers of the kinds allowed. What a push or a deploy would target is asked of the Squad view. */
+  async function offersNow(kinds: readonly ApprovalKind[]): Promise<ObserveOffer[]> {
+    if (!kinds.length) return [];
+    const snapshot = squad.snapshot(), web = squad.delivery?.web;
+    const pushes: Record<string, { target?: string; title: string } | undefined> = {};
+    const deploys: Record<string, { repo: string; from: string; to?: string }[] | undefined> = {};
+    for (const run of web && (kinds.includes('push') || kinds.includes('deploy')) ? snapshot.runs : []) {
+      if (run.status === 'active' || !run.trees?.some(tree => tree.commit)) continue;
+      const key = JSON.stringify(run.trees.map(tree => [tree.target, tree.commit, tree.merged, tree.pushed?.time, tree.deploy?.time]));
+      let known = proposals.get(run.id);
+      if (!known || known.key !== key || Date.now() - known.at > proposalMs) {
+        known = { key, at: Date.now() };
+        if (run.trees.some(tree => tree.commit && !tree.pushed)) known.push = await web!.pushTarget(run.id).catch(() => undefined);
+        if (run.trees.some(tree => tree.pushed)) {
+          try {
+            known.deploys = web!.deployTargets(run.id);
+          } catch {
+            known.deploys = undefined;
+          }
+        }
+        proposals.set(run.id, known);
+      }
+      pushes[run.id] = known.push;
+      deploys[run.id] = known.deploys;
+    }
+    return observeOffers({
+      kinds, runs: snapshot.runs, busyRuns: snapshot.busyRuns, currentStep: run => squad.currentStep(run), workflow: snapshot.workflow,
+      plan: snapshot.plan, approver: snapshot.approver, pushes, deploys
+    });
+  }
+
+  /** The offers of the next picture, remembered as made by this window. */
+  async function offersToSend(): Promise<ObserveOffer[] | undefined> {
+    const now = Date.now(), offers = await offersNow(allowedKinds());
+    for (const offer of offers) made.set(offer.id, { offer, at: now });
+    for (const [id, item] of made) if (now - item.at > madeMs) made.delete(id);
+    return offers.length ? offers : undefined;
+  }
 
   /** The server to send to, or why nothing is sent. */
   async function connection(): Promise<Link | { reason: string }> {
@@ -238,7 +347,8 @@ export function registerObserve(
       runs: snapshot.runs, currentStep: run => squad.currentStep(run), workflow: snapshot.workflow, planTasks: snapshot.plan?.jobs.length ?? 0,
       roleModels: roleSetting('workerModels'), roleEfforts: roleSetting('workerEfforts'), audit: entries,
       live: flag('activity') ? await live(snapshot.busyRuns) : undefined,
-      documents: flag('documents') ? observeDocuments(snapshot.workflow, report) : undefined
+      documents: flag('documents') ? observeDocuments(snapshot.workflow, report) : undefined,
+      offers: await offersToSend(), decided: answers.length ? [...answers] : undefined
     });
   }
 
@@ -398,7 +508,10 @@ export function registerObserve(
       return { result: 'waiting' };
     }
     const sending = senderFor(link);
-    lastResult = await sending.send(await payload(), force);
+    const picture = await payload();
+    lastResult = await sending.send(picture, force);
+    // The answers to decisions that this picture carried are with the server now.
+    if (lastResult === 'sent' && picture.decided) answers = answers.filter(item => !picture.decided!.some(sent => sent.id === item.id));
     if (lastResult === 'rejected' && !warned) {
       warned = true;
       const connect = 'Connect Again';
@@ -429,7 +542,7 @@ export function registerObserve(
   async function loop(): Promise<void> {
     if (busy || !flag('enabled')) return;
     // A change is sent at once. While a step works and its log is sent, a round every two seconds; otherwise one per interval.
-    const now = glance(), changed = now !== glanced, waited = Date.now() - lastRound;
+    const now = glance() + offerGlance(), changed = now !== glanced, waited = Date.now() - lastRound;
     const watching = flag('activity') && squad.snapshot().busyRuns.length > 0;
     if (!changed && !(watching && waited >= logMs) && waited < interval()) return;
     glanced = now;
@@ -444,7 +557,137 @@ export function registerObserve(
     }
   }
 
-  const notAgreed = () => (['activity', 'documents', 'library'] as const).filter(key => turnedOn(key) && !flag(key)).map(key => `xdevAi.observe.${key}`);
+  /** With approvals on, what changes an offer and is not in a glance: the commits of finished runs, the draft, and the plan's tasks. */
+  function offerGlance(): string {
+    if (!allowedKinds().length) return '';
+    const { runs, workflow, plan } = squad.snapshot();
+    return JSON.stringify([runs.map(run => (run.trees ?? []).map(tree => [tree.commit, tree.merged, tree.pushed?.time, tree.deploy?.time])), workflow?.draft?.length, plan?.jobs.length, allowedKinds()]);
+  }
+
+  /** Asks for decisions while this window has offers that a person may still say yes to: every three seconds, or as the server says. */
+  async function askLoop(): Promise<void> {
+    askTicks++;
+    if (asking || askTicks < askEvery || Date.now() < askAgainAt || !flag('enabled')) return;
+    const now = Date.now();
+    if (![...made.values()].some(item => now - item.at <= decisionMs)) return;
+    askTicks = 0;
+    asking = true;
+    try {
+      await askDecisions();
+    } catch {
+      // The next ask tries again.
+    } finally {
+      asking = false;
+    }
+  }
+
+  async function askDecisions(): Promise<void> {
+    const link = await connection();
+    if ('reason' in link) return;
+    const where = await project();
+    const answer = await request(link, `/api/machine/decisions?project=${where.id}`);
+    // An operations web from before approvals: nothing to ask for, and it keeps working with what is sent.
+    if (answer.status === 404) {
+      askAgainAt = Date.now() + oldServerMs;
+      return;
+    }
+    if (answer.status !== 200) return;
+    const next = Number(answer.data.next);
+    askEvery = Number.isFinite(next) ? Math.min(60, Math.max(3, Math.round(next))) : 3;
+    for (const decision of readDecisions(answer.data.decisions)) await carryOut(decision);
+  }
+
+  /** Writes what was done with a decision: its answer goes with the next picture, which is sent at the next look. */
+  function answerDecision(decision: Decision, ok: boolean, message: string, offer?: ObserveOffer, error?: unknown): void {
+    const text = redactSecrets(message.replace(/\s+/g, ' ').trim()).slice(0, 200);
+    answers = [...answers.filter(item => item.id !== decision.id), { id: decision.id, ok, message: text }].slice(-50);
+    void audit.record('web', `web_${decision.kind}`, ok, {
+      decision: decision.id, offer: decision.offer, by: decision.by, user: decision.user, ...(offer ? { [offer.run ? 'runId' : offer.workflow ? 'workflowId' : 'planId']: offerSubject(offer) } : {}),
+      ...(decision.unchecked ? { unchecked: true } : {}), ...(ok ? {} : { refused: text })
+    }, error);
+    glanced = '';
+  }
+
+  /**
+   * Carries out a yes from the web, after checking, in this order: approvals are on here for this kind; this window
+   * made the offer; its seal fits what waits now; the yes is at most ten minutes old by the server's count; it was not
+   * carried out before. Then it calls what the button in VS Code calls, so every refusal of VS Code holds too.
+   */
+  async function carryOut(decision: Decision): Promise<void> {
+    if (inFlight.has(decision.id) || answers.some(item => item.id === decision.id)) return;
+    inFlight.add(decision.id);
+    const refuse = (message: string, offer?: ObserveOffer) => {
+      answerDecision(decision, false, message, offer);
+      void vscode.window.showWarningMessage(`A yes on the operations web by ${decision.by} was not carried out: ${message}`);
+    };
+    try {
+      if (!allowedKinds().includes(decision.kind)) {
+        return refuse(flag('approvals') ? `This computer does not take a yes for “${decision.kind}” from the web.` : 'Approvals from the web are off on this computer.');
+      }
+      const mine = made.get(decision.offer)?.offer;
+      if (!mine || mine.kind !== decision.kind) return refuse('This computer did not offer this.');
+      const now = (await offersNow([decision.kind])).find(offer => offer.id === decision.offer);
+      if (!now || now.seal !== decision.seal || mine.seal !== decision.seal) return refuse('What was approved changed on this computer after it was shown. Nothing was done.', mine);
+      if (!(decision.age <= decisionMs)) return refuse('The yes is older than ten minutes. Nothing was done.', mine);
+      const done = context.workspaceState.get<string[]>(decidedKey) ?? [];
+      if (done.includes(decision.id)) return refuse('This yes was carried out before.', mine);
+      if ((now.kind === 'merge' || now.kind === 'push') && (now.check?.state === 'unchecked' || now.check?.state === 'failed') && !decision.unchecked) {
+        return refuse('This run is not checked, and the yes did not say to go ahead anyway.', mine);
+      }
+      // Kept before it is carried out: a window that stops halfway never carries it out a second time.
+      await context.workspaceState.update(decidedKey, [...done, decision.id].slice(-200));
+      const what = whatOf(now);
+      try {
+        const result = await execute(now, decision);
+        answerDecision(decision, true, result, now);
+        void vscode.window.showInformationMessage(`Approved on the operations web by ${decision.by}: ${what}. ${result}`);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        answerDecision(decision, false, message, now, error);
+        void vscode.window.showWarningMessage(`Approved on the operations web by ${decision.by}: ${what}. It was not done: ${message}`);
+      }
+    } finally {
+      inFlight.delete(decision.id);
+    }
+  }
+
+  /**
+   * What the button in VS Code does after its dialog, without the dialog. What the dialog would ask is decided by
+   * the offer: the approver set here for a plan, the draft as it was shown for a stage, the proposed target and title
+   * for a push. A step that waits for an answer, or a plan that needs a repository chosen, is refused by Squad with its message.
+   */
+  async function execute(offer: ObserveOffer, decision: Decision): Promise<string> {
+    const snapshot = squad.snapshot();
+    if (offer.kind === 'plan') {
+      const known = new Set(snapshot.runs.map(run => run.id));
+      const started = await squad.approve(offer.plan, undefined, snapshot.approver);
+      const entries = await started.finished;
+      const runs = squad.snapshot().runs.filter(run => !known.has(run.id));
+      if (!runs.length) throw new Error(entries.at(-1)?.text ?? 'The run could not be prepared.');
+      return `${runs.length === 1 ? 'Its run is' : `Its ${runs.length} runs are`} ready on the Squad Board.`;
+    }
+    if (offer.kind === 'step') {
+      const started = await squad.runStep(offer.run);
+      void started.finished.catch(() => undefined);
+      return `${offer.shown.step?.role ?? 'The step'} is working.`;
+    }
+    if (offer.kind === 'stage') {
+      const workflow = snapshot.workflow;
+      if (!workflow?.draft || workflow.id !== offer.workflow) throw new Error('The stage has no draft any more.');
+      await squad.approveStage(workflow.id, workflow.approved.length, workflow.draft, { draft: workflow.draft, signal: new AbortController().signal }, { by: `web: ${decision.by}` });
+      return 'The stage is approved.';
+    }
+    const web = squad.delivery?.web;
+    if (!web || !offer.run) throw new Error('Open the Squad view of this window to merge, push, or deploy.');
+    const plan = offer.kind === 'merge' ? await web.merge(offer.run)
+      : offer.kind === 'push' ? await web.push(offer.run, { target: offer.shown.target, title: offer.shown.title })
+        : await web.deploy(offer.run);
+    if (typeof plan === 'string') throw new Error(plan);
+    const { summary, links } = await plan.apply();
+    return [summary, ...links].join(' ');
+  }
+
+  const notAgreed = () => (['activity', 'documents', 'library', 'approvals'] as const).filter(key => turnedOn(key) && !flag(key)).map(key => `xdevAi.observe.${key}`);
 
   async function status(): Promise<Record<string, unknown>> {
     const link = await connection();
@@ -456,6 +699,12 @@ export function registerObserve(
       workspace: connected ? agreed()?.workspace : undefined,
       project: workspaceFolder() ? await project() : undefined,
       sends: { liveLog: flag('activity'), stageDocuments: flag('documents'), library: flag('library') },
+      // A yes from the web to what this computer offers: on or off, and for which kinds. Only the person at this computer turns it on.
+      approvals: {
+        on: allowedKinds().length > 0, kinds: allowedKinds(),
+        ...(allowedKinds().length ? { asksEverySeconds: askEvery, offers: [...made.values()].filter(item => Date.now() - item.at <= decisionMs).length } : {}),
+        ...(flag('approvals') && !squad.delivery?.web && (agreed()?.approvalKinds ?? []).some(kind => deliveryKinds.includes(kind)) ? { note: 'Merge, push, and deploy are offered from a window with the Squad view.' } : {})
+      },
       ...(notAgreed().length ? { notAgreed: notAgreed(), note: 'These are turned on in the settings but were not agreed to on this computer, so they are not sent. The user runs “xDev AI: Connect Operations Web” to agree.' } : {}),
       intervalSeconds: interval() / 1000,
       pace: `A change in a run or the workflow is sent within ${loopMs / 1000} second; the log of a working step every ${logMs / 1000} seconds; an unchanged picture every intervalSeconds.`,
@@ -546,30 +795,48 @@ export function registerObserve(
     const extras = [
       { key: 'activity' as const, label: 'Live log of working steps', detail: 'The files a worker reads and edits, its searches, and the commands it runs.' },
       { key: 'documents' as const, label: 'Stage documents', detail: 'The approved result of each workflow stage and the SDLC report.' },
-      { key: 'library' as const, label: 'Team library', detail: 'Skills, Squad memory, and shared artifacts go up, and teammates’ come down to this machine.' }
+      { key: 'library' as const, label: 'Team library', detail: 'Skills, Squad memory, and shared artifacts go up, and teammates’ come down to this machine.' },
+      { key: 'approvals' as const, label: 'Approve on the web', detail: 'People who may approve on the web can say yes to what waits here: a plan, a step, a stage, and the kinds you add next.' }
     ];
     const picked = await vscode.window.showQuickPick(extras.map(item => ({ ...item, picked: turnedOn(item.key) })), {
       title: 'Besides runs, cost, and quotas: what else does this project send?', canPickMany: true, ignoreFocusOut: true
     });
     if (!picked) return;
     const chosen = Object.fromEntries(extras.map(item => [item.key, picked.some(candidate => candidate.key === item.key)])) as Record<Extra, boolean>;
+    // What a yes from the web may do here: each kind is chosen at this computer. Merge, push, and deploy use your git sign-in.
+    let kinds: ApprovalKind[] = [];
+    if (chosen.approvals) {
+      const labels: Record<ApprovalKind, [string, string]> = {
+        plan: ['Approve a plan', 'Prepares its runs, as Approve in the Squad view does.'], step: ['Run the next step', 'Starts a worker on the next step of a run.'],
+        stage: ['Approve a workflow stage', 'Approves the draft of the current stage as it was shown.'], merge: ['Merge a run', 'Merges its branch locally, with your git.'],
+        push: ['Push a run', 'Pushes its branch with your git sign-in and opens a merge request.'], deploy: ['Ask for a deploy', 'Opens the deploy merge request of a pushed run.']
+      };
+      const wanted = settings().get<unknown>('approvalKinds', defaultApprovalKinds);
+      const kindsPicked = await vscode.window.showQuickPick(approvalKinds.map(key => ({ key, label: labels[key][0], detail: labels[key][1], picked: Array.isArray(wanted) && wanted.includes(key) })), {
+        title: 'What may people say yes to on the web, on this computer?', canPickMany: true, ignoreFocusOut: true
+      });
+      if (!kindsPicked) return;
+      kinds = approvalKinds.filter(kind => kindsPicked.some(item => item.key === kind));
+      if (!kinds.length) chosen.approvals = false;
+    }
     const send = 'Send This Project';
     // A token sends into one workspace of the operations web: the one the user chose in the browser, or the one whose admin made the token.
     const space = typeof ping.data.workspace === 'string' ? ping.data.workspace.replace(/[\r\n]/g, ' ').slice(0, 40) : undefined;
     const who = [typeof ping.data.user === 'string' ? `as ${ping.data.user.slice(0, 60)}` : '', typeof ping.data.machine === 'string' ? `machine “${ping.data.machine.slice(0, 40)}”` : '',
       space ? `into workspace “${space}”` : ''].filter(Boolean).join(', ');
     const agreed = await vscode.window.showWarningMessage(`Send this project to ${address.base}?`, {
-      modal: true, detail: `${who ? `The token signs this machine in ${who}.\n\n` : ''}${observeConsent(chosen)}`
+      modal: true, detail: `${who ? `The token signs this machine in ${who}.\n\n` : ''}${observeConsent({ ...chosen, approvalKinds: kinds })}`
     }, send);
     if (agreed !== send) return;
 
     await context.secrets.store(secretKey, JSON.stringify(link));
-    await context.workspaceState.update(consentKey, { base: address.base, ...chosen, ...(space ? { workspace: space } : {}) } satisfies Consent);
+    await context.workspaceState.update(consentKey, { base: address.base, ...chosen, ...(chosen.approvals ? { approvalKinds: kinds } : {}), ...(space ? { workspace: space } : {}) } satisfies Consent);
     const target = vscode.ConfigurationTarget.Workspace;
     await settings().update('url', address.base, target);
     for (const item of extras) await settings().update(item.key, chosen[item.key], target);
+    if (chosen.approvals) await settings().update('approvalKinds', kinds, target);
     await settings().update('enabled', true, target);
-    void audit.record('user', 'observe_connect', true, { url: address.base, ...chosen });
+    void audit.record('user', 'observe_connect', true, { url: address.base, ...chosen, ...(chosen.approvals ? { approvalKinds: kinds } : {}) });
     lastRound = Date.now();
     const { result } = await round(true);
     const open = 'Open Operations Web';
@@ -598,8 +865,10 @@ export function registerObserve(
     }
   };
   const timer = setInterval(() => void loop(), loopMs);
+  const askTimer = setInterval(() => void askLoop(), loopMs);
   context.subscriptions.push(
     { dispose: () => clearInterval(timer) },
+    { dispose: () => clearInterval(askTimer) },
     vscode.commands.registerCommand('xdevAi.observe.connect', run(connect)),
     vscode.commands.registerCommand('xdevAi.observe.disconnect', run(disconnect)),
     vscode.commands.registerCommand('xdevAi.observe.push', run(async () => {

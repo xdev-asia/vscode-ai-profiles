@@ -796,6 +796,20 @@ export interface SquadDelivery {
   removeMcpServer?(name: string): Promise<void>;
   /** Syncs skills and memory with the sync folder when one is set, and shares enabled skills with the Claude Code accounts. Never pushes. */
   syncSkills?(): Promise<SkillSyncResult>;
+  /** Merging, pushing, and deploying for a yes on the operations web: the plans the buttons confirm, recorded with source web. */
+  web?: SquadWebDelivery;
+}
+
+/** What a yes on the operations web merges, pushes, or deploys with, and what it is shown first. Nothing here opens a dialog. */
+export interface SquadWebDelivery {
+  merge(runId: string): Promise<DeliveryPlan>;
+  push(runId: string, options: { target?: string; title?: string }): Promise<DeliveryPlan>;
+  /** A string when there is nothing to deploy. */
+  deploy(runId: string): Promise<DeliveryPlan | string>;
+  /** What the push button proposes: the target branch when the repositories share one, and the title. */
+  pushTarget(runId: string): Promise<{ target?: string; title: string }>;
+  /** The deploy targets (`from → to`) of the repositories this run pushed. */
+  deployTargets(runId: string): { repo: string; from: string; to?: string }[];
 }
 
 export interface SquadMcpServers {
