@@ -556,7 +556,7 @@ exports.run = async () => {
       if (received.serviceUrl !== `stand-in://${short}`) throw new Error(`the worker's E2E_SERVICE_URL is ${JSON.stringify(received.serviceUrl)}, not stand-in://${short}`);
       if (!received.serviceUp) throw new Error('the start command had not run in the worktree when the worker started');
       if (!/E2E_SERVICE_URL/.test(received.system) || received.system.includes(short)) throw new Error(`the worker's instructions: ${received.system.slice(-300)}`);
-      const running = (await call('xdev_squad_run', { runId: run.id })).run;
+      const running = await call('xdev_squad_run', { runId: run.id });
       const service = running.services?.[0];
       if (!service?.started || service.ready !== true || service.stopped) throw new Error(`the run's services: ${JSON.stringify(running.services)}`);
       if (!existsSync(join(running.repositories[0].worktree, '.service-up'))) throw new Error('the start marker is not in the worktree');
@@ -566,7 +566,7 @@ exports.run = async () => {
       const lines = () => (existsSync(stopped) ? readFileSync(stopped, 'utf8') : '').split('\n').filter(Boolean);
       await until(() => lines().length >= 1, 10_000, 'The stop marker');
       if (lines().length !== 1) throw new Error(`stop ran ${lines().length} times`);
-      const after = (await call('xdev_squad_run', { runId: closed.id })).run;
+      const after = await call('xdev_squad_run', { runId: closed.id });
       if (!after.services?.[0]?.stopped) throw new Error(`the run's services after Finish: ${JSON.stringify(after.services)}`);
 
       // The checks of the finished run start the service again, give the verify command its variable, and stop it afterwards.
