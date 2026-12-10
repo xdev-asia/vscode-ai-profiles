@@ -71,6 +71,32 @@ function state(mcp) {
   };
 }
 
+test('with several folders the MCP tab lists which are set up and the button asks for a folder', () => {
+  const ui = mount();
+  const base = {
+    ready: true, running: false, port: 0, autoStart: false, accountControl: 'read', squadControl: 'off', confirmIn: 'vscode',
+    folder: 'ai-studio', folderSetUp: false, tools: []
+  };
+  ui.post(state({ ...base, folders: [{ name: 'ai-studio', setUp: false }, { name: 'vscode-ai-sdlc', setUp: true }, { name: 'kb', setUp: false }] }));
+  ui.click(ui.$('#show-mcp'));
+  assert.equal(ui.$('#mcp-setup').textContent, 'Set up a folder…');
+  assert.equal(ui.$('#mcp-folders').hidden, false);
+  assert.deepEqual([...ui.$('#mcp-folders').children].map(node => [node.tagName, node.children.length, node.textContent]), [
+    ['LI', 0, 'ai-studio: not set up'], ['LI', 0, 'vscode-ai-sdlc: set up'], ['LI', 0, 'kb: not set up']
+  ]);
+  assert.match(ui.$('#mcp-folder').textContent, /^1 of 3 folders/);
+  ui.click(ui.$('#mcp-setup'));
+  assert.deepEqual(ui.sent.at(-1), { type: 'mcp', action: 'setup' }, 'the extension asks which folder');
+  ui.settle();
+  // One folder, as before: no list, the old label.
+  ui.post(state({ ...base, folders: [{ name: 'ai-studio', setUp: true }], folderSetUp: true }));
+  assert.equal(ui.$('#mcp-folders').hidden, true);
+  assert.equal(ui.$('#mcp-folders').children.length, 0);
+  assert.equal(ui.$('#mcp-setup').textContent, 'Set up again');
+  ui.post(state(base));
+  assert.equal(ui.$('#mcp-setup').textContent, 'Set up for this folder');
+});
+
 test('the MCP tab shows the server, sets what clients may do, and sets up the folder', () => {
   const ui = mount();
   const stopped = {

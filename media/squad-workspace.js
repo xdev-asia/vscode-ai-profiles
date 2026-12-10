@@ -233,7 +233,17 @@ function mountSquadWorkspace(vscode) {
     byId('mcp-folder').textContent = !usable ? ''
       : mcp.folderSetUp ? `.mcp.json in ${mcp.folder} has the xDev AI server. Claude Code sessions that xDev AI opens in this folder connect by themselves; the file holds no token.`
         : `Not set up for ${mcp.folder} yet. Set up asks what clients may do, keeps a fixed port, starts the server, and adds it to .mcp.json without the token.`;
-    byId('mcp-setup').textContent = mcp?.folderSetUp ? 'Set up again' : 'Set up for this folder';
+    const folders = Array.isArray(mcp?.folders) && mcp.folders.length > 1 ? mcp.folders : [];
+    if (usable && folders.length) {
+      byId('mcp-folder').textContent = `${folders.filter(folder => folder.setUp).length} of ${folders.length} folders have the xDev AI server in .mcp.json. Set up asks which folder gets the .mcp.json; what clients may do applies to every folder.`;
+    }
+    byId('mcp-folders').hidden = !(usable && folders.length);
+    byId('mcp-folders').replaceChildren(...(usable ? folders : []).map(folder => {
+      const item = document.createElement('li');
+      item.textContent = `${folder.name}: ${folder.setUp ? 'set up' : 'not set up'}`;
+      return item;
+    }));
+    byId('mcp-setup').textContent = folders.length ? 'Set up a folder…' : mcp?.folderSetUp ? 'Set up again' : 'Set up for this folder';
     byId('mcp-toggle').textContent = mcp?.running ? 'Stop' : 'Start';
     byId('mcp-setup').disabled = byId('mcp-toggle').disabled = byId('mcp-restart').disabled = busy || !usable;
     byId('mcp-restart').hidden = !mcp?.running;
@@ -481,6 +491,23 @@ function mountSquadWorkspace(vscode) {
       ['Allowed commands', settings.allowedCommands.length ? settings.allowedCommands.join(', ') : 'read-only git only', 'workerAllowedCommands'],
       // Lists are merged: a repository's entries are added to workerAllowedCommands, never in place of them.
       ...commands.map(([repo, list]) => [`  ${repo}`, list.length ? `adds ${list.join(', ')}` : '—', 'repositoryAllowedCommands']),
+      // One block per workspace folder: its checks, where they come from, and the commands its workers may run.
+      // Only with several folders, labelled by the key a person writes in the setting: "." is the first folder.
+      ...(project.folders ?? []).slice(0, 6).flatMap(folder => {
+        const verify = folder.verify.length ? folder.verify.join(', ') : '';
+        const checks = folder.verifySource === 'own' ? (verify ? `${verify} (its own list)` : 'none (its own list is empty: runs here are not checked)')
+          : folder.verifySource === 'workspace' ? `${verify} (the workspace list${folder.verifyShared ? ', shared with the other folders' : ''})`
+          : folder.verifySource === 'allowed' ? `${verify} (from its allowed commands)` : 'none set';
+        const ignored = folder.verifyIgnored ?? [];
+        const why = ignored.map(item => `${item.entry}: ${item.reason}`).join('; ');
+        const shared = folder.allowed.filter(command => !folder.ownAllowed.includes(command));
+        const allowed = [shared.length ? shared.join(', ') : '', folder.ownAllowed.length ? `its own: ${folder.ownAllowed.join(', ')}` : ''].filter(Boolean).join(' · ');
+        return [
+          [`Checks · ${folder.repo}`, ignored.length ? `${checks} · its own list is ignored: ${why}` : checks, 'repositoryVerifyCommands', ignored.length ? { problem: why } : undefined],
+          [`Allowed · ${folder.repo}`, allowed || 'read-only git only', 'repositoryAllowedCommands']
+        ];
+      }),
+      ...((project.folders ?? []).length > 6 ? [['More folders', `+${project.folders.length - 6} more`, '']] : []),
       ...(settings.droppedCommands ?? []).map(item => ['  Not given to workers', `${item.entry} · ${item.reason}`, item.setting?.replace(/\[.*$/, ''), { problem: item.reason }]),
       ...Object.entries(settings.setupCommands ?? {}).filter(([, list]) => list.length)
         .map(([repo, list]) => [repo === '*' ? 'Worktree setup' : `Worktree setup · ${repo}`, list.join(', '), 'worktreeSetupCommands']),

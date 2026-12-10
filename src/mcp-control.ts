@@ -28,6 +28,8 @@ export interface McpPanelState {
   folder?: string;
   /** The folder's .mcp.json has the xDev AI server. */
   folderSetUp: boolean;
+  /** Every folder of the workspace, the first one first, and whether its .mcp.json has the xDev AI server. */
+  folders?: { name: string; setUp: boolean }[];
   /** The tools a client gets with the current settings. */
   tools: { name: string; summary: string; kind: 'read' | 'change' }[];
 }
@@ -39,8 +41,12 @@ export interface McpControl {
   restart(): Promise<void>;
   set(key: unknown, value: unknown): Promise<void>;
   copyConfiguration(): Promise<void>;
-  /** Asks what clients may do, fixes the port, starts the server, and writes the folder's .mcp.json. */
-  setUpFolder(): Promise<void>;
+  /**
+   * Asks what clients may do, fixes the port, starts the server, and writes the folder's .mcp.json. With several
+   * workspace folders it asks which one first, unless `folder` (a path or a folder name) says. Refuses a `folder`
+   * that is not a workspace folder; does nothing when the user cancels a pick.
+   */
+  setUpFolder(folder?: string): Promise<void>;
   /**
    * Writes the given xDev AI MCP settings without asking, fixes the port, turns on automatic start, restarts the
    * server, and adds it to the folder's .mcp.json. Resolves the port. For callers that asked the user already.

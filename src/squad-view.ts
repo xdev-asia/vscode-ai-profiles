@@ -31,9 +31,10 @@ import { gitIn, TeamBranch } from './team-git';
 import { TeamSync, type TeammateApprovals } from './team-sync';
 import { findCard, kanbanBoard, kanbanMove, kanbanPage, remainingSteps, type KanbanColumn } from './kanban';
 import { memoryTextLimit } from './squad-memory';
-import { exploreCode, hasCodegraph, labelRoots, resolveRepository, workspaceRepositories, type LabeledRoot } from './squad-codegraph';
+import { CodegraphPauses, codegraphFolder, exploreRepositories, labelRoots, resolveRepository, workspaceRepositories, type LabeledRoot } from './squad-codegraph';
 import { folderFingerprint, workspaceKnowledge } from './knowledge-command';
 import { codexWindowsSandboxes, runWorker, sessionIdPattern } from './squad-codex';
+import { allowedFor, listFor, repositoryLists, verifyPlanFor } from './squad-verify';
 import { commandText, launch, readCommands, terminalArguments, workerSummary, type DroppedCommand, type WorkerSettings, workerEffort } from './squad-worker';
 import { git, validBranch, Worktrees, type LeftoverWorktree, type MergeRequestMode } from './squad-worktree';
 import { mergeSkills, readSyncFolder, syncProfileSkills, writeSyncFolder } from './skill-sync';
@@ -96,17 +97,12 @@ function repositoryCommands(): Record<string, string[]> {
 }
 
 function repositoryEntries(): Record<string, unknown[]> {
-  const configured = squadSetting<Record<string, unknown>>('repositoryAllowedCommands', {});
-  if (!configured || typeof configured !== 'object' || Array.isArray(configured)) return {};
-  return Object.fromEntries(Object.entries(configured).flatMap(([repo, commands]) =>
-    Array.isArray(commands) && repo.trim() ? [[repo.trim().replace(/\/+$/, '') || '.', commands]] : []));
+  return repositoryLists(squadSetting<unknown>('repositoryAllowedCommands', {}));
 }
 
 /** The entries of the repository's own list in xdevAi.squad.repositoryAllowedCommands, by its path or folder name. */
 function ownEntries(repo: string | undefined): unknown[] {
-  if (!repo) return [];
-  const extra = repositoryEntries();
-  return extra[repo] ?? extra[repo.split('/').at(-1)!] ?? [];
+  return repo ? listFor(repositoryEntries(), repo) ?? [] : [];
 }
 
 /**
@@ -114,7 +110,7 @@ function ownEntries(repo: string | undefined): unknown[] {
  * repository's own list in repositoryAllowedCommands, which adds to it and replaces nothing.
  */
 function commandsFor(repo: string | undefined): string[] {
-  return [...new Set([...readCommands(squadSetting<unknown[]>('workerAllowedCommands', [])).commands, ...readCommands(ownEntries(repo)).commands])];
+  return allowedFor(squadSetting<unknown[]>('workerAllowedCommands', []), squadSetting<unknown>('repositoryAllowedCommands', {}), repo);
 }
 
 /** xdevAi.squad.commitTrailers, lines such as "Co-Authored-By: Name <mail>", and xdevAi.squad.commitConvention. */
@@ -276,16 +272,44 @@ function workerEnv(role: Role, repo?: string): Pick<WorkerSettings, 'env' | 'den
   return { ...(env && Object.keys(env).length ? { env } : {}), ...(denyRead.length ? { denyRead } : {}) };
 }
 
+/** The Verify commands of a repository and where they come from. See verifyFor in squad-verify.ts. */
+function verifyPlan(repo?: string) {
+  const config = vscode.workspace.getConfiguration('xdevAi.sdlc');
+  return verifyPlanFor({
+    trusted: vscode.workspace.isTrusted, repo,
+    otherLabels: workspaceRoots().slice(1).map(root => root.label),
+    verifyCommands: config.get<unknown>('verifyCommands', []),
+    repositoryVerifyCommands: config.get<unknown>('repositoryVerifyCommands', {}),
+    workerAllowedCommands: squadSetting<unknown>('workerAllowedCommands', []),
+    repositoryAllowedCommands: squadSetting<unknown>('repositoryAllowedCommands', {})
+  });
+}
+
 /**
- * The SDLC Verify commands for a repository: xdevAi.sdlc.verifyCommands, else the allowed worker commands that
- * look like checks (test, lint, build, typecheck). Never "*", and nothing in an untrusted workspace.
+ * The SDLC Verify commands for a repository: its own list in xdevAi.sdlc.repositoryVerifyCommands, which replaces the
+ * others, else xdevAi.sdlc.verifyCommands, else the allowed worker commands that look like checks (in a folder after
+ * the first, only that folder's own allowed commands). Never "*", and nothing in an untrusted workspace.
  */
 function verifyCommandsFor(repo?: string): string[] {
-  if (!vscode.workspace.isTrusted) return [];
-  const entries = vscode.workspace.getConfiguration('xdevAi.sdlc').get<unknown[]>('verifyCommands', []);
-  const configured = readCommands(entries).commands;
-  const commands = configured.length ? configured : commandsFor(repo).filter(command => /\b(test|lint|build|check|typecheck|tsc|vet)\b/i.test(command));
-  return [...new Set(commands.filter(command => command !== '*'))].slice(0, 12);
+  return verifyPlan(repo).commands;
+}
+
+/** Every workspace folder with its Verify and allowed commands, for the Project tab. */
+function folderCommands() {
+  const roots = workspaceRoots();
+  // One folder looks as before: the tab adds nothing for it.
+  if (roots.length < 2) return [];
+  return roots.map(root => {
+    // The first folder is read through "." for both lists, the key a person writes in the settings.
+    const repo = root.label || '.';
+    const plan = verifyPlan(repo);
+    return {
+      name: root.name, repo,
+      verify: plan.commands, verifySource: plan.source, verifyShared: plan.shared, verifyIgnored: plan.ignored ?? [],
+      allowed: commandsFor(repo),
+      ownAllowed: readCommands(ownEntries(repo)).commands
+    };
+  });
 }
 
 function issueClis(): IssueClis {
@@ -475,22 +499,21 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       otherFolders: () => workspaceRoots().slice(1).map(root => root.path),
       knowledge: async () => (knowledge => knowledge && { root: knowledge.root, context: knowledge.context })(await workspaceKnowledge()),
       fingerprint: folderFingerprint,
-      codeContext: async (request, signal) => {
-        const folder = workspaceFolder();
-        if (!folder || !squadSetting('codegraph', true) || Date.now() < this.codegraphPausedUntil) return undefined;
-        const started = Date.now();
+      codeContext: async (request, signal, repositories) => {
+        const roots = workspaceRoots();
+        if (!roots.length || !squadSetting('codegraph', true)) return undefined;
         const timeoutMs = codegraphTimeoutMs();
-        const text = await exploreCode(folder, request, { signal, timeoutMs });
-        if (!text && !signal.aborted && Date.now() - started > timeoutMs * 0.75) {
-          // A busy, locked, or very large index would otherwise delay every message by the full timeout.
-          this.codegraphPausedUntil = Date.now() + 10 * 60_000;
-          void vscode.window.showWarningMessage(`CodeGraph did not answer within ${Math.round(timeoutMs / 1000)} seconds. Squad plans without it for the next 10 minutes. A large index may need a longer xdevAi.squad.codegraphTimeoutSeconds; a stale lock clears with "codegraph unlock".`);
+        // The repositories the plan may be about, each in its own folder, within one time limit.
+        const { text, slow } = await exploreRepositories(roots, repositories?.length ? repositories : ['.'], request, { signal, totalMs: timeoutMs, pauses: this.codegraphPauses });
+        for (const { folder, ms } of slow) {
+          // A busy, locked, or very large index would otherwise delay every message by the full timeout; only its folder pauses.
+          void vscode.window.showWarningMessage(`CodeGraph did not answer in ${basename(folder)} within ${Math.round(ms / 1000)} seconds. Squad plans without it there for the next 10 minutes. A large index may need a longer xdevAi.squad.codegraphTimeoutSeconds; a stale lock clears with "codegraph unlock".`);
         }
         return text;
       },
-      codegraphRoot: async () => {
-        const folder = workspaceFolder();
-        return folder && squadSetting('codegraph', true) && await hasCodegraph(folder) ? folder : undefined;
+      codegraphRoot: async repo => {
+        if (!squadSetting('codegraph', true)) return undefined;
+        return codegraphFolder(workspaceRoots(), repo ?? '.');
       },
       checkDisk: async () => {
         const minimum = minFreeBytes();
@@ -571,7 +594,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
   private repositoryCache?: { folder: string; time: number; list: Promise<string[]> };
   private remotePoll?: ReturnType<typeof setTimeout>;
   private readonly stateWatch?: { dispose(): void };
-  private codegraphPausedUntil = 0;
+  private readonly codegraphPauses = new CodegraphPauses();
   private readonly worktrees: Worktrees;
 
   /**
@@ -672,6 +695,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       folder: folder ?? '',
       trusted: vscode.workspace.isTrusted,
       repositories: await this.repositories().catch(() => [] as string[]),
+      folders: folderCommands(),
       settings: {
         baseBranch: squadSetting<string>('baseBranch', '').trim(),
         repositoryBases: repositoryBases(),
@@ -1620,7 +1644,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       const mcp = mcpControl();
       if (!mcp) throw new Error('xDev AI MCP is not available in this window.');
       switch (message.action) {
-        case 'setup': return mcp.setUpFolder();
+        case 'setup': return mcp.setUpFolder(typeof message.folder === 'string' ? message.folder : undefined);
         case 'start': return mcp.start();
         case 'stop': return mcp.stop();
         case 'copy': return mcp.copyConfiguration();

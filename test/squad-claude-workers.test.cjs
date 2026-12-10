@@ -436,6 +436,7 @@ test('Lead gets the code map and repositories, the plan suggests a repository, a
   let chat;
   const live = [];
   const repos = ['services/billing-api', 'apps/web-portal'];
+  const asked = { code: [], root: [] };
   const { open, runs, worktrees } = await setup(t, request => {
     if (request.mode === 'plan') {
       return report({ reply: 'Làm trong apps/web-portal', tasks: [
@@ -449,8 +450,8 @@ test('Lead gets the code map and repositories, the plan suggests a repository, a
     return report({ status: 'done', summary: 'ok', files_changed: ['src/a.ts'], tests: '', memory: [] });
   }, {
     repositories: async () => repos,
-    codeContext: async request => `dailyRules.ts · buildNoiDung (for: ${request})`,
-    codegraphRoot: async () => '/repo'
+    codeContext: async (request, signal, named) => { asked.code.push(named); return `dailyRules.ts · buildNoiDung (for: ${request})`; },
+    codegraphRoot: async repo => { asked.root.push(repo); return '/repo'; }
   });
   chat = open();
   await chat.send('Thêm màn monthly giống daily');
@@ -480,6 +481,8 @@ test('Lead gets the code map and repositories, the plan suggests a repository, a
   assert.match(runs[1].system, /root of the repository "services\/billing-api"/);
   assert.equal(JSON.parse(runs[1].prompt).repository, 'services/billing-api');
   assert.equal(runs[1].settings.codegraph, true);
+  assert.deepEqual(asked.code, [repos], 'Lead explores every repository, the ones the request names first');
+  assert.ok(asked.root.includes('services/billing-api'), 'a worker is given CodeGraph of its own repository');
   assert.equal(JSON.parse(runs[1].prompt).changed_files, undefined, 'Implement starts from the task');
 
   await (await chat.runStep(runId)).finished;

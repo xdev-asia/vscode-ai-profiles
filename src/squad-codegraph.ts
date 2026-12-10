@@ -126,6 +126,90 @@ export function resolveRepository(roots: readonly LabeledRoot[], name: string): 
   return other ? join(other.path, ...parts.slice(1)) : join(first.path, ...parts);
 }
 
+/**
+ * The folder whose CodeGraph index serves a repository: the repository's own folder when it has an index; for a
+ * repository inside the first folder also the first folder, as a one-folder workspace always used it. Undefined
+ * when there is no index, so a folder without CodeGraph gets none.
+ */
+export async function codegraphFolder(
+  roots: readonly LabeledRoot[], repo: string, has: (folder: string) => Promise<boolean> = hasCodegraph
+): Promise<string | undefined> {
+  const own = resolveRepository(roots, repo);
+  if (!own) return undefined;
+  if (await has(own)) return own;
+  const first = roots[0];
+  const parts = repo.replace(/\\/g, '/').split('/').filter(part => part && part !== '.');
+  const inFirst = first && !roots.slice(1).some(root => root.label === parts[0]);
+  return inFirst && own !== first.path && await has(first.path) ? first.path : undefined;
+}
+
+/** CodeGraph pauses after a timeout, kept per folder so one slow index does not switch it off for the others. */
+export class CodegraphPauses {
+  private readonly until = new Map<string, number>();
+  paused(folder: string, now = Date.now()): boolean {
+    return (this.until.get(folder) ?? 0) > now;
+  }
+  pause(folder: string, ms: number, now = Date.now()): void {
+    this.until.set(folder, now + ms);
+  }
+}
+
+export const codegraphPauseMs = 10 * 60_000;
+
+/**
+ * Explores the repositories a plan is about, each in the folder that has its CodeGraph index, one after the other.
+ * `totalMs` is shared by all of them. A folder that answers nothing for most of its share is paused alone.
+ * One excerpt is returned as it is; several are headed by their repository.
+ */
+export async function exploreRepositories(
+  roots: readonly LabeledRoot[], repositories: readonly string[], request: string,
+  options: {
+    signal?: AbortSignal; totalMs: number; pauses: CodegraphPauses; now?: () => number;
+    explore?: (folder: string, request: string, options: { signal?: AbortSignal; timeoutMs: number }) => Promise<string | undefined>;
+    has?: (folder: string) => Promise<boolean>;
+  }
+): Promise<{ text?: string; slow: { folder: string; ms: number }[] }> {
+  const now = options.now ?? Date.now;
+  const explore = options.explore ?? ((folder, text, opts) => exploreCode(folder, text, opts));
+  const begin = now();
+  const done = new Set<string>();
+  const parts: { repo: string; text: string }[] = [];
+  const slow: { folder: string; ms: number }[] = [];
+  for (const repo of repositories) {
+    const folder = await codegraphFolder(roots, repo, options.has);
+    if (!folder || done.has(folder) || options.pauses.paused(folder, now())) continue;
+    done.add(folder);
+    const budget = options.totalMs - (now() - begin);
+    if (budget <= 0) break;
+    const started = now();
+    const text = await explore(folder, request, { signal: options.signal, timeoutMs: budget });
+    if (text) parts.push({ repo, text });
+    // Only a folder that had at least half of the total time to itself is slow; one that got the leftover is not.
+    else if (!options.signal?.aborted && budget >= options.totalMs / 2 && now() - started > budget * 0.75) {
+      options.pauses.pause(folder, codegraphPauseMs, now());
+      slow.push({ folder, ms: budget });
+    }
+  }
+  if (parts.length < 2) return { text: parts[0]?.text, slow };
+  // The limit is shared by the parts, their headings included.
+  const heads = parts.map(part => `[${part.repo}]\n`);
+  const room = Math.floor((codeContextLimit - heads.reduce((sum, head) => sum + head.length, 0) - 2 * (parts.length - 1)) / parts.length);
+  const text = parts.map((part, index) => `${heads[index]}${part.text.length > room ? part.text.slice(0, Math.max(0, room)) : part.text}`).join('\n\n');
+  return { text, slow };
+}
+
+/**
+ * The repositories in the order to explore them: those a request names (whole words, any case, by path or by
+ * last name) first, then the others in their order. Names order the list; none is left out.
+ */
+export function namedFirst(repositories: readonly string[], texts: readonly string[]): string[] {
+  const text = texts.join('\n').replace(/\\/g, '/');
+  const escaped = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const named = (repo: string) => repo !== '.' && [repo, repo.split('/').at(-1)!].some(name =>
+    new RegExp(`(^|[^\\w-])${escaped(name)}(?![\\w-])`, 'i').test(text));
+  return [...repositories.filter(named), ...repositories.filter(repo => !named(repo))];
+}
+
 /** Picks the repository a plan most likely targets from the paths its text mentions. */
 export function suggestRepository(repositories: readonly string[], texts: readonly string[]): string | undefined {
   if (repositories.length === 1) return repositories[0];
