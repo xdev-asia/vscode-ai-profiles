@@ -1,5 +1,6 @@
 import type { AccountUsage } from './account-usage';
 import type { AuditEntry } from './audit';
+import type { HolderState } from './git-bash-holder';
 import type { McpPanelState } from './mcp-control';
 import { shownCheck, type RunCheck } from './run-check';
 import type { RunRecord } from './squad-chat';
@@ -38,6 +39,8 @@ export interface OverviewSource {
     /** Teammates' requests that wait for this member's answer. */
     requests: { from: string; summary: string }[];
   };
+  /** The Git Bash holder of this window (git-bash-holder.ts) and since when it is in that state; absent where there is none. */
+  gitBash?: { holder: HolderState; since: number };
 }
 
 export type AccountState = 'ok' | 'signIn' | 'nearLimit' | 'disabled' | 'unknown';
@@ -86,6 +89,12 @@ export interface Overview {
     }[];
     requests: { from: string; summary: string }[];
   };
+  /**
+   * On Windows, the one idle Git Bash process this window keeps so that Git Bash goes on starting: `up`, `starting`,
+   * `stuck` (its last start ended with the "add_item" fault), `off` (xdevAi.gitBashHolder), or `none` (not Windows,
+   * an untrusted workspace, no bash). `since` is when it came into that state.
+   */
+  gitBash: { holder: HolderState; since?: string };
 }
 
 function clip(text: string, limit: number): string {
@@ -218,7 +227,8 @@ export function overviewData(source: OverviewSource): Overview {
       confirmIn: source.mcp.confirmIn, autoStart: source.mcp.autoStart, tools: source.mcp.tools.length
     } : null,
     activity: source.audit.slice(-20).reverse().map(({ at, source: by, action, ok, error }) => ({ at, source: by, action, ok, error })),
-    team
+    team,
+    gitBash: source.gitBash ? { holder: source.gitBash.holder, since: iso(source.gitBash.since) } : { holder: 'none' }
   };
 }
 

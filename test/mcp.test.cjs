@@ -146,7 +146,8 @@ test('MCP account tools follow the access level, confirm risky changes, and neve
     overview: async () => ({
       attention: ['Lan asks you: approve the plan', 'Review (1/1) of “x” asks: y', 'Out needs sign-in'], totals: {},
       team: { shared: true, members: [{ name: 'Lan' }], requests: [{ from: 'Lan', summary: 'approve the plan' }] }, accounts: [], terminals: [], workflow: null, plan: null,
-      roles: [{ role: 'Lead' }], runs: [{ id: 'r', step: 'Review (1/1)' }], library: {}, mcp: null, activity: []
+      roles: [{ role: 'Lead' }], runs: [{ id: 'r', step: 'Review (1/1)' }], library: {}, mcp: null, activity: [],
+      gitBash: { holder: 'stuck', since: '2026-12-10T08:00:00.000Z' }
     }),
     settings: () => ({ values: settingValues, locked: Object.keys(settingSchemas).filter(lockedSetting) }),
     setting: (key, value) => {
@@ -195,6 +196,9 @@ test('MCP account tools follow the access level, confirm risky changes, and neve
   const overview = await session.call('overview');
   assert.deepEqual(overview.attention, ['Out needs sign-in']);
   assert.equal('runs' in overview || 'roles' in overview || 'workflow' in overview || 'team' in overview, false);
+  // The Git Bash holder is about the machine, not about Squad: it stays.
+  assert.deepEqual(overview.gitBash, { holder: 'stuck', since: '2026-12-10T08:00:00.000Z' });
+  assert.match((await session.client.listTools()).tools.find(tool => tool.name === 'xdev_overview').description, /gitBash/);
   assert.ok(!session.names.includes('xdev_terminal_session') && !session.names.includes('xdev_settings_set'));
   assert.ok(!session.names.includes('xdev_terminals_reopen'));
   assert.ok(!session.names.includes('xdev_account_remove'));

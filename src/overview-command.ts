@@ -3,6 +3,7 @@ import * as vscode from 'vscode';
 import type { Accounts } from './accounts';
 import type { TerminalAccounts } from './ai-terminal';
 import type { AuditLog } from './audit';
+import type { GitBashHolder } from './git-bash-holder';
 import { mcpControl, onMcpChanged } from './mcp-control';
 import { knowledgeNotice } from './knowledge';
 import { knowledgeBehind } from './knowledge-command';
@@ -24,7 +25,8 @@ const refreshMs = 5_000;
  * The same picture is what `xdev_overview` returns to an MCP client.
  */
 export function registerOverview(
-  context: vscode.ExtensionContext, squad: SquadChat, accounts: Accounts, profiles: TerminalProfiles, terminals: TerminalAccounts, audit: AuditLog
+  context: vscode.ExtensionContext, squad: SquadChat, accounts: Accounts, profiles: TerminalProfiles, terminals: TerminalAccounts, audit: AuditLog,
+  gitBash?: Pick<GitBashHolder, 'state' | 'since'>
 ): { data(): Promise<Overview> } {
   let panel: vscode.WebviewPanel | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -51,7 +53,8 @@ export function registerOverview(
       roleModels: roleSetting('workerModels'), roleEfforts: roleSetting('workerEfforts'),
       library: { memory: squad.memory.read().length, skills: squad.customizations.read().skills.length, artifacts: artifacts.length },
       mcp: mcpControl()?.state(), audit: entries,
-      team: squad.teamRequests?.summary ? { ...squad.teamRequests.summary(), requests: squad.teamRequests.waiting().map(({ from, summary }) => ({ from, summary })) } : undefined
+      team: squad.teamRequests?.summary ? { ...squad.teamRequests.summary(), requests: squad.teamRequests.waiting().map(({ from, summary }) => ({ from, summary })) } : undefined,
+      gitBash: gitBash && { holder: gitBash.state(), since: gitBash.since() }
     });
   }
 
