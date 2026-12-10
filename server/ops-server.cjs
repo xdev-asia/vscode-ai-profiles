@@ -15,6 +15,7 @@ const https = require('node:https');
 const { join, resolve } = require('node:path');
 const { Library } = require('./library.cjs');
 const { PayloadError, Store, readPayload } = require('./store.cjs');
+const { readBaseline, valueCsv, valueRows } = require('./value.cjs');
 
 const roles = ['Admin', 'Lead', 'Member', 'Viewer'];
 const usernamePattern = /^[a-z0-9][a-z0-9._-]{1,31}$/;
@@ -624,6 +625,42 @@ function createOps({
     return send(res, 200, { ok: true, applied });
   }
 
+  /**
+   * The value page: the changes of the projects a user may see, with their measured figures and the saving against the
+   * project's baseline, as JSON or as CSV. Every role reads it, the money and the rate included: a figure whose inputs
+   * are hidden cannot be checked. Only an Admin, or a Lead who may see the project, sets or clears the baseline.
+   */
+  async function value(req, res, url, user) {
+    const scope = store.scope(user), unknown = () => new HttpError(404, 'Không có dự án này, hoặc bạn không được xem.');
+    if (url.pathname === '/api/value/baseline') {
+      if (user.role !== 'Admin' && user.role !== 'Lead') throw new HttpError(403, 'Chỉ Admin và Lead đặt được baseline.');
+      const input = await readBody(req, bodyLimit.form), project = typeof input.project === 'string' ? input.project : '';
+      if (!projectPattern.test(project) || !scope.project(project)) throw unknown();
+      const read = input.clear === true ? { baseline: undefined } : readBaseline(input);
+      if (read.error) throw new HttpError(400, read.error);
+      store.setBaseline(project, read.baseline, user);
+      log(`baseline of project ${project} ${read.baseline ? 'set' : 'cleared'} by ${user.username}`);
+      announce(project, 'state');
+      return send(res, 200, { ok: true, baseline: store.projects.get(project)?.baseline ?? null });
+    }
+    const project = url.searchParams.get('project') || 'all', member = url.searchParams.get('member') || 'all';
+    if (project !== 'all' && !scope.project(project)) throw unknown();
+    const days = Math.min(730, Math.max(1, Math.floor(Number(url.searchParams.get('days'))) || 7));
+    const visible = [...store.projects.values()].filter(item => scope.project(item.id));
+    const result = valueRows(
+      [...store.runs.values()].filter(run => scope.project(run.p)), [...store.workflows.values()].filter(workflow => scope.project(workflow.p)),
+      new Map(visible.filter(item => item.baseline).map(item => [item.id, item.baseline])), { days, project, member }, now()
+    );
+    if (url.pathname === '/api/value') return send(res, 200, { ...result, canSet: user.role === 'Admin' || user.role === 'Lead' });
+    const names = new Map(directory(user.w).users.map(item => [item.username, item.name])), projects = new Map(visible.map(item => [item.id, item.name]));
+    const data = Buffer.from(valueCsv(result.rows.map(row => ({ ...row, project: projects.get(row.p) ?? row.p, member: names.get(row.m) ?? row.m })), result.baseline));
+    res.writeHead(200, {
+      ...headers, 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="xdev-value-${new Date(now()).toISOString().slice(0, 10)}.csv"`,
+      'Content-Length': data.length, 'Cache-Control': 'no-store'
+    });
+    res.end(data);
+  }
+
   async function api(req, res, url) {
     const path = url.pathname, route = `${req.method} ${path}`;
     if (path === '/api/ingest') return ingest(req, res);
@@ -733,6 +770,7 @@ function createOps({
       if (!artifact) throw new HttpError(404, 'Không có tài liệu này, hoặc bạn không được xem.');
       return send(res, 200, { artifact });
     }
+    if (route === 'GET /api/value' || route === 'GET /api/value.csv' || route === 'PUT /api/value/baseline') return value(req, res, url, user);
     if (route === 'GET /api/document') {
       const content = store.document(user, url.searchParams.get('workflow') ?? '', url.searchParams.get('name') ?? '');
       if (content === undefined) throw new HttpError(404, 'Không có tài liệu này, hoặc bạn không được xem.');

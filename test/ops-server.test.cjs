@@ -997,3 +997,202 @@ test('a hostile check is dropped or cut, never an error, and a state is matched 
   await pc.send('/api/ingest', sent);
   assert.equal((await admin('/api/state')).data.runs[0].check, undefined, 'a state in another letter case is dropped');
 });
+
+const hour = 3_600_000, minute = 60_000;
+/** A time `hours` before `now`, as a machine sends it. */
+const hoursAgo = (now, hours) => new Date(now - hours * hour).toISOString();
+const passedCheck = { state: 'passed', reasons: [] };
+/** A run of the value page as a machine sends it: started and finished hours ago, steps as [minutes, attempts, cost, tokens]. */
+const valueRun = (now, id, started, finished, steps, extra = {}) => ({
+  id, title: `Title of ${id}`, status: 'done', state: 'done', step: 0, startedAt: hoursAgo(now, started), finishedAt: hoursAgo(now, finished), branch: `xdev/squad/${id}`,
+  steps: steps.map(([minutes, attempts, costUsd, tokens = 100]) => ({ role: 'Implement', model: 'opus', effort: 'high', status: 'done', attempts, costUsd, tokens, ms: minutes * minute })),
+  ...extra
+});
+const valuePicture = (project, runs, workflow) => ({
+  v: 1, extension: '0.41.0', project: { id: project, name: project === projectA ? 'shop-api' : 'billing' }, planTasks: 0, runs, workflow: workflow ?? null, accounts: [], audit: []
+});
+const stagesSent = ['Requirements', 'Design', 'Plan', 'Build', 'Verify', 'Release'];
+
+test('a run carries when it was delivered, its plan, the run it went into and its cost; a wrong value is left out and the run stays', () => {
+  const now = Date.parse('2026-12-09T08:00:00Z'), base = picture(now, projectA), sent = base.runs[0];
+  const read = extra => readPayload({ ...base, runs: [{ ...sent, ...extra }] }, now).runs[0];
+  const good = read({ deliveredAt: hoursAgo(now, 1), batch: 'plan-1', combinedInto: 'run-0', costUsd: 1.2346 });
+  assert.deepEqual([good.delivered, good.batch, good.combinedInto, good.runCost], [now - hour, 'plan-1', 'run-0', 1.2346]);
+  assert.equal(read({ costUsd: 0 }).runCost, 0, 'a run that cost nothing says so');
+  assert.equal(read({ costUsd: 5e9 }).runCost, 1e6, 'a cost is cut to size');
+
+  // An older extension sends none of them: the run is read as before.
+  const older = read({});
+  const keys = Object.keys(older).sort();
+  for (const key of ['delivered', 'batch', 'combinedInto', 'runCost']) assert.ok(!(key in older), key);
+  const wrong = [
+    ['deliveredAt', 'yesterday'], ['deliveredAt', 5], ['deliveredAt', `${hoursAgo(now, 1)}${' '.repeat(40)}`], ['deliveredAt', hoursAgo(now, -48)], ['deliveredAt', ['2026-12-09T07:00:00Z']],
+    ['batch', ['plan-1']], ['batch', 5], ['batch', 'has a space'], ['batch', 'x'.repeat(81)], ['batch', ''],
+    ['combinedInto', { id: 'run-0' }], ['combinedInto', null], ['combinedInto', '../run-0'],
+    ['costUsd', -1], ['costUsd', '1.5'], ['costUsd', Number.NaN], ['costUsd', Infinity], ['costUsd', null], ['costUsd', [1]]
+  ];
+  for (const [field, value] of wrong) {
+    const kept = read({ [field]: value });
+    assert.deepEqual([kept.id, Object.keys(kept).sort()], ['run-1', keys], `${field}: ${String(value).slice(0, 30)}`);
+  }
+});
+
+test('the value page has one row per change: a workflow with its runs, the tasks of one plan, a run alone, each worked out by hand', async t => {
+  const { clock, admin, addMachine } = await withAdmin(t);
+  const now = clock.now, pc = await addMachine('admin', 'PC-1');
+  const runs = [
+    // The workflow, asked 10 hours ago: runs of 40 and 50 minutes, the last merged 3 hours ago.
+    valueRun(now, 'w1', 8, 6, [[30, 2, 1.2], [10, 1, 0.3]], { deliveredAt: hoursAgo(now, 5), costUsd: 1.75, check: passedCheck, mergeRequest: 'https://git.example.com/mr/1' }),
+    valueRun(now, 'w2', 7, 4, [[50, 1, 2]], { deliveredAt: hoursAgo(now, 3), costUsd: 1.5, check: passedCheck }),
+    // Three tasks of a plan approved 30 hours ago; the third was merged into the first and failed its own check.
+    valueRun(now, 'b1', 30, 28, [[20, 1, 0.5]], { batch: 'plan-9', deliveredAt: hoursAgo(now, 27), costUsd: 0.5, check: passedCheck }),
+    valueRun(now, 'b2', 30, 27, [[45, 3, 0.9]], { batch: 'plan-9', deliveredAt: hoursAgo(now, 26), costUsd: 0.9, check: passedCheck }),
+    valueRun(now, 'b3', 30, 29, [[5, 1, 0.1]], { batch: 'plan-9', combinedInto: 'b1', costUsd: 0.1, check: { state: 'failed', reasons: [] } }),
+    valueRun(now, 'r1', 2, 1, [[15, 1, 0.25]], { deliveredAt: hoursAgo(now, 0.5), costUsd: 0.25, check: passedCheck })
+  ];
+  const workflow = { id: 'wf-1', title: 'Readiness', stages: stagesSent, stage: 4, runs: ['w1', 'w2'], startedAt: hoursAgo(now, 10) };
+  assert.equal((await pc.send('/api/ingest', valuePicture(projectA, runs, workflow))).status, 200);
+  const { status, data } = await admin('/api/value');
+  assert.equal(status, 200);
+  assert.deepEqual([data.days, data.project, data.member, data.baseline, data.canSet], [7, 'all', 'all', null, true]);
+  assert.deepEqual(data.rows.map(row => [row.kind, row.id, row.title, row.runs]), [
+    ['run', 'r1', 'Title of r1', ['r1']], ['workflow', 'wf-1', 'Readiness', ['w1', 'w2']], ['run', 'b1', 'Title of b1', ['b1', 'b2', 'b3']]
+  ], 'the newest request first');
+  const figures = row => [row.requestedFrom, row.requestedAt, row.deliveredAt, row.leadMs, row.workerMs, row.waitMs, row.costUsd, row.tries, row.steps, row.check, row.counted, row.reason];
+  const [alone, flow, plan] = data.rows;
+  // Only the longer of the two runs is taken off the lead time; each run costs the larger of its own cost and its steps'.
+  assert.deepEqual(figures(flow), ['workflow', hoursAgo(now, 10), hoursAgo(now, 3), 7 * hour, 50 * minute, 7 * hour - 50 * minute, 3.75, 4, 3, 'passed', true, null]);
+  assert.deepEqual(figures(plan), ['plan', hoursAgo(now, 30), hoursAgo(now, 26), 4 * hour, 45 * minute, 4 * hour - 45 * minute, 1.5, 5, 3, 'passed', true, null]);
+  assert.deepEqual(figures(alone), ['plan', hoursAgo(now, 2), hoursAgo(now, 0.5), 90 * minute, 15 * minute, 75 * minute, 0.25, 1, 1, 'passed', true, null]);
+  assert.deepEqual([data.totals.changes, data.totals.counted, data.totals.leadMedianMs, data.totals.costUsd, data.totals.waitMs], [3, 3, 4 * hour, 5.5, 10 * hour + 40 * minute]);
+  assert.deepEqual((await admin('/api/value?days=1')).data.rows.map(row => row.id), ['r1', 'wf-1'], 'a change is in the period by its delivery');
+
+  // A workflow sent without its start is timed from the approval of the plan, never from when the server first saw it.
+  clock.now += 5 * minute;
+  const late = { id: 'wf-2', title: 'Old window', stages: stagesSent, stage: 3, runs: ['x1'] };
+  assert.equal((await pc.send('/api/ingest', valuePicture(projectB, [valueRun(now, 'x1', 3, 2, [[30, 1, 1]], { deliveredAt: hoursAgo(now, 1), check: passedCheck })], late))).status, 200);
+  const old = (await admin(`/api/value?project=${projectB}`)).data.rows;
+  assert.deepEqual(old.map(row => [row.kind, row.id, row.requestedFrom, row.requestedAt, row.leadMs]), [['workflow', 'wf-2', 'plan', hoursAgo(now, 3), 2 * hour]]);
+});
+
+test('only a delivered change whose check passed is set against the baseline; the others say why, and a saving below zero is kept', async t => {
+  const { clock, admin, addMachine } = await withAdmin(t);
+  const now = clock.now, pc = await addMachine('admin', 'PC-1');
+  const runs = [
+    valueRun(now, 'ok', 5, 4, [[60, 1, 1]], { deliveredAt: hoursAgo(now, 3), costUsd: 1, check: passedCheck }),
+    // It waited a night: 28 hours from the plan to the push, for 30 minutes of work.
+    valueRun(now, 'night', 30, 29, [[30, 1, 0.5]], { deliveredAt: hoursAgo(now, 2), costUsd: 0.5, check: passedCheck }),
+    // A step that reports tokens and no cost: its hours count, its money cannot be known.
+    valueRun(now, 'nocost', 3, 2, [[30, 1, 0, 1000]], { deliveredAt: hoursAgo(now, 1), check: passedCheck }),
+    { ...valueRun(now, 'active', 1, 0, [[5, 1, 0.1]]), status: 'active', state: 'working', finishedAt: undefined },
+    valueRun(now, 'open', 6, 5, [[10, 1, 0.1]], { check: passedCheck }),
+    // An older extension: a link and no time.
+    valueRun(now, 'linked', 7, 6, [[10, 1, 0.1]], { check: passedCheck, mergeRequest: 'https://git.example.com/mr/7' }),
+    valueRun(now, 'failed', 8, 7, [[10, 1, 0.1]], { deliveredAt: hoursAgo(now, 6), check: { state: 'failed', reasons: ['1 verify command failed.'] } }),
+    valueRun(now, 'unchecked', 9, 8, [[10, 1, 0.1]], { deliveredAt: hoursAgo(now, 7) }),
+    valueRun(now, 'overridden', 10, 9, [[10, 1, 0.1]], { deliveredAt: hoursAgo(now, 8), check: { state: 'overridden', reasons: [], actions: ['push'] } })
+  ];
+  assert.equal((await pc.send('/api/ingest', valuePicture(projectA, runs))).status, 200);
+  const value = async (query = `project=${projectA}`) => (await admin(`/api/value?${query}`)).data;
+  const byId = (rows, pick) => Object.fromEntries(rows.map(row => [row.id, pick(row)]));
+
+  const before = await value();
+  assert.equal(before.baseline, null);
+  assert.deepEqual(byId(before.rows, row => row.reason), {
+    active: 'active', nocost: null, ok: null, open: 'notDelivered', linked: 'unknownDelivery', failed: 'failed', unchecked: 'unchecked', overridden: 'overridden', night: null
+  });
+  assert.ok(before.rows.every(row => row.fasterHours === null && row.savedHours === null && row.savedMoney === null && row.saving === 'noBaseline'), 'no saving without a baseline');
+  assert.deepEqual(before.rows.find(row => row.id === 'overridden').actions, ['push']);
+  assert.deepEqual([before.totals.counted, before.totals.overridden, before.totals.savedHours, before.totals.savedMoney], [3, 1, null, null]);
+
+  const set = await admin('/api/value/baseline', { project: projectA, hours: 8, leadHours: 24, rate: 500_000, currency: 'VND', usdRate: 25_000 }, 'PUT');
+  assert.deepEqual([set.status, set.data.baseline], [200, { hours: 8, leadHours: 24, rate: 500_000, currency: 'VND', usdRate: 25_000, by: 'Quản trị', at: now }]);
+  const priced = await value();
+  assert.deepEqual(priced.baseline, set.data.baseline);
+  const none = why => [null, null, null, why];
+  assert.deepEqual(byId(priced.rows, row => [row.fasterHours, row.savedHours, row.savedMoney, row.saving]), {
+    // 24 − 2 hours faster; 8 − 1 hours saved; 7 × 500,000 − 1 × 25,000.
+    ok: [22, 7, 3_475_000, null],
+    // 24 − 28; 8 − 27.5; −19.5 × 500,000 − 0.5 × 25,000.
+    night: [-4, -19.5, -9_762_500, null],
+    nocost: [22, 6.5, null, null],
+    active: none('active'), open: none('notDelivered'), linked: none('unknownDelivery'), failed: none('failed'), unchecked: none('unchecked'), overridden: none('overridden')
+  });
+  const { totals } = priced;
+  assert.deepEqual([totals.counted, totals.leadMedianMs, totals.fasterMedianHours, totals.savedHours, totals.savedMoney, totals.moneyLeftOut], [3, 2 * hour, 22, -6, -6_287_500, 1], 'plain sums, a value below zero included');
+
+  // Every project at once: the measured figures, no saving.
+  const all = await value('project=all');
+  assert.ok(all.rows.length === 9 && all.rows.every(row => row.saving === 'allProjects' && row.savedHours === null));
+  assert.deepEqual([all.baseline, all.totals.savedHours, all.totals.savedMoney], [null, null, null]);
+
+  // Without the hours on the clock no change is faster or slower, and the rest stands.
+  assert.equal((await admin('/api/value/baseline', { project: projectA, hours: 8, rate: 500_000, currency: 'VND', usdRate: 25_000 }, 'PUT')).status, 200);
+  const plain = await value();
+  assert.equal('leadHours' in plain.baseline, false);
+  assert.deepEqual(byId(plain.rows.filter(row => row.counted), row => [row.fasterHours, row.savedHours]), { ok: [null, 7], nocost: [null, 6.5], night: [null, -19.5] });
+  assert.deepEqual([plain.totals.fasterMedianHours, plain.totals.savedHours], [null, -6]);
+
+  assert.equal((await admin('/api/value/baseline', { project: projectA, clear: true }, 'PUT')).status, 200);
+  assert.equal((await value()).baseline, null, 'a cleared baseline is gone');
+});
+
+test('every role reads the value page of the projects it may see; only an admin or a lead sets a baseline, and the CSV quotes a formula', async t => {
+  const site = await withAdmin(t), { clock, admin, addUser, addMachine, base } = site;
+  const now = clock.now, pc = await addMachine('admin', 'PC-1');
+  const runs = [
+    valueRun(now, 'f1', 3, 2, [[30, 2, 1.5]], { title: '=1+1', deliveredAt: hoursAgo(now, 1), costUsd: 1.5, check: passedCheck }),
+    valueRun(now, 'f2', 4, 3, [[20, 1, 0.5]], { title: '@SUM(A1)', check: passedCheck })
+  ];
+  assert.equal((await pc.send('/api/ingest', valuePicture(projectA, runs))).status, 200);
+  assert.equal((await pc.send('/api/ingest', valuePicture(projectB, [valueRun(now, 'g1', 3, 2, [[30, 1, 1]], { deliveredAt: hoursAgo(now, 1), check: passedCheck })]))).status, 200);
+  const member = await addUser('minh', 'Member'), viewer = await addUser('vy', 'Viewer'), other = await addUser('lan', 'Lead', [projectB]), lead = await addUser('long', 'Lead', [projectA]);
+  const baseline = { project: projectA, hours: 8, rate: 40, currency: 'USD', usdRate: 1 };
+
+  assert.equal((await member('/api/value/baseline', baseline, 'PUT')).status, 403);
+  assert.equal((await viewer('/api/value/baseline', baseline, 'PUT')).status, 403);
+  assert.equal((await other('/api/value/baseline', baseline, 'PUT')).status, 404, 'a lead of another project');
+  assert.equal((await other(`/api/value?project=${projectA}`)).status, 404);
+  assert.deepEqual((await other('/api/value')).data.rows.map(row => row.id), ['g1'], 'a lead sees the rows of its own projects');
+  const wrong = [
+    { hours: 0 }, { hours: -1 }, { hours: '8' }, { hours: 10_001 }, { hours: null }, { leadHours: 0 }, { leadHours: 'x' }, { leadHours: 100_001 },
+    { rate: -1 }, { rate: 2e9 }, { rate: undefined }, { currency: 'usd' }, { currency: 'US' }, { currency: ['USD'] }, { currency: 'VND', usdRate: 0 }, { usdRate: 2 }, { currency: 'VND', usdRate: 2e6 }
+  ];
+  for (const change of wrong) assert.equal((await lead('/api/value/baseline', { ...baseline, ...change }, 'PUT')).status, 400, JSON.stringify(change));
+  assert.equal((await lead('/api/value/baseline', { ...baseline, project: 'not-a-project' }, 'PUT')).status, 404);
+  assert.equal((await lead('/api/value/baseline', baseline, 'PUT', { 'X-Requested-With': 'other' })).status, 403, 'only from the page');
+  assert.equal((await lead(`/api/value?project=${projectA}`)).data.baseline, null, 'nothing was kept');
+  const set = await lead('/api/value/baseline', baseline, 'PUT');
+  assert.deepEqual([set.status, set.data.baseline.by], [200, 'LONG']);
+
+  // A viewer reads every figure, the rate and the money included, and sets nothing.
+  const seen = await viewer(`/api/value?project=${projectA}`);
+  assert.deepEqual([seen.status, seen.data.baseline.rate, seen.data.canSet], [200, 40, false]);
+  const counted = seen.data.rows.find(row => row.id === 'f1');
+  // 8 − 1.5 hours waited; 6.5 × 40 − 1.5 × 1.
+  assert.deepEqual([counted.leadMs, counted.workerMs, counted.waitMs, counted.savedHours, counted.savedMoney], [2 * hour, 30 * minute, 90 * minute, 6.5, 258.5]);
+
+  // A person of another workspace sees none of it.
+  const second = (await admin('/api/admin/workspaces', { name: 'Team B' })).data.workspace.id;
+  assert.equal((await admin(`/api/admin/users?w=${second}`, { username: 'bao', name: 'Bảo', role: 'Admin', password })).status, 200);
+  const bao = site.browser();
+  assert.equal((await bao('/api/login', { username: 'bao', password })).status, 200);
+  assert.deepEqual((await bao('/api/value')).data.rows, []);
+  assert.equal((await bao(`/api/value?project=${projectA}`)).status, 404);
+  assert.equal((await bao('/api/value/baseline', baseline, 'PUT')).status, 404);
+
+  // The CSV has the same numbers, one line per change, and a title that starts like a formula is quoted.
+  const response = await fetch(`${base}/api/value.csv?project=${projectA}&days=730`, { headers: { Cookie: viewer.jar.cookie } });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type'), /^text\/csv; charset=utf-8$/);
+  assert.equal(response.headers.get('content-disposition'), 'attachment; filename="xdev-value-2026-12-09.csv"');
+  const lines = (await response.text()).replace(/^﻿/, '').split('\r\n');
+  assert.equal(lines[0], 'project,member,kind,id,title,requested_at,delivered_at,lead_minutes,worker_minutes,wait_minutes_max,cost_usd,tries,steps,check,counted,reason,'
+    + 'baseline_lead_hours,faster_hours,baseline_hours,rate,currency,usd_rate,saved_hours,saved_money');
+  assert.deepEqual(lines.slice(1), [
+    `shop-api,Quản trị,run,f1,'=1+1,${hoursAgo(now, 3)},${hoursAgo(now, 1)},120,30,90,1.5,2,1,passed,yes,,,,8,40,USD,1,6.5,258.5`,
+    `shop-api,Quản trị,run,f2,'@SUM(A1),${hoursAgo(now, 4)},,,20,,0.5,1,1,passed,no,notDelivered,,,8,40,USD,1,,`,
+    ''
+  ]);
+  assert.equal((await fetch(`${base}/api/value.csv`)).status, 401, 'the CSV needs a session');
+});

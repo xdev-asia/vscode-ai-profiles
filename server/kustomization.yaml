@@ -13,6 +13,7 @@ configMapGenerator:
       - ops-server.cjs
       - store.cjs
       - library.cjs
+      - value.cjs
   - name: xdev-ops-public
     files:
       - public/index.html
