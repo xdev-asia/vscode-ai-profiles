@@ -503,6 +503,8 @@ Open **xDev Squad → MCP** (or run **xDev AI: Open MCP Settings**) to see wheth
 2. xDev AI keeps a fixed port (7788 when it is free), turns on automatic start, and starts the server.
 3. It adds the `xdev_ai` server to the folder's `.mcp.json`; other servers in the file are kept.
 
+In a workspace with several folders the command first asks which folder, and shows for each whether it is set up; the MCP tab then reads **Set up a folder…** and lists them. A script or another command can give the folder, by path or by name: `vscode.commands.executeCommand('xdevAi.initMcp', 'my-folder')` skips the question. CodeGraph is used per folder as well: a plan is explored in the repositories it is about, and a worker gets CodeGraph only when its own repository has an index.
+
 The file names two variables, `XDEV_AI_MCP_URL` and `XDEV_AI_MCP_TOKEN`, instead of the token, so it holds no secret. xDev AI sets them in every AI terminal it opens while the server of that window runs. Open a Claude Code terminal from xDev AI in the folder; Claude Code asks once to use the server from `.mcp.json`. Reopen terminals that were open before the setup or before a token rotation. In a session started elsewhere the variables are missing: the server shows as failed and the rest of the session works. For such sessions, and for Codex and Gemini CLI, copy the client configuration as described below.
 
 The variables are visible to programs that run in those terminals. Stop the server, or do not start it automatically, when you do not want that.

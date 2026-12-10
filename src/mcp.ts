@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
+import { isAbsolute, relative } from 'node:path';
 import { createServer as createProbe, type AddressInfo } from 'node:net';
 import * as vscode from 'vscode';
 import { type Accounts } from './accounts';
@@ -1847,7 +1848,7 @@ export function registerXdevMcp(
       : 'xDev AI MCP configuration copied. Keep it private. The port changes when MCP restarts; set xdevAi.mcp.port to keep it.');
   };
   let toolCache: { key: string; tools: McpPanelState['tools'] } | undefined;
-  let fileCache: { time: number; setUp: boolean } | undefined;
+  let fileCache: { time: number; setUp: boolean; folders: { name: string; setUp: boolean }[] } | undefined;
   async function configureFolder(values: Record<string, unknown>, label: string, chosen?: string): Promise<number> {
     const file = folderFile(chosen);
     const folder = file && vscode.workspace.workspaceFolders?.find(candidate => folderFile(candidate.uri.fsPath) === file);
@@ -1886,11 +1887,16 @@ export function registerXdevMcp(
         };
       }
       // The panel refreshes often while a worker runs; the file is read at most every two seconds.
-      if (!fileCache || Date.now() - fileCache.time > 2_000) fileCache = { time: Date.now(), setUp: hasXdevServer(readFolderFile()) };
+      if (!fileCache || Date.now() - fileCache.time > 2_000) {
+        fileCache = {
+          time: Date.now(), setUp: hasXdevServer(readFolderFile()),
+          folders: (vscode.workspace.workspaceFolders ?? []).map(folder => ({ name: folder.name, setUp: hasXdevServer(readFolderFile(folder.uri.fsPath)) }))
+        };
+      }
       return {
         ready: ready(), running: Boolean(connection), url: connection?.url, port: settings.port, portBusy, autoStart: settings.autoStart,
         accountControl: settings.level, squadControl: settings.squadLevel, confirmIn: settings.confirmIn,
-        folder: vscode.workspace.workspaceFolders?.[0]?.name, folderSetUp: fileCache.setUp, tools: toolCache.tools
+        folder: vscode.workspace.workspaceFolders?.[0]?.name, folderSetUp: fileCache.setUp, folders: fileCache.folders, tools: toolCache.tools
       };
     },
     async start() {
@@ -1916,13 +1922,27 @@ export function registerXdevMcp(
     },
     copyConfiguration,
     configureFolder,
-    async setUpFolder() {
-      const folder = vscode.workspace.workspaceFolders?.[0];
-      const file = folderFile();
-      if (!ready() || !folder || !file) throw new Error('Open a trusted workspace folder to set up xDev AI MCP.');
+    async setUpFolder(chosenFolder?: string) {
+      const all = vscode.workspace.workspaceFolders ?? [];
+      if (!ready() || !all.length) throw new Error('Open a trusted workspace folder to set up xDev AI MCP.');
+      let folder: vscode.WorkspaceFolder | undefined = all[0];
+      if (chosenFolder !== undefined) {
+        folder = all.find(candidate => isAbsolute(chosenFolder) && relative(candidate.uri.fsPath, chosenFolder) === '') ?? all.find(candidate => candidate.name === chosenFolder);
+        if (!folder) throw new Error(`“${chosenFolder.slice(0, 200)}” is not a folder of this workspace. Folders: ${all.map(candidate => candidate.name).join(', ')}.`);
+      } else if (all.length > 1) {
+        const picked = await vscode.window.showQuickPick(all.map(candidate => ({
+          label: candidate.name, description: candidate.uri.fsPath,
+          detail: hasXdevServer(readFolderFile(candidate.uri.fsPath)) ? 'Set up' : 'Not set up', folder: candidate
+        })), { title: 'Set up xDev AI MCP for which folder?', placeHolder: 'Workspace folder', ignoreFocusOut: true });
+        if (!picked || disposed) return;
+        folder = picked.folder;
+      }
+      const chosen = folder.uri.fsPath;
+      const file = folderFile(chosen);
+      if (!file) throw new Error('Open a trusted workspace folder to set up xDev AI MCP.');
       const settings = mcpSettings();
       // A .mcp.json that cannot take the server stops the setup here, before any setting changes or the server restarts.
-      withXdevServer(readFolderFile(), settings.port || 7788);
+      withXdevServer(readFolderFile(chosen), settings.port || 7788);
       const keep = 'Keep current settings';
       const pick = await vscode.window.showQuickPick([
         ...setupPresets.map(({ label, description, detail }) => ({ label, description, detail })),
@@ -1930,7 +1950,7 @@ export function registerXdevMcp(
       ], { title: `Set up xDev AI MCP for ${folder.name}`, placeHolder: 'What may AI clients connected to this folder do?' });
       if (!pick || disposed) return;
       const preset = setupPresets.find(candidate => candidate.label === pick.label);
-      await configureFolder(preset?.values ?? {}, pick.label);
+      await configureFolder(preset?.values ?? {}, pick.label, chosen);
       const open = 'Open AI Terminal';
       const show = 'Show .mcp.json';
       void vscode.window.showInformationMessage(
@@ -1948,7 +1968,9 @@ export function registerXdevMcp(
     }
   };
   setMcpControl(control);
-  const runSetup = () => control.setUpFolder().catch(error =>
+  const runSetup = (folder?: unknown) => control.setUpFolder(
+    typeof folder === 'string' ? folder : folder && typeof folder === 'object' && typeof (folder as vscode.Uri).fsPath === 'string' ? (folder as vscode.Uri).fsPath : undefined
+  ).catch(error =>
     void vscode.window.showErrorMessage(`xDev AI MCP could not be set up. ${error instanceof Error ? error.message : ''}`));
   context.subscriptions.push(vscode.commands.registerCommand('xdevAi.initMcp', runSetup));
   const autoStart = () => {

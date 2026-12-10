@@ -31,7 +31,7 @@ import { gitIn, TeamBranch } from './team-git';
 import { TeamSync, type TeammateApprovals } from './team-sync';
 import { findCard, kanbanBoard, kanbanMove, kanbanPage, remainingSteps, type KanbanColumn } from './kanban';
 import { memoryTextLimit } from './squad-memory';
-import { exploreCode, hasCodegraph, labelRoots, resolveRepository, workspaceRepositories, type LabeledRoot } from './squad-codegraph';
+import { CodegraphPauses, codegraphFolder, exploreRepositories, labelRoots, resolveRepository, workspaceRepositories, type LabeledRoot } from './squad-codegraph';
 import { folderFingerprint, workspaceKnowledge } from './knowledge-command';
 import { codexWindowsSandboxes, runWorker, sessionIdPattern } from './squad-codex';
 import { commandText, launch, readCommands, terminalArguments, workerSummary, type DroppedCommand, type WorkerSettings, workerEffort } from './squad-worker';
@@ -475,22 +475,21 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       otherFolders: () => workspaceRoots().slice(1).map(root => root.path),
       knowledge: async () => (knowledge => knowledge && { root: knowledge.root, context: knowledge.context })(await workspaceKnowledge()),
       fingerprint: folderFingerprint,
-      codeContext: async (request, signal) => {
-        const folder = workspaceFolder();
-        if (!folder || !squadSetting('codegraph', true) || Date.now() < this.codegraphPausedUntil) return undefined;
-        const started = Date.now();
+      codeContext: async (request, signal, repositories) => {
+        const roots = workspaceRoots();
+        if (!roots.length || !squadSetting('codegraph', true)) return undefined;
         const timeoutMs = codegraphTimeoutMs();
-        const text = await exploreCode(folder, request, { signal, timeoutMs });
-        if (!text && !signal.aborted && Date.now() - started > timeoutMs * 0.75) {
-          // A busy, locked, or very large index would otherwise delay every message by the full timeout.
-          this.codegraphPausedUntil = Date.now() + 10 * 60_000;
-          void vscode.window.showWarningMessage(`CodeGraph did not answer within ${Math.round(timeoutMs / 1000)} seconds. Squad plans without it for the next 10 minutes. A large index may need a longer xdevAi.squad.codegraphTimeoutSeconds; a stale lock clears with "codegraph unlock".`);
+        // The repositories the plan may be about, each in its own folder, within one time limit.
+        const { text, slow } = await exploreRepositories(roots, repositories?.length ? repositories : ['.'], request, { signal, totalMs: timeoutMs, pauses: this.codegraphPauses });
+        for (const folder of slow) {
+          // A busy, locked, or very large index would otherwise delay every message by the full timeout; only its folder pauses.
+          void vscode.window.showWarningMessage(`CodeGraph did not answer in ${basename(folder)} within ${Math.round(timeoutMs / 1000)} seconds. Squad plans without it there for the next 10 minutes. A large index may need a longer xdevAi.squad.codegraphTimeoutSeconds; a stale lock clears with "codegraph unlock".`);
         }
         return text;
       },
-      codegraphRoot: async () => {
-        const folder = workspaceFolder();
-        return folder && squadSetting('codegraph', true) && await hasCodegraph(folder) ? folder : undefined;
+      codegraphRoot: async repo => {
+        if (!squadSetting('codegraph', true)) return undefined;
+        return codegraphFolder(workspaceRoots(), repo ?? '.');
       },
       checkDisk: async () => {
         const minimum = minFreeBytes();
@@ -568,7 +567,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
   private repositoryCache?: { folder: string; time: number; list: Promise<string[]> };
   private remotePoll?: ReturnType<typeof setTimeout>;
   private readonly stateWatch?: { dispose(): void };
-  private codegraphPausedUntil = 0;
+  private readonly codegraphPauses = new CodegraphPauses();
   private readonly worktrees: Worktrees;
 
   /**
@@ -1617,7 +1616,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       const mcp = mcpControl();
       if (!mcp) throw new Error('xDev AI MCP is not available in this window.');
       switch (message.action) {
-        case 'setup': return mcp.setUpFolder();
+        case 'setup': return mcp.setUpFolder(typeof message.folder === 'string' ? message.folder : undefined);
         case 'start': return mcp.start();
         case 'stop': return mcp.stop();
         case 'copy': return mcp.copyConfiguration();

@@ -8,6 +8,10 @@
 
 - **A window that is older than the installed xDev AI says so.** VS Code can update xDev AI while a window stays open; that window then cannot save newer settings and misses newer features. xDev AI now notices this when it starts, when the installed extensions change, and when the window gets focus, and offers to reload the window.
 
+### Changed
+
+- **Several folders in one workspace: Set up for this folder asks which folder, and CodeGraph is used per folder.** **Set up MCP for This Folder** (and the button on the MCP tab, which then reads **Set up a folder…** and lists which folders are set up) asks which folder when the workspace has several; the command also takes a folder as an argument. Squad explores a plan with CodeGraph in the repositories the plan is about, within the same time limit in total, and a worker gets CodeGraph only when its own repository has an index. After a timeout, only the folder that was slow is paused for 10 minutes, not CodeGraph for all folders.
+
 ### Fixed
 
 - **Squad workers keep the knowledge repository unchanged.** The folders a worker is only given to read, the team's knowledge repository among them, are now closed to its tools by rules, not only by its instructions. A step also compares the knowledge repository before and after it ran and tells you when it changed. A knowledge repository that the rules cannot protect is not given to the worker, and Squad says why. A program started by an allowed command is still only detected, not stopped.

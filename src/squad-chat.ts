@@ -13,7 +13,7 @@ import { deliveryCheck, overrideActions, repoName, runCheckState, shownCheck, ty
 import { SquadMemory } from './squad-memory';
 import { sessionFolder } from './squad-storage';
 import { readCodexTranscript, readTranscript, type TranscriptItem } from './squad-transcript';
-import { suggestRepository } from './squad-codegraph';
+import { mentionedRepositories, suggestRepository } from './squad-codegraph';
 import { codexGitReadOnly } from './squad-codex';
 import {
   cannotClose, editsFiles, limitReached, parseGateOutput, parsePlanOutput, parseWorkerOutput, sameFolder, shellProblem, shellStuck, summaryLimit, withTrailers, workerEffort, workerEfforts, workerModel, type ActivityKind, type WorkerEffort, type WorkerActivity, type WorkerMode, type WorkerRequest,
@@ -445,10 +445,13 @@ export interface WorkerHost {
    * worker. Undefined when the folder is no git repository or git did not answer.
    */
   fingerprint?(folder: string): Promise<string | undefined>;
-  /** A CodeGraph excerpt relevant to the request, or undefined when unavailable. */
-  codeContext?(request: string, signal: AbortSignal): Promise<string | undefined>;
-  /** The folder holding a CodeGraph index workers may query, if enabled. */
-  codegraphRoot?(): Promise<string | undefined>;
+  /**
+   * A CodeGraph excerpt relevant to the request, or undefined when unavailable. `repositories` are those the plan
+   * may be about (the ones the request names, else all): each that has CodeGraph is explored in its own folder.
+   */
+  codeContext?(request: string, signal: AbortSignal, repositories?: readonly string[]): Promise<string | undefined>;
+  /** The folder holding a CodeGraph index workers may query, if enabled: that of `repo` when given, else the first folder's. */
+  codegraphRoot?(repo?: string): Promise<string | undefined>;
   /** Throws when the disk holding the worktrees is too full to start more work. */
   checkDisk?(): Promise<void>;
   /** Deletes what workers left in the accounts' folders: Claude Code transcripts for these worktree paths, and the files of these Codex sessions. */
@@ -1006,7 +1009,8 @@ export class SquadChat {
         if (role !== 'Lead' || !this.host?.codeContext) return undefined;
         run.status = 'Lead is reading the code map…';
         this.changed();
-        const excerpt = await this.host.codeContext(prompt, run.signal).catch(() => undefined);
+        const named = mentionedRepositories(repositories, [prompt]);
+        const excerpt = await this.host.codeContext(prompt, run.signal, named.length ? named : repositories).catch(() => undefined);
         run.signal.throwIfAborted();
         run.status = 'Lead is responding…';
         this.changed();
@@ -1981,7 +1985,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         const others = (record.trees ?? []).filter(other => other !== tree).map(other => repoName(other.target));
         const changed = step.role !== 'Implement'
           ? await this.host!.worktrees.changedFiles?.(tree).catch(() => []) ?? [] : [];
-        const graph = await this.host!.codegraphRoot?.().catch(() => undefined);
+        const graph = await this.host!.codegraphRoot?.(tree.target).catch(() => undefined);
         const shared = await this.artifacts?.context().catch(() => []) ?? [];
         /** The account doing the step; another one takes over when this one has no usage left. */
         let worker = agent;
