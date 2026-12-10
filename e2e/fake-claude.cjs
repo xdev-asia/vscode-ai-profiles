@@ -6,7 +6,9 @@
 // - a task with "Ask first" reports "blocked" with a question, and the answer creates ANSWER.md;
 // - a task with "No usage for ACCOUNT-FOLDER" ends as Claude Code does when that account has reached its usage
 //   limit; under any other account the rest of the task is done;
-// - a prompt with "commit_convention" gets a "commit_message" that quotes it.
+// - a prompt with "commit_convention" gets a "commit_message" that quotes it;
+// - a task with "Report tests: TEXT" reports TEXT, to the end of the line, as what it says about its tests;
+//   any other task reports nothing about tests.
 // With XDEV_E2E_WORKER_LOG set, each headless run adds its arguments, folder, and prompt to that file.
 // Without `-p` it is the interactive CLI: it prints a line and ends. With `--remote-control` it first writes its
 // arguments to .fake-claude-remote.json in its folder, so the suite can check what the session was started with.
@@ -106,5 +108,7 @@ process.stdin.on('end', () => {
   const summary = `${file ? `Created ${file}.` : 'Nothing to do.'}${prompt.taken_over ? ' Took the task over.' : ''}`;
   // With a commit convention in the prompt, the change gets a commit message in it.
   const commit = file && prompt.commit_convention ? { commit_message: `docs: add ${file}\n\nWritten per: ${prompt.commit_convention}` } : {};
-  report({ status: 'done', summary, files_changed: file ? [file] : [], ...commit }, Number(process.env.XDEV_E2E_WORK_MS ?? 3_000));
+  // What the worker says about its tests, when the task says what to say.
+  const tests = /Report tests: ([^\r\n]+)/.exec(task)?.[1].trim();
+  report({ status: 'done', summary, files_changed: file ? [file] : [], ...(tests ? { tests } : {}), ...commit }, Number(process.env.XDEV_E2E_WORK_MS ?? 3_000));
 });

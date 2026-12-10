@@ -232,3 +232,98 @@ test('workspace customizations persist across sessions and disable tool use', as
   await restored.removeSkill(id);
   assert.deepEqual(openChat().customizations.read().skills, []);
 });
+
+test('the snapshot gives a finished run its check state, and an active run none, without saving it', async t => {
+  const { openChat, storage } = await setup(t);
+  const trees = [{ target: '.', repo: '/w', path: '/t', branch: 'xdev/squad/1', base: 'b0', commit: 'c1' }];
+  const base = { request: 'r', prompt: 'p', time: 1, steps: [], costUsd: 0, sessions: [], trees };
+  await storage.update('squadChat.v1', { entries: [], runs: [
+    { ...base, id: 'a', status: 'active' }, { ...base, id: 'd', status: 'done' }, { ...base, id: 's', status: 'stopped' },
+    { ...base, id: 't', status: 'done', trees: undefined }, { ...base, id: 'e', status: 'done', trees: [] }
+  ] });
+  const { runs } = openChat().snapshot();
+  assert.equal(runs.find(run => run.id === 'a').check, undefined);
+  assert.equal(runs.find(run => run.id === 'd').check.state, 'unchecked');
+  assert.deepEqual(runs.find(run => run.id === 's').check.reasons, ['No verify command ran on this run.']);
+  assert.equal(storage.get('squadChat.v1').runs[1].check, undefined);
+  // A run that only wrote text has no worktree: nothing to merge, so it does not read "not checked" for ever.
+  assert.equal(runs.find(run => run.id === 't').check, undefined);
+  assert.equal(runs.find(run => run.id === 'e').check, undefined);
+});
+
+test('recordOverride saves nothing on a passed run, saves once on an unchecked run, and the override survives a reload', async t => {
+  const { openChat, storage } = await setup(t);
+  const base = { request: 'r', prompt: 'p', time: 1, steps: [], costUsd: 0, sessions: [], status: 'done', trees: [{ target: '.', repo: '/w', path: '/t', branch: 'xdev/squad/1', base: 'b0' }] };
+  const passed = { ...base, id: 'p', verify: { time: 100, checks: [{ repo: '.', command: 'npm test', ok: true, code: 0, ms: 1, output: '' }] } };
+  await storage.update('squadChat.v1', { entries: [], runs: [passed, { ...base, id: 'u' }] });
+  const saves = t.mock.method(storage, 'update');
+  const chat = openChat();
+  assert.equal(await chat.recordOverride('p', 'merge'), undefined);
+  assert.equal(saves.mock.callCount(), 0, 'a passed run saves nothing');
+  assert.equal(storage.get('squadChat.v1').runs[0].override, undefined);
+
+  const check = await chat.recordOverride('u', 'push');
+  assert.deepEqual(check, { state: 'unchecked', reasons: ['No verify command ran on this run.'] });
+  assert.equal(saves.mock.callCount(), 1, 'an unchecked run saves once');
+  const saved = storage.get('squadChat.v1').runs.find(run => run.id === 'u').override;
+  assert.equal(saved.action, 'push');
+  assert.equal(saved.state, 'unchecked');
+  assert.deepEqual(saved.reasons, check.reasons);
+  assert.equal(typeof saved.time, 'number');
+
+  const reloaded = openChat();
+  assert.equal(reloaded.run('u').override.action, 'push');
+  assert.equal(reloaded.snapshot().runs.find(run => run.id === 'u').check.state, 'overridden');
+  assert.equal(await reloaded.recordOverride('u', 'push'), undefined, 'the action that was confirmed needs no second override');
+  assert.equal(saves.mock.callCount(), 1);
+
+  // A yes covers one action: the merge is recorded too. The override keeps both, and which was the latest.
+  assert.deepEqual(storage.get('squadChat.v1').runs.find(run => run.id === 'u').override.actions, ['push']);
+  assert.deepEqual(await reloaded.recordOverride('u', 'merge'), { state: 'unchecked', reasons: ['No verify command ran on this run.'] });
+  assert.equal(saves.mock.callCount(), 2);
+  const both = storage.get('squadChat.v1').runs.find(run => run.id === 'u').override;
+  assert.equal(both.action, 'merge');
+  assert.deepEqual(both.actions, ['push', 'merge']);
+  assert.deepEqual(reloaded.snapshot().runs.find(run => run.id === 'u').check, { state: 'overridden', reasons: ['No verify command ran on this run.'], actions: ['merge', 'push'] });
+  // Merge, push, and merge again: neither is recorded a second time for the same work.
+  for (const action of ['merge', 'push', 'merge']) assert.equal(await reloaded.recordOverride('u', action), undefined, action);
+  assert.equal(saves.mock.callCount(), 2);
+});
+
+test('a yes after later work starts a new override, and one after checks that failed does too', async t => {
+  const { openChat, storage } = await setup(t);
+  const tree = { target: '.', repo: '/w', path: '/t', branch: 'xdev/squad/1', base: 'b0' };
+  const step = ended => ({ role: 'Implement', brief: 'b', profile: 'a', kind: 'claude', accountId: 'claude:1', revision: 'r', status: 'done', tests: '3 passed', ended });
+  const base = { request: 'r', prompt: 'p', time: 1, costUsd: 0, sessions: [], status: 'done', trees: [tree] };
+  // The override is a minute old, and what came after it half a minute.
+  const far = Date.now() - 30_000;
+  const override = { time: Date.now() - 60_000, action: 'merge', actions: ['merge'], state: 'unchecked', reasons: ['No verify command ran on this run.'] };
+  const failed = { started: far, time: far, checks: [{ repo: '.', command: 'npm test', ok: false, code: 1, ms: 1, output: '' }] };
+  await storage.update('squadChat.v1', { entries: [], runs: [
+    // A step ended after the merge was confirmed.
+    { ...base, id: 'w', steps: [step(1), step(far)], override },
+    // A file was discarded after the merge was confirmed.
+    { ...base, id: 't', steps: [step(1)], touched: far, override },
+    // The checks ran after the merge was confirmed, and failed.
+    { ...base, id: 'f', steps: [step(1)], verify: failed, override },
+    // An override from before the list was kept.
+    { ...base, id: 'o', steps: [step(1)], override: { time: override.time, action: 'merge', state: 'unchecked', reasons: override.reasons } }
+  ] });
+  const chat = openChat();
+  const saved = id => storage.get('squadChat.v1').runs.find(run => run.id === id).override;
+  for (const id of ['w', 't']) {
+    assert.equal((await chat.recordOverride(id, 'push')).state, 'unchecked', id);
+    assert.deepEqual(saved(id).actions, ['push'], `${id}: the merge was confirmed for older files`);
+    assert.equal((await chat.recordOverride(id, 'merge')).state, 'unchecked', `${id}: so the merge is asked about again`);
+    assert.deepEqual(saved(id).actions, ['push', 'merge']);
+  }
+  assert.deepEqual(await chat.recordOverride('f', 'push'), { state: 'failed', reasons: ['npm test failed with exit code 1.'] });
+  assert.deepEqual(saved('f').actions, ['push'], 'the merge was confirmed before the checks failed');
+  assert.equal(saved('f').state, 'failed');
+  assert.equal((await chat.recordOverride('f', 'merge')).state, 'failed');
+  assert.deepEqual(saved('f').actions, ['push', 'merge']);
+
+  assert.equal(await chat.recordOverride('o', 'merge'), undefined, 'the one action of an older override is still covered');
+  assert.equal((await chat.recordOverride('o', 'push')).state, 'unchecked');
+  assert.deepEqual(saved('o').actions, ['merge', 'push']);
+});

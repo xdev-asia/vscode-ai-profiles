@@ -107,6 +107,7 @@ MCP clients can read these settings but not change them. Over MCP: `xdev_observe
 Always, for a connected project:
 
 - Run titles; each step's role, model, effort, state, tries, tokens, cost and time; the question of a blocked step and the summary of a failed one; branch names and merge request links.
+- The check state of a finished run that has a worktree and up to five reasons for it (that no verify command ran, or which step reported no tests). Failed verify commands are sent as a count, never as the text of a command. For a run that was merged or pushed anyway: which of the two, or both.
 - The workflow's title, stages and current stage.
 - Account names with their quota percentages. An email address in a name is shortened to its first letter and domain.
 - The audit log's actions, with who did them and whether they worked. Not their details.

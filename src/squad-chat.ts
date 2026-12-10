@@ -9,6 +9,7 @@ import { isRole, roles, SquadStore, type Role } from './squad';
 import { SquadCustomizations, type Skill } from './squad-customizations';
 import { taskSkillRule, taskSkills } from './default-skills';
 import type { SquadArtifacts } from './squad-artifacts';
+import { deliveryCheck, overrideActions, repoName, runCheckState, shownCheck, type RunCheck } from './run-check';
 import { SquadMemory } from './squad-memory';
 import { sessionFolder } from './squad-storage';
 import { readCodexTranscript, readTranscript, type TranscriptItem } from './squad-transcript';
@@ -28,6 +29,8 @@ import {
 } from './workflow';
 
 const storageKey = 'squadChat.v1';
+/** What the checks of a run end with when Stop ended them. */
+export const checksStopped = 'The checks were stopped.';
 const workerRoles = ['Implement', 'Review', 'Tests'] as const satisfies readonly Role[];
 type WorkerRole = typeof workerRoles[number];
 export const chatPromptLimit = 8_000;
@@ -169,6 +172,14 @@ export interface RunStep extends Job {
   resolves?: string;
   /** The commit message an Implement worker wrote for its change, without trailers. */
   commitMessage?: string;
+  /** What the worker reported about the tests it ran, as it wrote it; empty when it ran none. */
+  tests?: string;
+  /**
+   * When the step's work last stopped, in milliseconds since the epoch: it became done, failed, or blocked, or its worker
+   * was lost, or it was skipped or closed while someone worked in it. It tells whether files could have changed after the
+   * verify commands started, so a step that never started has none.
+   */
+  ended?: number;
 }
 
 /** One repository's worktree in a run. */
@@ -224,8 +235,18 @@ export interface RunRecord {
   /** Tokens used by the steps and the checks of the run. */
   tokens?: number;
   sessions: RunSession[];
-  /** The last time xdev_squad_verify ran the quality-gate commands in the run's worktrees. */
-  verify?: { time: number; running?: boolean; checks: VerifyCheck[] };
+  /**
+   * The last time the quality-gate commands ran in the run's worktrees. `started` is when they began and `time` when
+   * they ended; a verify saved by an older version has no `started`.
+   */
+  verify?: { started?: number; time: number; running?: boolean; checks: VerifyCheck[] };
+  /**
+   * The person merged or pushed the run while it was unchecked or failed; a verify that finishes later replaces this.
+   * `action` is the newest yes and `actions` every action confirmed for this work; one saved before the list was kept has only `action`.
+   */
+  override?: { time: number; action: 'merge' | 'push'; actions?: ('merge' | 'push')[]; state: 'unchecked' | 'failed'; reasons: string[] };
+  /** When the files last changed outside a step: a file was discarded. A verify from before is old. The release notes xDev AI writes itself do not count. */
+  touched?: number;
 }
 
 /** A finished run, kept after the run itself is removed so the panel can show trends. */
@@ -645,8 +666,12 @@ function archiveChat(state: Thread): void {
   ].slice(0, chatLimit);
 }
 
-function repoName(target: string): string {
-  return target === '.' ? 'workspace' : target;
+/**
+ * The end time of a step that is skipped or closed while someone worked in it, in a terminal or as a worker: they may
+ * have changed files. A step that never started changed none and gets no end time.
+ */
+function stoppedWork(step: RunStep): { ended?: number } {
+  return step.status === 'terminal' || step.status === 'running' ? { ended: Date.now() } : {};
 }
 
 /** A merge, push, or deploy worked out and shown to the user before it is made. */
@@ -804,8 +829,12 @@ export class SquadChat {
   private readonly released = new Set<(workflowId: string) => void>();
   /** Work in flight in this window: at most one chat request (key '') and one step per run (key: the run id). */
   private readonly working = new Map<string, ActiveRun>();
-  /** xdev_squad_verify checks in flight, by run id. */
-  private readonly verifying = new Map<string, Promise<VerifyCheck[]>>();
+  /**
+   * The runs whose verify commands run now, in this window. Run Checks and xdev_squad_verify keep the promise of the
+   * result and what stops them; the Verify stage of a workflow holds its runs with neither, and is stopped as a chat request.
+   * This, and not a flag saved on the run, says that checks are running: a window that was closed left its flag behind.
+   */
+  private readonly verifying = new Map<string, { controller?: AbortController; work?: Promise<VerifyCheck[]> }>();
   /** The work the panel shows first. */
   private get active(): ActiveRun | undefined {
     return this.working.values().next().value;
@@ -864,7 +893,8 @@ export class SquadChat {
       approver: options.approver,
       accountPool: options.accountPool,
       onLimit: options.onLimit,
-      runs: runs ?? [],
+      /** The saved runs; a finished one that has a worktree carries its check state, which is worked out here and never saved. */
+      runs: (runs ?? []).map(run => (check => check ? { ...run, check } : run)(shownCheck(run))),
       workflow,
       /** The stages of the current workflow: the version 2 stages, or the text stages of an older workflow. */
       workflowStages: stagesOf(workflow),
@@ -879,6 +909,8 @@ export class SquadChat {
       chatBusy: this.working.has('') || Boolean(remote),
       /** Runs with a step working now. Other runs can be started, finished, or reviewed meanwhile. */
       busyRuns: this.busyRuns(),
+      /** Runs whose verify commands run now, in this window. */
+      checkingRuns: [...this.verifying.keys()],
       /** Each piece of work in flight, with its live activity. */
       working: [...this.working.values()].map(job => ({ run: job.key || [...job.claims][0], status: job.status, live: job.live })),
       /** A run in another VS Code window that shares this workspace's Squad. */
@@ -1697,44 +1729,60 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
 
   /**
    * Runs the quality-gate commands (xdevAi.sdlc.verifyCommands) in every worktree of a run, keeps the results on the
-   * run, and resolves with them. A second call while the checks run returns the same promise.
+   * run, and resolves with them. A second call while the checks run returns the same promise. Stop of the run ends
+   * them: the promise is then rejected and nothing of them is kept.
    */
   verifyRun(id: unknown): Promise<VerifyCheck[]> {
     const record = this.run(id);
     if (!record) return Promise.reject(new Error('Unknown run id.'));
     const running = this.verifying.get(record.id);
-    if (running) return running;
+    if (running) return running.work ?? Promise.reject(new Error('The Verify stage of the workflow is running the checks of this run. Wait for it to end.'));
     const host = this.host;
     if (!host?.check) return Promise.reject(new Error('Checks run only in a VS Code window with a workspace folder.'));
-    if (record.steps.some(step => step.status === 'running')) return Promise.reject(new Error('A step of this run is working. Run the checks when it ends.'));
+    // A run is busy also while no step is marked as working: Lead reviews a step in the worktree, or the next step is being started.
+    if (this.busyRun(record.id) || record.steps.some(step => step.status === 'running')) return Promise.reject(new Error('A step of this run is working. Run the checks when it ends.'));
     const trees = (record.trees ?? []).filter(tree => existsSync(tree.path));
     if (!trees.length) return Promise.reject(new Error(record.trees?.length ? 'The worktrees of this run were removed.' : 'This run has no worktree to check.'));
     const plan = trees.map(tree => ({ repo: tree.target, cwd: tree.path, commands: [...(host.verifyCommands?.(tree.target === '.' ? undefined : tree.target) ?? [])] }));
     if (!plan.some(target => target.commands.length)) {
       return Promise.reject(new Error('Set the checks to run in xdevAi.sdlc.verifyCommands, such as "npm test" and "npm run lint".'));
     }
-    const signal = new AbortController().signal;
+    const controller = new AbortController();
+    // The commands read the files as they are from now on, so what changes after this is not checked.
+    const started = Date.now();
     const save = (checks: VerifyCheck[], running: boolean) => this.write(state => {
       const saved = state.runs?.find(candidate => candidate.id === record.id);
-      if (saved) saved.verify = { time: Date.now(), ...(running ? { running } : {}), checks };
+      if (!saved) return;
+      // Checks that another window started later read newer files; theirs stay.
+      if (saved.verify && !saved.verify.running && (saved.verify.started ?? saved.verify.time) > started) return;
+      // Checks that were stopped decided nothing, so nothing of them is kept.
+      if (!running && controller.signal.aborted) saved.verify = undefined;
+      else saved.verify = { started, time: Date.now(), ...(running ? { running } : {}), checks };
     });
     const work = (async () => {
       const checks: VerifyCheck[] = [];
-      await save(checks, true);
       try {
+        await save(checks, true);
         for (const target of plan) {
           for (const command of target.commands) {
-            const result = await host.check!(target.cwd, command, signal);
+            if (controller.signal.aborted) break;
+            const result = await host.check!(target.cwd, command, controller.signal);
             checks.push({ repo: target.repo, command, ok: result.code === 0, code: result.code, ms: result.ms, output: result.output });
           }
         }
       } finally {
-        await save(checks, false);
-        this.verifying.delete(record.id);
+        // Steps of the run wait for this, so it ends also when the result cannot be saved.
+        await save(checks, false).finally(() => {
+          this.verifying.delete(record.id);
+          this.changed();
+        });
       }
+      if (controller.signal.aborted) throw new Error(checksStopped);
       return checks;
     })();
-    this.verifying.set(record.id, work);
+    // A caller that stopped waiting must not leave a rejection nobody reads; those who wait still get it.
+    work.catch(() => undefined);
+    this.verifying.set(record.id, { controller, work });
     return work;
   }
 
@@ -1753,6 +1801,11 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
 
   private requireNotInTerminal(step: RunStep): void {
     if (step.status === 'terminal') throw new Error(`${step.role} is open in a terminal. Mark the step done or skip it.`);
+  }
+
+  /** A step changes the files the verify commands are reading, so it waits for them; the commands refuse the other way round. */
+  private requireNotChecking(id: string): void {
+    if (this.verifying.has(id)) throw new Error('The checks of this run are running. Start the step when they end.');
   }
 
   private stepContext(record: RunRecord, index: number) {
@@ -1826,6 +1879,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     const { record, index, step } = this.activeRun(id);
     this.requireFree(record.id);
     this.requireNotInTerminal(step);
+    this.requireNotChecking(record.id);
     // An answer continues the session in which the worker asked, so it keeps what it had found.
     let answer: string | undefined;
     let asked: RunSession | undefined;
@@ -1909,7 +1963,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
           if (!conflicts.length) {
             const whole = await this.wholeMerged(record, step.resolves);
             await this.updateRun(id, (saved, state) => {
-              Object.assign(saved.steps[index], { status: 'done', summary: 'Merged without conflicts; no worker was needed.', question: undefined, answer: undefined, ms: elapsed(saved.steps[index]) });
+              Object.assign(saved.steps[index], { status: 'done', summary: 'Merged without conflicts; no worker was needed.', question: undefined, answer: undefined, ms: elapsed(saved.steps[index]), ended: Date.now() });
               this.recordResolved(saved, state, index, [], whole);
               state.entries.push({ author: 'Squad', run: id, text: `Merged “${part.title}” without conflicts.` });
             }, run);
@@ -2081,6 +2135,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
           Object.assign(current, {
             question: result.question, answer: undefined,
             status: result.status, summary: result.summary, files: result.filesChanged, ms: elapsed(current),
+            tests: result.tests, ended: Date.now(),
             ...(step.role === 'Implement' && result.commitMessage ? { commitMessage: result.commitMessage } : {}),
             costUsd: (current.costUsd ?? 0) + result.costUsd, problems: (current.problems ?? 0) + problems,
             ...(crashed ? { shellCrashed: (current.shellCrashed ?? 0) + crashed } : {}),
@@ -2111,7 +2166,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       ], { signal: run.signal });
       run.signal.throwIfAborted();
       await this.updateRun(id, (saved, state) => {
-        Object.assign(saved.steps[index], { status: 'done', summary: shorten(answer, 8_000), ms: elapsed(saved.steps[index]) });
+        Object.assign(saved.steps[index], { status: 'done', summary: shorten(answer, 8_000), ms: elapsed(saved.steps[index]), ended: Date.now() });
         state.entries.push({ ...this.reply(step.role, agent, answer), run: id });
       }, run);
       return 'done';
@@ -2123,7 +2178,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       const detail = `${run.signal.aborted ? 'Step stopped.' : error instanceof Error ? error.message : 'The step failed.'}${trouble}${back}${[...new Set(notices)].map(notice => ` ${notice}`).join('')}`;
       // The reason replaces the summary of an earlier attempt, which no longer describes the step.
       await this.updateRun(id, saved => {
-        Object.assign(saved.steps[index], { status: 'failed', summary: shorten(detail, 600), ms: elapsed(saved.steps[index]) }, moved ? { ...planned, tookOver: undefined } : {});
+        Object.assign(saved.steps[index], { status: 'failed', summary: shorten(detail, 600), ms: elapsed(saved.steps[index]), ended: Date.now() }, moved ? { ...planned, tookOver: undefined } : {});
       }).catch(() => undefined);
       throw new Error(`${step.role}: ${detail}`, { cause: error });
     }
@@ -2201,6 +2256,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     this.requireRunIdle(id);
     const { record, index, step } = this.activeRun(id);
     this.requireNotInTerminal(step);
+    this.requireNotChecking(record.id);
     const brief = this.briefFrom(briefInput, step.brief);
     const agent = this.verify(step, await this.directory());
     const tree = this.treeFor(record, step);
@@ -2229,7 +2285,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     if (step.status !== 'terminal') throw new Error('Mark a step done only after continuing it in a terminal.');
     const summary = typeof summaryInput === 'string' && summaryInput.trim() ? summaryInput.trim().slice(0, 2_000) : 'Done in the terminal.';
     await this.updateRun(record.id, (saved, state) => {
-      Object.assign(saved.steps[index], { status: 'done', summary });
+      Object.assign(saved.steps[index], { status: 'done', summary, ended: Date.now() });
       state.entries.push({ author: step.role, run: record.id, profile: `${step.profile} · terminal`, text: summary });
     });
     await this.afterStep(record.id);
@@ -2239,7 +2295,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     this.requireRunIdle(id);
     const { record, index, step } = this.activeRun(id);
     await this.updateRun(record.id, (saved, state) => {
-      saved.steps[index].status = 'skipped';
+      Object.assign(saved.steps[index], { status: 'skipped', ...stoppedWork(saved.steps[index]) });
       state.entries.push({ author: 'Squad', run: record.id, text: `Skipped ${step.role}.` });
     });
     await this.afterStep(record.id);
@@ -2285,7 +2341,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     }
     await this.updateRun(id, (saved, state) => {
       const remaining = saved.steps.some(step => step.status !== 'done' && step.status !== 'skipped');
-      for (const step of saved.steps) if (step.status !== 'done') step.status = 'skipped';
+      for (const step of saved.steps) if (step.status !== 'done' && step.status !== 'skipped') Object.assign(step, { status: 'skipped', ...stoppedWork(step) });
       for (const tree of saved.trees ?? []) {
         const changes = results.get(tree.target);
         if (changes) Object.assign(tree, { commit: changes.commit, stat: changes.stat, files: changes.files });
@@ -2350,6 +2406,8 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     await this.updateRun(record.id, (saved, state) => {
       const target = saved.trees?.find(candidate => candidate.target === tree.target);
       if (changes && target) Object.assign(target, { commit: changes.files ? changes.commit : undefined, stat: changes.stat, files: changes.files });
+      // The files are no longer the ones the verify commands read.
+      saved.touched = Date.now();
       state.entries.push({ author: 'Squad', run: record.id, text: `Discarded the changes to ${file}${changes ? ` and committed the result to ${tree.branch}` : ''}.` });
     });
   }
@@ -2445,6 +2503,24 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       tree.merged = Date.now();
       state.entries.push({ author: 'Squad', run: id, text: `Merged ${tree.branch}${(saved.trees?.length ?? 0) > 1 ? ` (${repoName(repo)})` : ''} into ${into} locally.` });
     });
+  }
+
+  /**
+   * Records that a merge or push went ahead on a run that is unchecked or failed; returns the check from before, or
+   * undefined when nothing needed overriding. A yes covers one action; the override keeps each action confirmed for
+   * the work as it is, and which was the latest.
+   */
+  async recordOverride(id: unknown, action: 'merge' | 'push'): Promise<RunCheck | undefined> {
+    const record = this.run(id);
+    if (!record) return undefined;
+    const check = deliveryCheck(record, action);
+    if (check.state !== 'unchecked' && check.state !== 'failed') return undefined;
+    await this.updateRun(record.id, saved => {
+      // A yes for the same work joins the ones before it. Work or checks that came after those start again.
+      const earlier = runCheckState(saved).state === 'overridden' ? overrideActions(saved.override).filter(done => done !== action) : [];
+      saved.override = { time: Date.now(), action, actions: [...earlier, action], state: check.state as 'unchecked' | 'failed', reasons: check.reasons };
+    });
+    return check;
   }
 
   async removeRun(id: unknown): Promise<void> {
@@ -2827,7 +2903,8 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
 
   /**
    * Runs the quality-gate commands in every worktree of the workflow's runs, or in the workspace folder when
-   * the workflow has no run with a worktree. The results become the Verify draft.
+   * the workflow has no run with a worktree that is still there. The results become the Verify draft, and the checks
+   * of each run whose worktree they ran in. While the commands run, those runs are held as by their own checks.
    */
   async verifyStage(id: unknown, step: unknown, signal?: AbortSignal): Promise<StartedRun> {
     this.requireIdle();
@@ -2838,7 +2915,10 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
     const linked = this.linkedRuns(workflow);
     if (linked.some(record => record.status === 'active')) throw new Error('A run of this workflow is still active. Finish it before running the checks.');
     const folder = host.folder();
-    const targets = linked.flatMap(record => (record.trees ?? []).map(tree => ({ repo: tree.target, cwd: tree.path })));
+    // A target that is a run's worktree keeps the run, so that its checks are the run's checks too. A worktree that
+    // was cleaned up is left out: a command that cannot start there is not a check that failed.
+    const targets: { repo: string; cwd: string; run?: string }[] = linked.flatMap(record =>
+      (record.trees ?? []).filter(tree => existsSync(tree.path)).map(tree => ({ repo: tree.target, cwd: tree.path, run: record.id })));
     if (!targets.length && folder) targets.push({ repo: '.', cwd: folder });
     if (!targets.length) throw new Error('Open a workspace folder to run the checks.');
     const plan = targets.map(target => ({
@@ -2848,28 +2928,54 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
     if (!plan.some(target => target.commands.length)) {
       throw new Error('Set the checks to run in xdevAi.sdlc.verifyCommands, such as "npm test" and "npm run lint".');
     }
+    /** The runs in whose worktrees commands will run. */
+    const held = [...new Set(plan.flatMap(target => target.run && target.commands.length ? [target.run] : []))];
+    const requireNoneChecking = () => {
+      if (held.some(runId => this.verifying.has(runId))) throw new Error('The checks of a run of this workflow are running. Run the Verify stage when they end.');
+    };
+    requireNoneChecking();
     const run = await this.launch('Running checks…', signal, state => {
       this.currentStage(state, id, step);
       this.workflowIssue = undefined;
     }, async run => {
-      const checks: VerifyCheck[] = [];
-      for (const target of plan) {
-        for (const command of target.commands) {
-          run.status = `Checking ${targets.length > 1 ? `${repoName(target.repo)}: ` : ''}${command}…`;
-          this.changed();
-          const result = await host.check!(target.cwd, command, run.signal);
-          run.signal.throwIfAborted();
-          checks.push({ repo: target.repo, command, ok: result.code === 0, code: result.code, ms: result.ms, output: result.output });
+      // No step of these runs starts while the commands read their files, and Stop of such a run stops the stage.
+      requireNoneChecking();
+      for (const runId of held) this.verifying.set(runId, { controller: run.controller });
+      try {
+        const checks: VerifyCheck[] = [];
+        /** The checks that ran in the worktrees of each run. */
+        const ofRun = new Map<string, VerifyCheck[]>();
+        const started = Date.now();
+        for (const target of plan) {
+          for (const command of target.commands) {
+            run.status = `Checking ${targets.length > 1 ? `${repoName(target.repo)}: ` : ''}${command}…`;
+            this.changed();
+            const result = await host.check!(target.cwd, command, run.signal);
+            run.signal.throwIfAborted();
+            const check: VerifyCheck = { repo: target.repo, command, ok: result.code === 0, code: result.code, ms: result.ms, output: result.output };
+            checks.push(check);
+            if (target.run) ofRun.set(target.run, [...(ofRun.get(target.run) ?? []), check]);
+          }
         }
+        await this.write(state => {
+          run.signal.throwIfAborted();
+          const current = this.currentStage(state, id, step).workflow;
+          current.checks = checks;
+          current.draft = verifyReport(checks);
+          // The same commands in the same worktrees as xdev_squad_verify: the run is checked by them too. Checks of the
+          // run that started after these did, in another window, read newer files and stay.
+          for (const [runId, own] of ofRun) {
+            const record = state.runs?.find(candidate => candidate.id === runId);
+            if (!record || (record.verify && (record.verify.started ?? record.verify.time) > started)) continue;
+            record.verify = { started, time: Date.now(), checks: own };
+          }
+          const passed = checks.filter(check => check.ok).length;
+          state.entries.push({ author: 'Squad', text: `Verify · ${passed} of ${checks.length} checks passed.${passed < checks.length ? ` Failed: ${checks.filter(check => !check.ok).map(check => check.command).join(', ')}.` : ''}` });
+        }, run);
+      } finally {
+        for (const runId of held) this.verifying.delete(runId);
+        this.changed();
       }
-      await this.write(state => {
-        run.signal.throwIfAborted();
-        const current = this.currentStage(state, id, step).workflow;
-        current.checks = checks;
-        current.draft = verifyReport(checks);
-        const passed = checks.filter(check => check.ok).length;
-        state.entries.push({ author: 'Squad', text: `Verify · ${passed} of ${checks.length} checks passed.${passed < checks.length ? ` Failed: ${checks.filter(check => !check.ok).map(check => check.command).join(', ')}.` : ''}` });
-      }, run);
     });
     return this.withIssue(run, workflow);
   }
@@ -2919,6 +3025,8 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
 
   /** Stops the work on one run, or everything in flight when no run is named. */
   cancel(id?: unknown): void {
+    // The checks of a run are work on it too, though no step: a command that will not end is stopped here.
+    for (const [runId, checks] of this.verifying) if (id === undefined || runId === id) checks.controller?.abort();
     const jobs = [...this.working.values()].filter(job => id === undefined || job.key === id || job.claims.has(String(id)));
     if (!jobs.length) return;
     // An automatic start gives up only when the chat request itself, or everything, is stopped.
@@ -3159,7 +3267,20 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
 
   private read(): Thread {
     const state = this.storage.get<Thread>(storageKey) ?? { entries: [] };
-    return state.runs?.some(run => !run.trees && (run as LegacyRun).path) ? { ...state, runs: state.runs.map(normalizeRun) } : state;
+    // Checks that are saved as running and do not run here were left by a window that was closed or reloaded, or
+    // could not save their end. They never finished, so they decided nothing: neither the flag nor what they had is read,
+    // and the next write saves the run without them.
+    const left = (run: RunRecord) => Boolean(run.verify?.running) && !this.verifying.has(run.id);
+    if (!state.runs?.some(run => left(run) || (!run.trees && (run as LegacyRun).path))) return state;
+    return {
+      ...state,
+      runs: state.runs.map(saved => {
+        const run = normalizeRun(saved);
+        if (!left(run)) return run;
+        const { verify: _left, ...rest } = run;
+        return rest;
+      })
+    };
   }
 
   private write(update: (state: Thread) => void, run?: ActiveRun): Promise<void> {
@@ -3240,7 +3361,7 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
           for (const saved of state.runs ?? []) {
             if (rest.some(job => job.claims.has(saved.id))) continue;
             if (!run.claims.has(saved.id) && rest.length) continue;
-            for (const step of saved.steps ?? []) if (step.status === 'running') step.status = 'failed';
+            for (const step of saved.steps ?? []) if (step.status === 'running') Object.assign(step, { status: 'failed', ended: Date.now() });
           }
           if (notice) state.entries.push({ author: 'Squad', ...(run.key ? { run: run.key } : {}), text: notice });
         }, run);

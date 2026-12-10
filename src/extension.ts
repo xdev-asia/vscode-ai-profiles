@@ -10,6 +10,7 @@ import { registerKnowledge, workspaceKnowledge } from './knowledge-command';
 import { registerRemoteReview } from './remote-review-command';
 import { registerSpecKit } from './spec-kit-command';
 import { registerNotion } from './notion-command';
+import { watchStaleWindow } from './stale-window';
 import { registerXdevMcp } from './mcp';
 import { registerObserve } from './observe-command';
 import { registerOverview } from './overview-command';
@@ -254,6 +255,8 @@ export function activate(context: vscode.ExtensionContext): XDevAI {
       return removeAccount(accounts, account, true, confirmed === true);
     }
   });
+
+  watchStaleWindow(context);
 
   return {
     async listAccounts() {

@@ -1,3 +1,4 @@
+import { shownCheck, type RunCheck } from './run-check';
 import { runName, type RunRecord, type StepStatus } from './squad-chat';
 import { workflowStage, type Workflow } from './workflow';
 
@@ -32,6 +33,8 @@ export interface KanbanCard {
   /** A step of this run is working now. */
   busy?: boolean;
   runStatus?: RunRecord['status'];
+  /** The run's check state, for a run that is not active and has a worktree. */
+  check?: RunCheck;
   summary?: string;
   question?: string;
   branch?: string;
@@ -88,6 +91,7 @@ export function kanbanBoard(source: KanbanSource): KanbanBoard {
   for (const run of source.runs) {
     if (run.combinedInto) continue;
     const current = run.steps.findIndex(step => step.status !== 'done' && step.status !== 'skipped');
+    const check = shownCheck(run);
     for (const [index, step] of run.steps.entries()) {
       const card: KanbanCard = {
         id: `step:${run.id}:${index}`, kind: 'step', role: step.role, brief: step.brief, profile: step.profile, status: step.status,
@@ -95,7 +99,8 @@ export function kanbanBoard(source: KanbanSource): KanbanBoard {
         runStatus: run.status, column: stepColumn(run, step.status, index === current, busy.has(run.id)), moves: [],
         ...(step.summary ? { summary: short(step.summary, 400) } : {}),
         ...(step.question ? { question: step.question } : {}),
-        ...(run.trees?.[0]?.branch ? { branch: run.trees[0].branch } : {})
+        ...(run.trees?.[0]?.branch ? { branch: run.trees[0].branch } : {}),
+        ...(check ? { check } : {})
       };
       const remaining = run.steps.filter(other => other.status !== 'done' && other.status !== 'skipped').length;
       card.moves = kanbanColumns.map(column => column.id).filter(to => to !== card.column && !('error' in kanbanMove(card, to, remaining)));

@@ -103,6 +103,14 @@ One rule first: **`docs/sdlc-roadmap.md` is the list.** A request that is not on
 - **Merge** and **Push** of an `unchecked` or `failed` run show a warning that names what was not checked, and go on when the person confirms (decision 3: warn, do not block). The warning and the confirmation are written to the audit log. `xdev_squad_merge` and `xdev_squad_push` return the same warning in their confirmation.
 - The board, Overview, and operations web show the state. Files: `src/squad-chat.ts` (`RunRecord`, finish, merge), `src/sdlc-check.ts`, `src/kanban.ts`, `src/overview.ts`.
 - Done when: merging a run whose Tests step reports "not run" shows the warning and records it, in a unit test and in the main e2e suite.
+- As built on 2026-12-10 (the reviewer has not yet agreed to these, they were chosen where the lines above are silent):
+  - `passed` comes only from the verify commands xDev AI ran itself (**Run Checks** on the run, `xdev_squad_verify`, or the Verify stage of a workflow), started after the last step ended, with a check in every repository of the run that has a commit. A worker's own report never makes a run `passed`.
+  - A passing verify wins over a report that says tests were not run. The first line above, read by its letter, would leave such a run `unchecked`.
+  - A yes covers one action and the work that existed then: a confirmed merge does not cover a later push, and a step that ends afterwards makes the run `unchecked` again. The run keeps every action the person said yes to for the same work, so merge, push, merge asks twice and not three times. The yes is recorded after the merge or push succeeded; when several repositories are changed and one fails after another went in, the yes is recorded and the audit entry says the change was partial.
+  - Checks can be stopped (**Stop Checks**, or Stop of the run), and a command that outlives its time limit is ended with every process under it. While the checks of a run are running, by **Run Checks** or by the Verify stage of a workflow, no step of that run starts. Checks that a closed window left running decide nothing.
+  - The check is computed again when the change starts; if the run is not what the person was shown, they are asked again.
+  - A run without a worktree shows no check state. Failed checks go to the operations web as a count, without the command text.
+  - Code: `src/run-check.ts` (`runCheckState`, `guardDelivery`).
 
 **S2. Workers get the services their tests need.** New setting `xdevAi.squad.services`, per repository: a start command, a ready check, a stop command, and the variables workers get (for example a database URL with the run id in the name).
 - Started before the first step of a run, stopped when the run finishes or is removed. Runs through the existing `check()` with the allowed-command rules. Nothing in an untrusted workspace.

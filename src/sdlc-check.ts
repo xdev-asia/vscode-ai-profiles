@@ -12,6 +12,8 @@ export interface CheckResult {
 }
 
 const outputCap = 256 * 1024;
+/** How long a stopped command gets to end before its result is given without it. */
+export const stopGraceMs = 2_000;
 
 /**
  * Runs one quality-gate command through the shell in a folder and keeps the end of its output.
@@ -32,11 +34,19 @@ export function runCheck(cwd: string, command: string, signal: AbortSignal, time
       cwd: folder.cwd ? join(cwd, folder.cwd) : cwd, shell: true, env: { ...env, CI: env.CI ?? '1', FORCE_COLOR: '0' },
       stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32'
     });
+    let grace: ReturnType<typeof setTimeout> | undefined;
+    /**
+     * Ends the shell and every process under it. The shell starts its own children: ending only cmd.exe leaves the
+     * command running, and `close` waits for the pipes that command holds. So the result does not wait for `close`
+     * longer than the grace period: a command that will not end must not keep the run busy.
+     */
     const stop = () => {
-      if (child.exitCode !== null || child.killed) return;
+      if (grace || child.exitCode !== null) return;
+      grace = setTimeout(() => finish(null), stopGraceMs);
       try {
-        // The shell starts its own children; stop the whole group where the platform has one.
-        if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGTERM');
+        if (process.platform === 'win32' && child.pid) {
+          spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], { stdio: 'ignore', windowsHide: true }).on('error', () => child.kill());
+        } else if (child.pid) process.kill(-child.pid, 'SIGTERM');
         else child.kill();
       } catch {
         child.kill();
@@ -55,8 +65,10 @@ export function runCheck(cwd: string, command: string, signal: AbortSignal, time
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(grace);
       signal.removeEventListener('abort', abort);
-      resolve({ code, output: checkOutput(output), ms: Date.now() - started });
+      // A command that was stopped has no exit code of its own, whatever the way it was ended left behind.
+      resolve({ code: grace ? null : code, output: checkOutput(output), ms: Date.now() - started });
     };
     child.stdout.on('data', keep);
     child.stderr.on('data', keep);

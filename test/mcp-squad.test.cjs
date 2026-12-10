@@ -143,6 +143,21 @@ test('an MCP client leads Squad: it hands tasks to accounts, runs the steps, and
   assert.equal(last.run.status, 'done');
   assert.equal(last.run.repositories[0].commit, 'c0ffee');
   assert.equal(worktrees.committed.length, 1);
+  // The fake worker reports tests: '', so nothing checked this run.
+  assert.equal(last.run.check.state, 'unchecked');
+  assert.ok(last.run.check.reasons.includes('Implement step 1 reported that no tests ran.'));
+  const listed = (await call('squad_status')).runs[0];
+  assert.equal(listed.checkState, 'unchecked', 'the brief list carries the state only');
+  assert.equal(listed.check, undefined);
+  // Merging past that is recorded once: the first call returns what was unchecked, the run then reads overridden.
+  const unchecked = await chat.recordOverride(run.id, 'merge');
+  assert.equal(unchecked.state, 'unchecked');
+  assert.deepEqual(unchecked.reasons, last.run.check.reasons);
+  const overridden = (await call('squad_run', { runId: run.id })).check;
+  assert.equal(overridden.state, 'overridden');
+  assert.deepEqual(overridden.reasons, unchecked.reasons);
+  assert.equal(await chat.recordOverride(run.id, 'merge'), undefined, 'the action that was confirmed is recorded once');
+  assert.equal(await chat.recordOverride('missing', 'merge'), undefined);
 
   // Feedback goes back to the account that implemented the change, since Implement has no seat.
   const reopened = await call('squad_request_changes', { runId: run.id, text: 'Return 204 instead of 200' });
@@ -406,6 +421,46 @@ test('merge, push, and deploy ask the user every time, in the client or in VS Co
     { done: true, summary: 'Push done', links: ['https://gitlab.example/mr/1'] });
   assert.deepEqual(applied.at(-1), ['Push', { target: 'main', title: 'feat: ship' }]);
   assert.deepEqual(dialogs, ['Push xdev/squad/1?', 'Push xdev/squad/1?']);
+});
+
+test('a step that is skipped keeps no end time, and the guarded merge asks with the reasons first', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t, { window: { showWarningMessage: async () => { throw new Error('No VS Code dialog is expected.'); } } });
+  const { chat, accounts, profiles } = await squadWith();
+  const host = {
+    level: () => 'read', squadLevel: () => 'run', confirmIn: () => 'client',
+    confirm: async () => false, notify: (_request, settled) => new Promise(resolve => void settled.then(() => resolve(undefined)))
+  };
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
+  const { plan } = await call('squad_submit_plan', { request: 'Ship', summary: 'Two steps', tasks: [{ role: 'Review', brief: 'Look' }, { role: 'Tests', brief: 'Test' }] });
+  const { run } = await call('squad_approve_plan', { planId: plan.id, approver: 'human' });
+  await call('squad_run_step', { runId: run.id });
+  await chat.skipStep(run.id);
+  const saved = chat.run(run.id);
+  assert.equal(saved.steps[0].status, 'done');
+  assert.equal(typeof saved.steps[0].ended, 'number');
+  assert.equal(saved.steps[1].status, 'skipped');
+  assert.equal(saved.steps[1].ended, undefined, 'skipping is not work that changes files');
+
+  const { guardDelivery } = require('../dist/run-check.js');
+  const order = [];
+  chat.delivery = {
+    merge: async () => guardDelivery({
+      title: 'Merge xdev/squad/1?', detail: 'Merge detail', label: 'Merge',
+      apply: async () => { order.push('apply'); return { summary: 'Merge done', links: [] }; }
+    }, () => chat.run(run.id), 'merge', { source: 'mcp', record: () => {}, override: async () => { order.push('confirm'); } }),
+    push: async () => { throw new Error('unused'); },
+    deploy: async () => 'Nothing to deploy yet.'
+  };
+  const first = await call('squad_merge', { runId: run.id });
+  assert.equal(first.needsConfirmation, true);
+  assert.match(first.title, /^This run is not checked\. /);
+  assert.match(first.detail, /Not checked:\n- No verify command ran on this run\./);
+  assert.deepEqual(order, []);
+  await call('confirm', { confirmId: first.confirmId, approve: false });
+  assert.deepEqual(order, [], 'no means neither the record nor the merge');
+  const second = await call('squad_merge', { runId: run.id });
+  assert.deepEqual(await call('confirm', { confirmId: second.confirmId, approve: true }), { summary: 'Merge done', links: [] });
+  assert.deepEqual(order, ['apply', 'confirm'], 'the yes is recorded once the merge is made');
 });
 
 test('teammates\' requests are listed, and answering one asks the user first', { timeout: 20_000 }, async t => {
@@ -1106,4 +1161,281 @@ test('a step is watched while it works: what its worker does arrives as it happe
   assert.notEqual(ended.source, 'live');
   await assert.rejects(call('squad_step_activity', { runId, step: 9 }), /no such step/);
   await assert.rejects(call('squad_step_activity', { runId: 'nope' }), /Unknown run id/);
+});
+
+test('declining the merge of an unchecked run leaves it without an override and unchecked; accepting records it', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t, { window: { showWarningMessage: async () => { throw new Error('No VS Code dialog is expected.'); } } });
+  const { chat, accounts, profiles } = await squadWith();
+  const host = {
+    level: () => 'read', squadLevel: () => 'run', confirmIn: () => 'client',
+    confirm: async () => false, notify: (_request, settled) => new Promise(resolve => void settled.then(() => resolve(undefined)))
+  };
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
+  const { plan } = await call('squad_submit_plan', { request: 'Ship', summary: 'One step', tasks: [{ role: 'Review', brief: 'Look' }] });
+  const { run } = await call('squad_approve_plan', { planId: plan.id, approver: 'human' });
+  await call('squad_run_step', { runId: run.id });
+
+  const { guardDelivery } = require('../dist/run-check.js');
+  let merged = 0;
+  chat.delivery = {
+    merge: async () => guardDelivery({ title: 'Merge x?', detail: 'd', label: 'Merge', apply: async () => { merged += 1; return { summary: 'Merged', links: [] }; } },
+      () => chat.run(run.id), 'merge', { source: 'mcp', record: () => {}, override: action => chat.recordOverride(run.id, action) }),
+    push: async () => { throw new Error('unused'); },
+    deploy: async () => 'Nothing to deploy yet.'
+  };
+  assert.equal((await call('squad_run', { runId: run.id })).check.state, 'unchecked');
+  const first = await call('squad_merge', { runId: run.id });
+  assert.match(first.title, /^This run is not checked\. /);
+  await call('confirm', { confirmId: first.confirmId, approve: false });
+  assert.equal(merged, 0);
+  assert.equal(chat.run(run.id).override, undefined, 'no means no override');
+  assert.equal((await call('squad_run', { runId: run.id })).check.state, 'unchecked');
+  assert.equal((await call('squad_status')).runs.find(item => item.id === run.id).checkState, 'unchecked');
+
+  const second = await call('squad_merge', { runId: run.id });
+  const waiting = await call('squad_merge', { runId: run.id });
+  await call('confirm', { confirmId: second.confirmId, approve: true });
+  assert.equal(merged, 1);
+  assert.equal(chat.run(run.id).override.action, 'merge');
+  assert.equal((await call('squad_run', { runId: run.id })).check.state, 'overridden');
+
+  // The other confirmation was asked while the run was unchecked; the run is not that any more when its yes arrives.
+  await assert.rejects(call('confirm', { confirmId: waiting.confirmId, approve: true }), /The run changed while this waited\. Ask again\./);
+  assert.equal(merged, 1, 'a yes to what is no longer true changes nothing');
+  assert.equal((await call('squad_merge', { runId: run.id })).title, 'Merge x?', 'the same action is not warned about twice');
+});
+
+/* ---------- The checks of a run, and what makes them old ---------- */
+const { tmpdir } = require('node:os');
+const waitFor = async (found, what) => {
+  const end = Date.now() + 5_000;
+  while (!found()) {
+    assert.ok(Date.now() < end, `${what} did not happen`);
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+};
+/** A Squad whose worktrees are in a folder that exists, so that the checks of a run can run; `check` answers each command. */
+async function squadWithChecks(tasks, check = async () => ({ code: 0, output: 'ok', ms: 1 }), respond, approver = 'human') {
+  const squad = await squadWith(roleNames, respond);
+  squad.worktrees.create = async (folder, id) => ({ repo: folder, path: tmpdir(), branch: `xdev/squad/${id.slice(0, 8)}`, base: 'base0' });
+  squad.chat.host.verifyCommands = () => ['npm test'];
+  squad.chat.host.check = check;
+  await squad.chat.submitPlan({ request: 'Build', summary: 'Steps', tasks });
+  await (await squad.chat.approve(squad.chat.snapshot().plan.id, undefined, approver)).finished;
+  return { ...squad, id: squad.chat.snapshot().runs[0].id };
+}
+
+test('the checks of a run keep when they started, and a step does not start while they run', { timeout: 20_000 }, async () => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const { chat, id } = await squadWithChecks([{ role: 'Implement', brief: 'a' }, { role: 'Tests', brief: 'b' }], async () => { await held; return { code: 0, output: 'ok', ms: 1 }; });
+  await (await chat.runStep(id)).finished;
+  const before = Date.now();
+  const checks = chat.verifyRun(id);
+  await waitFor(() => chat.run(id).verify?.running, 'the checks starting');
+  assert.ok(chat.run(id).verify.started >= before, 'the start is kept while the checks run');
+  await assert.rejects(chat.runStep(id), { message: 'The checks of this run are running. Start the step when they end.' });
+  await assert.rejects(chat.startTerminalStep(id), { message: 'The checks of this run are running. Start the step when they end.' });
+  assert.equal(chat.run(id).steps[1].status, 'pending');
+  release();
+  await checks;
+  const verify = chat.run(id).verify;
+  assert.equal(verify.running, undefined);
+  assert.ok(verify.started >= before && verify.started <= verify.time, 'the start and the end are both kept');
+  assert.equal(verify.checks.length, 1);
+  await (await chat.runStep(id)).finished;
+  assert.equal(chat.run(id).steps[1].status, 'done', 'the step starts once the checks ended');
+});
+
+test('the checks of a run do not start while a step of it works', { timeout: 20_000 }, async () => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const { chat, id } = await squadWithChecks([{ role: 'Implement', brief: 'a' }], undefined, () => held);
+  const step = await chat.runStep(id);
+  await waitFor(() => chat.run(id).steps[0].status === 'running', 'the step starting');
+  await assert.rejects(chat.verifyRun(id), { message: 'A step of this run is working. Run the checks when it ends.' });
+  release();
+  await step.finished;
+  assert.equal((await chat.verifyRun(id)).length, 1);
+});
+
+/** Saves a status on a step, as a window that was closed while the step worked leaves it. */
+const leaveStep = async (chat, id, index, status) => {
+  const state = structuredClone(chat.storage.get('squadChat.v1'));
+  state.runs.find(run => run.id === id).steps[index].status = status;
+  await chat.storage.update('squadChat.v1', state);
+};
+
+test('a step someone worked in gets an end time when it is skipped or closed by Finish, and a step that never started gets none', { timeout: 20_000 }, async () => {
+  const tasks = [{ role: 'Implement', brief: 'a' }, { role: 'Implement', brief: 'b' }, { role: 'Review', brief: 'c' }, { role: 'Tests', brief: 'd' }, { role: 'Tests', brief: 'e' }];
+  const { chat, id } = await squadWithChecks(tasks);
+  const before = Date.now();
+  await chat.startTerminalStep(id);
+  assert.equal(chat.run(id).steps[0].status, 'terminal');
+  await chat.skipStep(id);
+  await leaveStep(chat, id, 1, 'running');
+  await chat.skipStep(id);
+  await chat.startTerminalStep(id);
+  await leaveStep(chat, id, 3, 'running');
+  await chat.finish(id);
+  const steps = chat.run(id).steps;
+  assert.deepEqual(steps.map(step => step.status), ['skipped', 'skipped', 'skipped', 'skipped', 'skipped']);
+  for (const index of [0, 1, 2, 3]) assert.ok(steps[index].ended >= before, `step ${index + 1} was worked in, so files may have changed`);
+  assert.equal(steps[4].ended, undefined, 'a step that never started changed nothing');
+});
+
+test('discarding a file makes the checks of a run old until they run again', { timeout: 20_000 }, async () => {
+  const { runCheckState } = require('../dist/run-check.js');
+  const slow = async () => { await new Promise(resolve => setTimeout(resolve, 5)); return { code: 0, output: 'ok', ms: 5 }; };
+  const { chat, id } = await squadWithChecks([{ role: 'Implement', brief: 'a' }], slow);
+  await (await chat.runStep(id)).finished;
+  assert.equal(chat.run(id).status, 'done');
+  await chat.verifyRun(id);
+  assert.equal(runCheckState(chat.run(id)).state, 'passed');
+  assert.equal(chat.run(id).touched, undefined);
+
+  await chat.discardFile(id, 'src/a.ts');
+  assert.ok(chat.run(id).touched >= chat.run(id).verify.time);
+  const old = runCheckState(chat.run(id));
+  assert.equal(old.state, 'unchecked');
+  assert.ok(old.reasons.includes('The verify commands ran before the files last changed.'));
+  await new Promise(resolve => setTimeout(resolve, 2));
+  await chat.verifyRun(id);
+  assert.equal(runCheckState(chat.run(id)).state, 'passed');
+});
+
+test('the checks of a run do not start while Lead reviews a step of it, when no step is marked as working', { timeout: 20_000 }, async () => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const tasks = [{ role: 'Implement', brief: 'a' }, { role: 'Tests', brief: 'b' }];
+  const { chat, id, runs } = await squadWithChecks(tasks, undefined, request => request.mode === 'gate' ? held : undefined, 'ai+human');
+  const step = await chat.runStep(id);
+  await waitFor(() => runs.some(request => request.mode === 'gate'), 'the review starting');
+  // The step is done and its reviewer reads the worktree: the run is busy, and no step says so.
+  assert.deepEqual(chat.run(id).steps.map(item => item.status), ['done', 'pending']);
+  assert.equal(chat.busyRun(id), true);
+  await assert.rejects(chat.verifyRun(id), { message: 'A step of this run is working. Run the checks when it ends.' });
+  assert.deepEqual(chat.snapshot().checkingRuns, []);
+  release();
+  await step.finished;
+  assert.equal((await chat.verifyRun(id)).length, 1);
+});
+
+/** Saves on a run what a window leaves when it is closed while the checks run: a verify that is still running, with what it had. */
+const leaveChecks = async (chat, id) => {
+  const state = structuredClone(chat.storage.get('squadChat.v1'));
+  state.runs.find(run => run.id === id).verify = { started: 5, time: 6, running: true, checks: [{ repo: '.', command: 'npm test', ok: true, code: 0, ms: 1, output: 'ok' }] };
+  await chat.storage.update('squadChat.v1', state);
+};
+
+test('checks that a closed window left running decide nothing: the run is not checked, and Run Checks works again', { timeout: 20_000 }, async () => {
+  const { runCheckState } = require('../dist/run-check.js');
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const { chat, id } = await squadWithChecks([{ role: 'Implement', brief: 'a' }, { role: 'Tests', brief: 'b' }], async () => { await held; return { code: 0, output: 'ok', ms: 1 }; });
+  await (await chat.runStep(id)).finished;
+  await (await chat.runStep(id)).finished;
+  assert.equal(chat.run(id).status, 'done');
+  await leaveChecks(chat, id);
+
+  // Nothing runs in this window, so the flag is from a window that is gone; its partial checks are not kept either.
+  assert.equal(chat.run(id).verify, undefined);
+  const shown = chat.snapshot();
+  assert.deepEqual(shown.checkingRuns, []);
+  const run = shown.runs.find(item => item.id === id);
+  assert.equal(run.verify, undefined);
+  assert.equal(run.check.state, 'unchecked');
+  assert.equal(run.check.reasons[0], 'No verify command ran on this run.');
+
+  const checks = chat.verifyRun(id);
+  await waitFor(() => chat.run(id).verify?.running, 'the checks starting');
+  assert.deepEqual(chat.snapshot().checkingRuns, [id], 'the view is told which runs are checked now, in this window');
+  assert.equal(chat.run(id).verify.checks.length, 0, 'nothing of the left verify came back');
+  release();
+  assert.equal((await checks).length, 1);
+  assert.deepEqual(chat.snapshot().checkingRuns, []);
+  assert.equal(runCheckState(chat.run(id)).state, 'passed');
+  assert.equal(chat.storage.get('squadChat.v1').runs.find(item => item.id === id).verify.running, undefined);
+});
+
+test('a window that is reloaded while the checks of a run are running shows the run as not checked, and its Run Checks works', { timeout: 20_000 }, async () => {
+  const { runCheckState } = require('../dist/run-check.js');
+  // The checks of the window that is closed never end; those of the window that opens after it do.
+  let closed = true;
+  const check = () => closed ? new Promise(() => {}) : Promise.resolve({ code: 0, output: 'ok', ms: 1 });
+  const { chat, id } = await squadWithChecks([{ role: 'Implement', brief: 'a' }], check);
+  await (await chat.runStep(id)).finished;
+  void chat.verifyRun(id);
+  await waitFor(() => chat.run(id).verify?.running, 'the checks starting');
+  assert.deepEqual(chat.snapshot().checkingRuns, [id]);
+  assert.equal(chat.storage.get('squadChat.v1').runs[0].verify.running, true, 'the flag is saved, and the window closes with it');
+
+  // The same saved state in a new window, as after Reload Window.
+  const reloaded = new SquadChat(chat.storage, chat.accounts, chat.squad, () => {}, chat.host);
+  const shown = reloaded.snapshot();
+  assert.deepEqual(shown.checkingRuns, []);
+  assert.equal(shown.runs[0].verify, undefined);
+  assert.deepEqual(shown.runs[0].check, { state: 'unchecked', reasons: ['No verify command ran on this run.', 'Implement step 1 reported that no tests ran.'] });
+  closed = false;
+  assert.equal((await reloaded.verifyRun(id)).length, 1);
+  assert.deepEqual(reloaded.snapshot().checkingRuns, []);
+  assert.equal(runCheckState(reloaded.run(id)).state, 'passed');
+});
+
+test('a flag left on the checks of a run does not keep a step from starting', { timeout: 20_000 }, async () => {
+  const { chat, id } = await squadWithChecks([{ role: 'Implement', brief: 'a' }, { role: 'Tests', brief: 'b' }]);
+  await (await chat.runStep(id)).finished;
+  await leaveChecks(chat, id);
+  await (await chat.runStep(id)).finished;
+  assert.equal(chat.run(id).steps[1].status, 'done');
+  // The write of the step saved the run without what the closed window left.
+  assert.equal(chat.storage.get('squadChat.v1').runs.find(item => item.id === id).verify, undefined);
+});
+
+test('Stop of a run stops its checks: no later command starts, and nothing of them is kept', { timeout: 20_000 }, async () => {
+  const calls = [];
+  const check = (_cwd, command, signal) => new Promise(resolve => {
+    calls.push(command);
+    signal.addEventListener('abort', () => resolve({ code: null, output: '[xDev] Stopped.', ms: 1 }), { once: true });
+  });
+  const { chat, id } = await squadWithChecks([{ role: 'Implement', brief: 'a' }], check);
+  chat.host.verifyCommands = () => ['npm test', 'npm run lint'];
+  await (await chat.runStep(id)).finished;
+  // Stop of this run, and Stop of everything.
+  for (const stop of [() => chat.cancel(id), () => chat.cancel()]) {
+    calls.length = 0;
+    const stopped = assert.rejects(chat.verifyRun(id), { message: 'The checks were stopped.' });
+    await waitFor(() => calls.length === 1 && chat.run(id).verify?.running, 'the checks starting');
+    chat.cancel('another-run');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.deepEqual(chat.snapshot().checkingRuns, [id], 'Stop of another run leaves these checks running');
+    stop();
+    await stopped;
+    assert.deepEqual(calls, ['npm test']);
+    assert.equal(chat.run(id).verify, undefined, 'checks that were stopped decided nothing');
+    assert.deepEqual(chat.snapshot().checkingRuns, []);
+  }
+  // The checks can run again, to their end.
+  chat.host.check = async () => ({ code: 0, output: 'ok', ms: 1 });
+  assert.equal((await chat.verifyRun(id)).length, 2);
+});
+
+test('checks whose result cannot be saved do not hold the run: a step starts, and the checks can run again', { timeout: 20_000 }, async () => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const { chat, id } = await squadWithChecks([{ role: 'Implement', brief: 'a' }, { role: 'Tests', brief: 'b' }], async () => { await held; return { code: 0, output: 'ok', ms: 1 }; });
+  await (await chat.runStep(id)).finished;
+  const { update } = chat.storage;
+  const checks = chat.verifyRun(id);
+  const failed = assert.rejects(checks, { message: 'The disk is full.' });
+  await waitFor(() => chat.run(id).verify?.running, 'the checks starting');
+  chat.storage.update = async () => { throw new Error('The disk is full.'); };
+  release();
+  await failed;
+  chat.storage.update = update;
+  assert.deepEqual(chat.snapshot().checkingRuns, [], 'the run is not held by checks that ended');
+  assert.equal(chat.run(id).verify, undefined, 'the flag that could not be cleared is read as nothing');
+  assert.equal((await chat.verifyRun(id)).length, 1, 'a second call starts the checks again and does not return the failed ones');
+  await (await chat.runStep(id)).finished;
+  assert.equal(chat.run(id).steps[1].status, 'done');
 });

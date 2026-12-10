@@ -22,6 +22,7 @@ import {
 } from './terminal-profiles';
 import type { OpenTerminalInfo } from './terminal-restore';
 import type { Overview } from './overview';
+import { runCheckState } from './run-check';
 import { roles, type Role } from './squad';
 import { memoryTextLimit } from './squad-memory';
 import { showSetupValue } from './project-setup';
@@ -736,7 +737,9 @@ ${item.entry}`, item);
     batch: record.batch, combinedInto: record.combinedInto,
     combined: record.combined?.map(({ run, title, branch, merged, conflicts, resolved }) => ({ runId: run, task: clip(title, 200), branch, merged, conflicts, resolved })),
     steps: record.steps.map((step, index) => stepView(step, index, brief)),
-    ...(brief ? {} : {
+    // Whether the run was checked: the verify commands, not the workers' own reports of their tests.
+    ...(brief ? { checkState: runCheckState(record).state } : {
+      check: runCheckState(record),
       droppedCommands: droppedView(record.steps.map(step => squad.workerCommands(step)?.dropped)),
       // The last xdev_squad_verify of this run; call it for the output of each command.
       verify: record.verify && {

@@ -226,3 +226,38 @@ test('clicking a task opens its live view, which follows what the worker does un
   $('#watch-close').click();
   assert.deepEqual(sent.at(-1), { type: 'unwatch' });
 });
+
+test('the cards of a finished run carry its check state, those of an active run do not, and the page shows it', () => {
+  const tree = { target: '.', repo: '/w', path: '/t', branch: 'xdev/squad/1', base: 'b', commit: 'c' };
+  const finished = run('r1', [step('Implement', 'done')], { status: 'done', trees: [tree] });
+  // A run without a worktree only wrote text: there is nothing to merge, so nothing to check.
+  const text = run('r3', [step('Review', 'done')], { status: 'done' });
+  const board = kanbanBoard({ busyRuns: [], runs: [finished, run('r2', [step('Implement', 'pending')], { trees: [tree] }), text] });
+  assert.deepEqual(findCard(board, 'step:r1:0').check, { state: 'unchecked', reasons: ['No verify command ran on this run.', 'Implement step 1 reported that no tests ran.'] });
+  assert.equal('check' in findCard(board, 'step:r2:0'), false);
+  assert.equal('check' in findCard(board, 'step:r3:0'), false);
+
+  const { post, $$ } = mount();
+  post({ type: 'board', board });
+  const badges = $$('[data-id="step:r1:0"] .badge');
+  assert.equal(badges.length, 2);
+  assert.equal(badges[1].textContent, 'not checked');
+  assert.equal(badges[1].title, 'No verify command ran on this run.\nImplement step 1 reported that no tests ran.');
+  assert.equal($$('[data-id="step:r2:0"] .badge').length, 1);
+});
+
+test('the card of a run that went ahead unchecked says whether it was merged or pushed', () => {
+  const tree = { target: '.', repo: '/w', path: '/t', branch: 'xdev/squad/1', base: 'b', commit: 'c' };
+  const override = (action, actions) => ({ time: 9, action, ...(actions ? { actions } : {}), state: 'unchecked', reasons: ['No verify command ran on this run.'] });
+  const card = (id, saved) => run(id, [step('Implement', 'done')], { status: 'done', trees: [tree], override: saved });
+  // The first two as an override was saved before it kept a list; the third after both were confirmed.
+  const runs = [card('merge', override('merge')), card('push', override('push')), card('both', override('merge', ['push', 'merge']))];
+  const board = kanbanBoard({ busyRuns: [], runs });
+  assert.deepEqual(findCard(board, 'step:push:0').check, { state: 'overridden', reasons: ['No verify command ran on this run.'], actions: ['push'] });
+  assert.deepEqual(findCard(board, 'step:both:0').check.actions, ['merge', 'push']);
+  const { post, $$ } = mount();
+  post({ type: 'board', board });
+  assert.equal($$('[data-id="step:merge:0"] .badge')[1].textContent, 'merged unchecked');
+  assert.equal($$('[data-id="step:push:0"] .badge')[1].textContent, 'pushed unchecked');
+  assert.equal($$('[data-id="step:both:0"] .badge')[1].textContent, 'merged and pushed unchecked');
+});

@@ -6,6 +6,18 @@
   const accountStates = { ok: 'OK', signIn: 'Sign-in required', nearLimit: 'Near limit', disabled: 'Disabled', unknown: 'No reading' };
   const runStates = { working: 'Working', blocked: 'Needs an answer', failed: 'Failed', waiting: 'Waiting to run', terminal: 'In a terminal', done: 'Done', stopped: 'Stopped' };
 
+  const checkStates = { unchecked: 'not checked', passed: 'checked', failed: 'checks failed', overridden: 'merged unchecked' };
+  // An overridden run says what the person went ahead with: a merge, a push, or both.
+  const overriddenText = actions => (pushed => pushed && (actions ?? []).includes('merge') ? 'merged and pushed unchecked' : pushed ? 'pushed unchecked' : checkStates.overridden)((actions ?? []).includes('push'));
+  // The words for a finished run's check state, the reasons as a tooltip; nothing for a run that has none.
+  const checkWords = check => {
+    if (!check) return [];
+    const state = check.state === 'overridden' ? overriddenText(check.actions) : checkStates[check.state] ?? check.state;
+    const words = element('span', 'check', ` · ${state}`);
+    words.title = (check.reasons ?? []).join('\n');
+    return [words];
+  };
+
   const element = (tag, className, text) => {
     const node = document.createElement(tag);
     if (className) node.className = className;
@@ -99,7 +111,7 @@
       ? `Plan waiting for approval: ${overview.plan.tasks.map(task => `${task.role}: ${task.brief}`).join(' · ')}` : '';
 
     rows('runs', overview.runs, run => [
-      cell(run.title), cell(runStates[run.state] ?? run.state, `state state-${run.state}`), cell(run.question ? `${run.step} — ${run.question}` : run.step ?? ''),
+      cell(run.title), cell([runStates[run.state] ?? run.state, ...checkWords(run.check)], `state state-${run.check?.state === 'failed' ? 'failed' : run.state}`), cell(run.question ? `${run.step} — ${run.question}` : run.step ?? ''),
       cell(run.branch ?? '', 'mono'), cell(run.costUsd ? `$${run.costUsd.toFixed(2)}` : '', 'number')
     ], 'No Squad runs yet. Ask Lead for a plan in Squad Chat, then approve it.');
 
