@@ -1077,14 +1077,14 @@ test('runs get a short title for commits and merge requests', () => {
 });
 
 // Services a project declares (xdevAi.squad.services): started once before the first step, stopped when the run ends.
-async function serviceRun(t, { setting, trusted = true, results = () => 0, steps = 2, env } = {}) {
+async function serviceRun(t, { setting, trusted = true, results = () => 0, steps = 2, env, output = command => `out of ${command}` } = {}) {
   const calls = [];
   const folder = await mkdtemp(join(tmpdir(), 'xdev-service-'));
   t.after(() => rm(folder, { recursive: true, force: true }));
   const host = {
     services: () => ({ trusted, setting }),
     verifyCommands: () => ['npm test'],
-    check: async (cwd, command, signal, extra) => { calls.push({ cwd, command, env: extra }); return { code: results(command, calls.length), output: `out of ${command}`, ms: 1 }; },
+    check: async (cwd, command, signal, extra) => { calls.push({ cwd, command, env: extra }); return { code: await results(command, calls.length), output: output(command), ms: 1 }; },
     ...(env ? { settings: () => ({ budgetUsd: 1, allowedCommands: ['npm test'], timeoutMs: 60_000, env }) } : {})
   };
   const tasks = [{ role: 'Implement', brief: 'Add it' }, { role: 'Tests', brief: 'Test it' }].slice(0, steps);
@@ -1232,7 +1232,7 @@ test('the checks of an active run use the service the run has running, and leave
   await (await chat.runStep(runId)).finished;
   const before = calls.length;
   const checks = await chat.verifyRun(runId);
-  assert.deepEqual(calls.slice(before).map(call => call.command), ['npm test']);
+  assert.deepEqual(calls.slice(before).map(call => call.command), [`pg_isready -h db-${short}`, 'npm test'], 'a running service is asked once whether it still answers');
   assert.equal(calls.at(-1).env.DATABASE_URL, `postgres://db/app_${short}`);
   assert.equal(checks[0].ok, true);
   assert.equal(stops(calls), 0, 'the service is left running');
@@ -1307,4 +1307,87 @@ test('checks of an untrusted workspace run without the service', async t => {
   assert.deepEqual(calls.map(call => call.command), ['npm test']);
   assert.deepEqual(calls[0].env ?? {}, {});
   assert.equal(checks[0].ok, true);
+});
+
+test('a service that died is noticed by its ready check before the next step, and started again under the same record', async t => {
+  let alive = true;
+  const { chat, runs, calls, runId, run, entries } = await serviceRun(t, { setting: database, results: command => /pg_isready/.test(command) && !alive ? 1 : 0 });
+  const short = runId.slice(0, 8);
+  await (await chat.runStep(runId)).finished;
+  assert.equal(ups(calls), 1);
+  alive = false;
+  const before = calls.length;
+  // The ready check fails once, as it does for a service that is gone, and passes after the new start.
+  let asked = 0;
+  const original = calls.push.bind(calls);
+  calls.push = call => { if (/pg_isready/.test(call.command) && ++asked === 2) alive = true; return original(call); };
+  await (await chat.runStep(runId)).finished;
+  assert.deepEqual(calls.slice(before).map(call => call.command).slice(0, 3), [`pg_isready -h db-${short}`, `docker compose up -d db-${short}`, `pg_isready -h db-${short}`]);
+  assert.equal(ups(calls), 2);
+  assert.equal(run().services.length, 1, 'one record');
+  assert.ok(entries().some(text => /did not answer its ready check; starting it again/.test(text)));
+  assert.equal(runs.at(-1).settings.env.DATABASE_URL, `postgres://db/app_${short}`);
+});
+
+test('Stop during start, and Stop during ready, run stop once', async t => {
+  for (const when of [/up -d/, /pg_isready/]) {
+    let ref;
+    let runId;
+    const made = await serviceRun(t, { setting: database, steps: 1, results: command => { if (!when.test(command)) return 0; ref.cancel(runId); return 1; } });
+    ref = made.chat;
+    runId = made.runId;
+    const before = made.runs.length;
+    await (await made.chat.runStep(runId)).finished;
+    assert.equal(made.runs.length, before, `no worker started (${when})`);
+    assert.equal(stops(made.calls), 1, `stop ran once (${when})`);
+    assert.ok(made.run().services[0].started && made.run().services[0].stopped, 'the record shows a start and its stop');
+    await made.open().removeRun(runId);
+    assert.equal(stops(made.calls), 1, 'Remove runs no second stop');
+  }
+});
+
+test('Finish, Remove and the rest are refused while the checks of the run run, and stop runs once in the end', async t => {
+  let ref;
+  let refused;
+  const { chat, calls, runId, run } = await serviceRun(t, {
+    setting: database, steps: 2,
+    results: async command => {
+      if (command === 'npm test') {
+        refused = await Promise.all([ref.finish(runId), ref.removeRun(runId), ref.skipStep(runId), ref.completeStep(runId, 'x')].map(work => work.then(() => 'allowed', error => error.message)));
+      }
+      return 0;
+    }
+  });
+  ref = chat;
+  await (await chat.runStep(runId)).finished;
+  await chat.verifyRun(runId);
+  assert.equal(refused.length, 4);
+  for (const message of refused) assert.match(message, /The checks of this run are running\. .* when they end\./);
+  assert.equal(stops(calls), 0, 'the service under the checks was not stopped');
+  assert.equal(run().services[0].stopped, undefined);
+  await chat.finish(runId);
+  assert.equal(stops(calls), 1);
+});
+
+test('the values of a service\'s variables never reach the chat, the problem, the step or the failed check', async t => {
+  const leaking = command => `connecting to postgres://db/app_${leaking.short} failed (${command})`;
+  let breaking = false;
+  const made = await serviceRun(t, {
+    setting: { '.': { ...database['.'], readySeconds: 1 } }, steps: 1,
+    results: command => /pg_isready/.test(command) || (breaking && /up -d/.test(command)) ? 1 : 0,
+    output: command => leaking(command)
+  });
+  leaking.short = made.runId.slice(0, 8);
+  const { chat, runId, run, entries } = made;
+  await (await chat.runStep(runId)).finished;
+  const everything = () => JSON.stringify([run().steps, run().services, entries()]);
+  assert.doesNotMatch(everything(), new RegExp(`app_${leaking.short}`));
+  assert.match(run().steps[0].summary, /postgres:\/\/db\/app_<DATABASE_URL>|<DATABASE_URL>/);
+  assert.match(run().services[0].problem, /<DATABASE_URL>/);
+  breaking = true;
+  const checks = await chat.verifyRun(runId);
+  assert.equal(checks[0].ok, false);
+  assert.doesNotMatch(JSON.stringify(checks), new RegExp(`app_${leaking.short}`));
+  assert.match(checks[0].output, /<DATABASE_URL>/);
+  assert.doesNotMatch(everything(), new RegExp(`app_${leaking.short}`));
 });

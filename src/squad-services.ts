@@ -86,8 +86,8 @@ export function readService(setting: unknown, repo: string, runId: string): Serv
     let readySeconds = defaultReadySeconds;
     if (record.readySeconds !== undefined) {
       const seconds = record.readySeconds;
-      if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0 || seconds > maxReadySeconds) {
-        throw new Error(`"readySeconds" must be a number of seconds from 1 to ${maxReadySeconds}.`);
+      if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 1 || seconds > maxReadySeconds || Math.abs(seconds * 1000 - Math.round(seconds * 1000)) > 1e-6) {
+        throw new Error(`"readySeconds" must be a number of seconds from 1 to ${maxReadySeconds}, in whole milliseconds.`);
       }
       readySeconds = seconds;
     }
@@ -121,7 +121,8 @@ export interface CheckResult {
  * wait are injected so that a test needs no real time. A stopped signal ends the wait with its reason.
  */
 export async function waitReady(
-  check: () => Promise<CheckResult>,
+  /** `remainingMs` is what is left of the time: one try must not run longer than that. */
+  check: (remainingMs: number) => Promise<CheckResult>,
   options: { timeoutMs: number; intervalMs?: number; now?: () => number; sleep?: (ms: number) => Promise<void>; signal?: AbortSignal }
 ): Promise<{ ok: boolean; last: CheckResult; tries: number }> {
   const now = options.now ?? Date.now;
@@ -131,7 +132,7 @@ export async function waitReady(
   let tries = 0;
   for (;;) {
     options.signal?.throwIfAborted();
-    const last = await check();
+    const last = await check(Math.max(1, options.timeoutMs - (now() - started)));
     tries++;
     if (last.code === 0) return { ok: true, last, tries };
     if (now() - started + interval > options.timeoutMs) return { ok: false, last, tries };
@@ -142,4 +143,65 @@ export async function waitReady(
 /** The end of a command's output, for a message. */
 export function outputTail(output: string, length = 400): string {
   return output.trim().slice(-length);
+}
+
+/** Replaces each value of `env` that is at least 4 characters long by `<NAME>`, the longest first. */
+export function maskValues(text: string, env: Readonly<Record<string, string>> | undefined): string {
+  let masked = text;
+  for (const [name, value] of Object.entries(env ?? {}).filter(([, value]) => value.length >= 4).sort((a, b) => b[1].length - a[1].length)) {
+    masked = masked.split(value).join(`<${name}>`);
+  }
+  return masked;
+}
+
+/** The setting xdevAi.squad.services with the values of every `env` masked and the names kept, for the audit log. */
+export function maskServicesSetting(value: unknown): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  return Object.fromEntries(Object.entries(value).map(([repo, entry]) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return [repo, entry];
+    const { env } = entry as { env?: unknown };
+    if (!env || typeof env !== 'object' || Array.isArray(env)) return [repo, entry];
+    return [repo, { ...entry, env: Object.fromEntries(Object.keys(env).map(name => [name, `<${name}>`])) }];
+  }));
+}
+
+/** A signal that ends when `signal` does or after `ms`, and the way to let go of its timer. */
+export function limited(signal: AbortSignal, ms: number): { signal: AbortSignal; done(): void } {
+  const controller = new AbortController();
+  const forward = () => controller.abort(signal.reason);
+  if (signal.aborted) forward();
+  else signal.addEventListener('abort', forward, { once: true });
+  const timer = setTimeout(() => controller.abort(new Error('The time for this command is over.')), ms);
+  return { signal: controller.signal, done: () => { clearTimeout(timer); signal.removeEventListener('abort', forward); } };
+}
+
+/** The settings whose commands the person must read before they say yes: lines "repository command", then the setting's own JSON. */
+export const commandSettings = new Set([
+  'xdevAi.squad.services', 'xdevAi.sdlc.verifyCommands', 'xdevAi.sdlc.repositoryVerifyCommands', 'xdevAi.squad.worktreeSetupCommands'
+]);
+
+function entryText(entry: unknown): string | undefined {
+  if (typeof entry === 'string') return entry;
+  if (entry && typeof entry === 'object' && typeof (entry as { command?: unknown }).command === 'string') {
+    const { cwd, command } = entry as { cwd?: unknown; command: string };
+    return typeof cwd === 'string' && cwd.trim() && cwd.trim() !== '.' ? `cd ${cwd.trim()} && ${command}` : command;
+  }
+  return undefined;
+}
+
+/** One line for each command of a setting from `commandSettings`: "<repository> start: <command>" for a service, "<repository>: <command>" for a list per repository. */
+export function commandLines(key: string, value: unknown): string[] {
+  if (!commandSettings.has(key) || !value || typeof value !== 'object') return [];
+  const lines: string[] = [];
+  if (Array.isArray(value)) {
+    for (const entry of value) lines.push(entryText(entry) ?? JSON.stringify(entry));
+  } else {
+    for (const [repo, entry] of Object.entries(value)) {
+      if (key === 'xdevAi.squad.services') {
+        const record = entry && typeof entry === 'object' ? entry as Record<string, unknown> : {};
+        for (const part of ['start', 'ready', 'stop']) if (record[part] !== undefined) lines.push(`${repo} ${part}: ${String(record[part])}`);
+      } else for (const item of Array.isArray(entry) ? entry : [entry]) lines.push(`${repo}: ${entryText(item) ?? JSON.stringify(item)}`);
+    }
+  }
+  return lines.slice(0, 60).concat(lines.length > 60 ? [`…and ${lines.length - 60} more`] : []);
 }

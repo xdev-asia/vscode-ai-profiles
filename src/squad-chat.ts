@@ -11,7 +11,7 @@ import { taskSkillRule, taskSkills } from './default-skills';
 import type { SquadArtifacts } from './squad-artifacts';
 import { deliveryCheck, overrideActions, repoName, runCheckState, shownCheck, type RunCheck } from './run-check';
 import { SquadMemory } from './squad-memory';
-import { outputTail, readService, waitReady, type ServiceRead } from './squad-services';
+import { limited, maskValues, outputTail, readService, waitReady, type ServiceRead } from './squad-services';
 import { sessionFolder } from './squad-storage';
 import { readCodexTranscript, readTranscript, type TranscriptItem } from './squad-transcript';
 import { suggestRepository } from './squad-codegraph';
@@ -1838,8 +1838,8 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
   }
 
   /** A step changes the files the verify commands are reading, so it waits for them; the commands refuse the other way round. */
-  private requireNotChecking(id: string): void {
-    if (this.verifying.has(id)) throw new Error('The checks of this run are running. Start the step when they end.');
+  private requireNotChecking(id: string, then = 'Start the step'): void {
+    if (this.verifying.has(id)) throw new Error(`The checks of this run are running. ${then} when they end.`);
   }
 
   private stepContext(record: RunRecord, index: number) {
@@ -1938,8 +1938,16 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     const repo = tree.target;
     const where = repoName(repo);
     const own = this.run(id)?.services?.find(candidate => candidate.repo === repo);
-    if (own?.started && !own.stopped) return;
     const read = this.serviceFor(id, repo);
+    if (own?.started && !own.stopped) {
+      // Recorded as running: it may have died since, so its ready command is asked once. Without one, it is taken as running.
+      if (!read.trusted || !read.service?.ready) return;
+      const limit = limited(signal, read.service.readySeconds * 1000);
+      const answer = await host.check(tree.path, read.service.ready, limit.signal, read.service.env).finally(limit.done);
+      signal.throwIfAborted();
+      if (answer.code === 0) return;
+      await this.write(state => { state.entries.push({ author: 'Squad', run: id, text: `The service of ${where} did not answer its ready check; starting it again.` }); }, run);
+    }
     if (!read.service && !read.problem) return;
     const problem = !read.trusted ? `Trust this workspace to start the service of ${where}; no service command ran.` : read.problem;
     if (!read.trusted || !read.service) {
@@ -1948,34 +1956,50 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       return;
     }
     const { service } = read;
+    /** What a command printed, without the values of the service's variables. */
+    const shown = (result: { code: number | null; output: string; ms: number }) => ({ ...result, output: maskValues(result.output, service.env) });
     const status = run?.status;
     if (run) run.status = `Starting the service of ${where}…`;
     this.changed();
-    const result = await host.check(tree.path, service.start, signal, service.env);
-    signal.throwIfAborted();
-    if (result.code !== 0) {
-      const message = `The service of ${where} did not start: ${SquadChat.commandEnd(service.start, result)} Fix "start" in xdevAi.squad.services, or the project, and run the step again.`;
-      await this.saveService(id, { repo, problem: message }, run);
-      throw new ServiceFailure(message, service.start, result);
-    }
-    const started = Date.now();
-    await this.saveService(id, { repo, started }, run);
-    if (service.ready) {
-      if (run) run.status = `Waiting for the service of ${where}…`;
-      this.changed();
-      const ready = service.ready;
-      const waited = await waitReady(() => host.check!(tree.path, ready, signal, service.env), { timeoutMs: service.readySeconds * 1000, signal });
-      if (!waited.ok) {
-        const message = `The service of ${where} was not ready after ${service.readySeconds} seconds: ${SquadChat.commandEnd(ready, waited.last)} Fix "ready" or "readySeconds" in xdevAi.squad.services, or the project, and run the step again.`;
-        await this.stopServices(id, run, repo);
-        await this.updateRun(id, saved => {
-          const item = saved.services?.find(candidate => candidate.repo === repo);
-          if (item) item.problem = message;
-        }, run);
-        throw new ServiceFailure(message, ready, waited.last);
+    let recorded = false;
+    try {
+      const result = shown(await host.check(tree.path, service.start, signal, service.env));
+      signal.throwIfAborted();
+      if (result.code !== 0) {
+        const message = `The service of ${where} did not start: ${SquadChat.commandEnd(service.start, result)} Fix "start" in xdevAi.squad.services, or the project, and run the step again.`;
+        await this.saveService(id, { repo, problem: message }, run);
+        throw new ServiceFailure(message, service.start, result);
       }
+      const started = Date.now();
+      await this.saveService(id, { repo, started }, run);
+      recorded = true;
+      if (service.ready) {
+        if (run) run.status = `Waiting for the service of ${where}…`;
+        this.changed();
+        const ready = service.ready;
+        // One try is limited by what is left of readySeconds, not by the time limit of a check.
+        const waited = await waitReady(async remaining => {
+          const limit = limited(signal, remaining);
+          return host.check!(tree.path, ready, limit.signal, service.env).finally(limit.done);
+        }, { timeoutMs: service.readySeconds * 1000, signal });
+        if (!waited.ok) {
+          const message = `The service of ${where} was not ready after ${service.readySeconds} seconds: ${SquadChat.commandEnd(ready, shown(waited.last))} Fix "ready" or "readySeconds" in xdevAi.squad.services, or the project, and run the step again.`;
+          await this.stopServices(id, run, repo);
+          await this.updateRun(id, saved => {
+            const item = saved.services?.find(candidate => candidate.repo === repo);
+            if (item) item.problem = message;
+          }, run);
+          throw new ServiceFailure(message, ready, shown(waited.last));
+        }
+      }
+      await this.saveService(id, { repo, started, ready: true }, run, `Started the service of ${where}.`);
+    } catch (error) {
+      if (error instanceof ServiceFailure) throw error;
+      // Stop or an error after the start command was launched: the service may be running, so its stop runs once before the error goes on.
+      if (!recorded) await this.saveService(id, { repo, started: Date.now() }, run).catch(() => undefined);
+      await this.stopServices(id, run, repo).catch(() => undefined);
+      throw error;
     }
-    await this.saveService(id, { repo, started, ready: true }, run, `Started the service of ${where}.`);
     if (run) run.status = status!;
     this.changed();
   }
@@ -1990,17 +2014,24 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     const none = { env: {}, release: async () => undefined };
     if (!this.host?.services || !this.host.check) return none;
     const running = () => this.run(id)?.services?.find(item => item.repo === repo && item.started && !item.stopped);
-    if (running()) return { ...none, env: this.serviceEnv(id, repo) };
+    // A service the run has running is used and left running, also when it had died and was started again for the checks.
+    const was = Boolean(running());
     try {
       await this.startService(id, { target: repo, path: cwd }, undefined, signal);
     } catch (error) {
-      if (running()) await this.stopServices(id, undefined, repo).catch(() => undefined);
+      if (!was && running()) await this.stopServices(id, undefined, repo).catch(() => undefined);
       if (!(error instanceof ServiceFailure)) throw error;
       const check: VerifyCheck = { repo, command: error.command, ok: false, code: error.result.code, ms: error.result.ms, output: outputTail(error.result.output, 2_000) };
       await this.write(state => { state.entries.push({ author: 'Squad', run: id, text: `${error.message} The checks of ${repoName(repo)} did not run.` }); });
       return { ...none, failed: check };
     }
-    return { env: this.serviceEnv(id, repo), release: () => this.stopServices(id, undefined, repo) };
+    return {
+      env: this.serviceEnv(id, repo),
+      // A failure to stop must not replace what the commands came to.
+      release: was ? async () => undefined : () => this.stopServices(id, undefined, repo).catch((error: unknown) => {
+        console.error('xDev AI could not stop the service of the checks:', error instanceof Error ? error.message : error);
+      })
+    };
   }
 
   /**
@@ -2027,10 +2058,11 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         continue;
       }
       try {
-        const result = await host.check(tree.path, stop, new AbortController().signal, this.serviceFor(id, item.repo).service?.env);
-        done.push({ repo: item.repo, text: result.code === 0 ? `Stopped the service of ${where}.` : `Could not stop the service of ${where}: ${SquadChat.commandEnd(stop, result)}` });
+        const env = this.serviceFor(id, item.repo).service?.env;
+        const result = await host.check(tree.path, stop, new AbortController().signal, env);
+        done.push({ repo: item.repo, text: result.code === 0 ? `Stopped the service of ${where}.` : `Could not stop the service of ${where}: ${SquadChat.commandEnd(stop, { ...result, output: maskValues(result.output, env) })}` });
       } catch (error) {
-        done.push({ repo: item.repo, text: `Could not stop the service of ${where}: ${error instanceof Error ? error.message.slice(0, 300) : 'the command failed'}` });
+        done.push({ repo: item.repo, text: `Could not stop the service of ${where}: ${error instanceof Error ? maskValues(error.message, this.serviceFor(id, item.repo).service?.env).slice(0, 300) : 'the command failed'}` });
       }
     }
     const now = Date.now();
@@ -2467,6 +2499,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
   /** Completes a step the user worked on in a terminal. */
   async completeStep(id: unknown, summaryInput?: unknown): Promise<void> {
     this.requireRunIdle(id);
+    this.requireNotChecking(String(id), 'Mark the step done');
     const { record, index, step } = this.activeRun(id);
     if (step.status !== 'terminal') throw new Error('Mark a step done only after continuing it in a terminal.');
     const summary = typeof summaryInput === 'string' && summaryInput.trim() ? summaryInput.trim().slice(0, 2_000) : 'Done in the terminal.';
@@ -2479,6 +2512,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
 
   async skipStep(id: unknown): Promise<void> {
     this.requireRunIdle(id);
+    this.requireNotChecking(String(id), 'Skip the step');
     const { record, index, step } = this.activeRun(id);
     await this.updateRun(record.id, (saved, state) => {
       Object.assign(saved.steps[index], { status: 'skipped', ...stoppedWork(saved.steps[index]) });
@@ -2490,6 +2524,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
   /** Ends the run now: remaining steps are skipped and the worktree is committed locally. */
   async finish(id: unknown): Promise<void> {
     this.requireRunIdle(id);
+    this.requireNotChecking(String(id), 'Finish the run');
     const record = this.run(id);
     if (!record || record.status !== 'active') throw new Error('This run is no longer active.');
     await this.closeRun(record.id, 'stopped');
@@ -2712,6 +2747,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
 
   async removeRun(id: unknown): Promise<void> {
     this.requireRunIdle(id);
+    this.requireNotChecking(String(id), 'Remove the run');
     const record = this.run(id);
     if (!record) throw new Error('This run is no longer available.');
     if (record.trees?.length) {
@@ -2731,7 +2767,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
   private async disposeRun(stale: RunRecord, reason = 'to make room for a new run'): Promise<void> {
     // The caller may hold an old copy; the run may have been reopened or started meanwhile.
     const record = this.run(stale.id);
-    if (!record || !disposableRun(record) || this.busyRun(record.id)) return;
+    if (!record || !disposableRun(record) || this.busyRun(record.id) || this.verifying.has(record.id)) return;
     await this.stopServices(record.id).catch(() => undefined);
     for (const tree of record.trees ?? []) await this.host?.worktrees.remove(tree).catch(() => undefined);
     if (record.trees?.length) await this.host?.forgetSessions?.(record.trees.map(tree => tree.path), record.sessions).catch(() => undefined);
@@ -2746,6 +2782,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
   /** Removes one run whose work is merged or pushed, at the user's request. */
   async cleanRun(id: unknown): Promise<void> {
     this.requireRunIdle(id);
+    this.requireNotChecking(String(id), 'Clean up the run');
     const record = this.run(id);
     if (!record) return;
     if (!disposableRun(record)) throw new Error('This run has work that is not merged or pushed. Use Remove on its card instead.');

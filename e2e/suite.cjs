@@ -533,7 +533,7 @@ exports.run = async () => {
     }
   });
 
-  await commandsStep('a declared service starts in the worktree before the worker, the worker gets its variable with the run\'s short id, and Finish stops it once', async () => {
+  await commandsStep('a declared service starts in the worktree before the worker, the worker gets its variable with the run\'s short id, and the end of the run stops it once', async () => {
     // The stop command writes outside the worktree, to a file the step can read after the run is gone. Plain commands only:
     // the allowed-command rules refuse quotes, so the stand-in is a script of the project and not a node one-liner.
     const outside = join(require('node:path').dirname(process.env.XDEV_E2E_WORKER_LOG), 'service-stopped-${runId}.txt').replace(/\\/g, '/');
@@ -543,7 +543,8 @@ exports.run = async () => {
     const { client: session, call } = await client();
     try {
       const { plan } = await call('xdev_squad_submit_plan', {
-        request: 'Trial: a service the tests need', summary: 'One task', tasks: [{ role: 'Implement', brief: 'Create SERVICE.md.', account }]
+        request: 'Trial: a service the tests need', summary: 'Two tasks, so that the run is still open after the first',
+        tasks: [{ role: 'Implement', brief: 'Create SERVICE.md.', account }, { role: 'Implement', brief: 'Create SERVICE2.md.', account }]
       });
       const { run } = await within(call('xdev_squad_approve_plan', { planId: plan.id }), 60_000, 'Approving the plan');
       const short = run.id.slice(0, 8).toLowerCase();
@@ -558,13 +559,18 @@ exports.run = async () => {
       if (!/E2E_SERVICE_URL/.test(received.system) || received.system.includes(short)) throw new Error(`the worker's instructions: ${received.system.slice(-300)}`);
       const running = await call('xdev_squad_run', { runId: run.id });
       const service = running.services?.[0];
-      // A plan of one task closes its run with the step, and closing the run stops the service.
-      const open = running.status === 'active';
-      if (!service?.started || service.ready !== true || (open && service.stopped)) throw new Error(`the run's services: ${JSON.stringify(running.services)}`);
+      // The run has a second task, so it is open: the service runs and has not been stopped.
+      if (running.status !== 'active') throw new Error(`the run closed after its first task: ${running.status}`);
+      if (!service?.started || service.ready !== true || service.stopped) throw new Error(`the run's services: ${JSON.stringify(running.services)}`);
       if (!existsSync(join(running.repositories[0].worktree, '.service-up'))) throw new Error('the start marker is not in the worktree');
-      if (open && existsSync(stopped)) throw new Error('the service was stopped before the run ended');
+      if (existsSync(stopped)) throw new Error('the service was stopped before the run ended');
 
-      const closed = open ? (await within(call('xdev_squad_finish_run', { runId: run.id }), 60_000, 'Finishing the run')).run : running;
+      // The second task runs with the same service; the run ends with it, and that stops the service.
+      const second = await within(call('xdev_squad_run_step', { runId: run.id, waitSeconds: 60 }), 70_000, 'The second step');
+      if (second.run.steps[1].status !== 'done') throw new Error(`the second step did not finish: ${JSON.stringify(second.run.steps[1])}`);
+      const [again] = workerRuns('SERVICE2.md');
+      if (!again || again.serviceUrl !== `stand-in://${short}` || !again.serviceUp) throw new Error(`the second worker: ${JSON.stringify(again && { url: again.serviceUrl, up: again.serviceUp })}`);
+      const closed = second.run.status === 'active' ? (await within(call('xdev_squad_finish_run', { runId: run.id }), 60_000, 'Finishing the run')).run : second.run;
       const lines = () => (existsSync(stopped) ? readFileSync(stopped, 'utf8') : '').split('\n').filter(Boolean);
       await until(() => lines().length >= 1, 10_000, 'The stop marker');
       if (lines().length !== 1) throw new Error(`stop ran ${lines().length} times`);

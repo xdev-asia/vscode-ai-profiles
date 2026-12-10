@@ -125,7 +125,8 @@ test('MCP account tools follow the access level, confirm risky changes, and neve
   const transcript = [{ kind: 'prompt', text: 'fix the bug' }, { kind: 'text', text: 'Looking.' }];
   const settingSchemas = {
     'xdevAi.squad.maxParallelRuns': { type: 'integer', minimum: 1, maximum: 8 }, 'xdevAi.squad.approver': { type: 'string', enum: ['human', 'ai'] },
-    'xdevAi.mcp.squadControl': { type: 'string' }, 'xdevAi.claudeExecutable': { type: 'string' }
+    'xdevAi.mcp.squadControl': { type: 'string' }, 'xdevAi.claudeExecutable': { type: 'string' },
+    'xdevAi.squad.services': { type: 'object' }
   };
   const settingValues = { 'xdevAi.squad.maxParallelRuns': 2, 'xdevAi.squad.approver': 'human', 'xdevAi.mcp.squadControl': 'off', 'xdevAi.claudeExecutable': '' };
   let pool;
@@ -258,6 +259,17 @@ test('MCP account tools follow the access level, confirm risky changes, and neve
   assert.deepEqual(await call('settings_set', { key: 'xdevAi.squad.maxParallelRuns', value: 4 }), { done: true });
   assert.equal(settingValues['xdevAi.squad.maxParallelRuns'], 4);
   await call('settings_set', { key: 'xdevAi.squad.maxParallelRuns', value: null });
+  // A setting that holds commands shows them first, so that they cannot sit beyond the cut of the JSON, and its audit entry has no variable value.
+  const services = Object.fromEntries(Array.from({ length: 40 }, (_, at) => [`repo${at}`, { start: `docker compose -p x${at} up -d db`, env: { DATABASE_URL: `postgres://user:hunter2-${at}@db/app` } }]));
+  await call('settings_set', { key: 'xdevAi.squad.services', value: services });
+  const shown = confirmations.at(-1).detail;
+  assert.ok(JSON.stringify(services, null, 2).length > 1_500, 'the value is longer than the cut');
+  assert.match(shown, /repo0 start: docker compose -p x0 up -d db\nrepo1 start:/);
+  assert.ok(shown.indexOf('repo39 start: docker compose -p x39 up -d db') < shown.indexOf('xDev AI runs these commands on this computer when a run starts.'));
+  assert.ok(shown.indexOf('xDev AI runs these commands on this computer when a run starts.') < shown.indexOf('From:'));
+  assert.doesNotMatch(JSON.stringify(audited), /hunter2/);
+  assert.match(JSON.stringify(audited.filter(entry => entry.action.startsWith('settings_set'))), /<DATABASE_URL>/);
+  await call('settings_set', { key: 'xdevAi.squad.services', value: null });
   assert.equal(settingValues['xdevAi.squad.maxParallelRuns'], undefined);
   for (const [key, value] of [['xdevAi.mcp.squadControl', 'run'], ['xdevAi.claudeExecutable', 'C:/x.exe'], ['xdevAi.nope', 1],
     ['xdevAi.squad.maxParallelRuns', 99], ['xdevAi.squad.maxParallelRuns', 'two'], ['xdevAi.squad.approver', 'nobody']]) {
