@@ -34,7 +34,7 @@ const connect = { ms: 10 * 60_000, waiting: 200, perAddress: 20, perOwner: 30, a
 const streaming = { all: 400, perUser: 8, beatMs: 20_000 };
 const files = {
   '/': ['index.html', 'text/html; charset=utf-8'], '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
-  '/app.css': ['app.css', 'text/css; charset=utf-8'], '/icon.svg': ['icon.svg', 'image/svg+xml']
+  '/app.css': ['app.css', 'text/css; charset=utf-8'], '/icon.svg': ['icon.svg', 'image/svg+xml'], '/qr.js': ['qr.js', 'text/javascript; charset=utf-8']
 };
 const headers = {
   'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",

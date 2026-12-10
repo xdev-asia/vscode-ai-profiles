@@ -107,6 +107,7 @@ MCP clients can read these settings but not change them. Over MCP: `xdev_observe
 Always, for a connected project:
 
 - Run titles; each step's role, model, effort, state, tries, tokens, cost and time; the question of a blocked step and the summary of a failed one; branch names and merge request links.
+- For a run that was deployed, per repository: its name, `from` and `to`, the deploy merge request, the `open` address of its deploy target, and the status and time of the last health check. Never the health address, which can name an internal path. Everyone who sees the run sees these, a Viewer too. The page shows the address under **Bản đã deploy**, with a QR code that it draws itself, only once the health check answered 2xx after the deploy. An `open` that is not an `http` or `https` address, carries a user name or a password, or is longer than 300 characters is dropped, and the rest is kept.
 - The check state of a finished run that has a worktree and up to five reasons for it (that no verify command ran, or which step reported no tests). Failed verify commands are sent as a count, never as the text of a command. For a run that was merged or pushed anyway: which of the two, or both.
 - The workflow's title, stages and current stage.
 - Account names with their quota percentages. An email address in a name is shortened to its first letter and domain.
@@ -188,4 +189,4 @@ The server has no built-in HTTPS redirect, rate limit for signed-in users, or au
 
 ## Tests
 
-`npm test` at the repository root runs them with the extension's tests: `test/ops-server.test.cjs` (HTTP, roles, storage), `test/ops-web.test.cjs` (the pages in jsdom), and `test/observe-command.test.cjs` (the extension against a real server).
+`npm test` at the repository root runs them with the extension's tests: `test/ops-server.test.cjs` (HTTP, roles, storage), `test/ops-web.test.cjs` (the pages in jsdom), `test/qr.test.cjs` (the QR encoder of the page), and `test/observe-command.test.cjs` (the extension against a real server).

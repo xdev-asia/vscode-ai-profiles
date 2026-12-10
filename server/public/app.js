@@ -518,14 +518,34 @@ const checkWords = check => {
   if (done.includes('push')) return done.includes('merge') ? 'Đã merge và push khi chưa kiểm' : 'Đã push khi chưa kiểm';
   return CHECK_WORDS[check.state] ?? check.state;
 };
+/* Bản đã deploy của một kho: địa chỉ để mở, nó có trả lời không, và mã QR. Mã chỉ hiện khi lần kiểm tra health sau lần deploy
+   trả lời 2xx, để không ai quét một mã dẫn tới bản trước run này. Địa chỉ là của môi trường, có cả những gì khác đã merge vào đó. */
+const web = value => typeof value === 'string' && /^https?:\/\//.test(value) ? value : '';
+const outLink = (href, text) => el('a', { href, target: '_blank', rel: 'noopener noreferrer', text });
+function deployFacts(deploy) {
+  const page = web(deploy.open), request = web(deploy.mr), health = deploy.health;
+  const answered = health && deploy.time && health.time >= deploy.time, up = answered && health.status >= 200 && health.status < 300;
+  const state = answered
+    ? el('div', { class: `deploy-state ${up ? 'up' : 'down'}`, text: `${up ? 'Đang chạy' : 'Không trả lời'}${health.status ? ` · ${health.status}` : ''} · ${ago(mins(health.time))}` })
+    : request ? el('div', { class: 'deploy-state' }, 'Chờ merge ', outLink(request, 'yêu cầu deploy')) : null;
+  // Một địa chỉ dài hơn mức một mã chứa được chỉ có link.
+  const code = up && page ? globalThis.QR?.svg(page) : null;
+  code?.setAttribute('aria-label', `Mã QR của ${page}`);
+  return el('div', { class: 'deploy' },
+    el('div', { class: 'sub', text: `${deploy.repo} · ${deploy.to ? `${deploy.from} → ${deploy.to}` : deploy.from}` }),
+    page ? outLink(page, page) : null, state, code,
+    page ? el('div', { class: 'sub' }, 'Địa chỉ của môi trường ', el('code', { text: deploy.to || deploy.from }), ': có cả các thay đổi khác đã merge vào đó.') : null);
+}
 function runFacts(run) {
   const flow = S.workflows.find(item => item.p === run.p && item.m === run.m && item.runs?.includes(run.id)), link = run.mr && /^https?:\/\//.test(run.mr);
+  const deploys = Array.isArray(run.deploys) ? run.deploys : [];
   return [
     el('dl', { class: 'kv' }, el('dt', { text: 'Trạng thái' }), el('dd', {}, status(run.state), run.stale ? ' · máy im lặng' : ''), el('dt', { text: 'Bắt đầu' }), el('dd', { text: ago(mins(run.time)) }),
       run.finished && [el('dt', { text: 'Kết thúc' }), el('dd', { text: ago(mins(run.finished)) })], el('dt', { text: 'Máy' }), el('dd', { text: run.machine }),
       flow && [el('dt', { text: 'Workflow' }), el('dd', { text: `${flow.title}${flow.issue ? ` · ${flow.issue}` : ''}` })],
       run.branch && [el('dt', { text: 'Nhánh' }), el('dd', {}, el('code', { text: run.branch }))],
       el('dt', { text: 'Merge request' }), el('dd', {}, link ? el('a', { href: run.mr, target: '_blank', rel: 'noopener noreferrer', text: run.mr }) : 'Chưa có'),
+      deploys.length > 0 && [el('dt', { text: 'Bản đã deploy' }), el('dd', {}, deploys.map(deployFacts))],
       run.verify && [el('dt', { text: 'Verify' }), el('dd', { text: `${run.verify.passed} đạt · ${run.verify.failed} hỏng · ${ago(mins(run.verify.time))}` })],
       run.check && [el('dt', { text: 'Kiểm tra' }), el('dd', {}, el('span', { text: checkWords(run.check) }), (run.check.reasons ?? []).map(reason => el('div', { class: 'sub', text: reason })))],
       el('dt', { text: 'Tổng' }), el('dd', { text: `${usd(run.cost)} · ${compact(run.tokens)} token` })),

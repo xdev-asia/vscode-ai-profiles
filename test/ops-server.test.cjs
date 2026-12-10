@@ -997,3 +997,77 @@ test('a hostile check is dropped or cut, never an error, and a state is matched 
   await pc.send('/api/ingest', sent);
   assert.equal((await admin('/api/state')).data.runs[0].check, undefined, 'a state in another letter case is dropped');
 });
+
+/* ---------- What a run deployed ---------- */
+test('the deploys of a run are read field by field: an address to open that is not a plain http address is dropped, and the rest is kept', async t => {
+  const now = Date.parse('2026-12-09T08:00:00Z'), iso = time => new Date(time).toISOString();
+  const deploy = {
+    repo: 'services/api', from: 'dev', to: 'build-dev', mergeRequest: 'https://gitlab.example.com/shop/api/-/merge_requests/4', open: 'https://shop.dev.example.com/orders?tab=open',
+    time: iso(now - 300_000), health: { status: 200, time: iso(now - 60_000), url: 'https://10.0.0.7/internal/healthz' }, secret: 'never kept'
+  };
+  const kept = {
+    repo: 'services/api', from: 'dev', to: 'build-dev', mr: 'https://gitlab.example.com/shop/api/-/merge_requests/4', open: 'https://shop.dev.example.com/orders?tab=open',
+    time: now - 300_000, health: { status: 200, time: now - 60_000 }
+  };
+  const read = deploys => readPayload({ ...picture(now, projectA), runs: [{ ...picture(now, projectA).runs[0], deploys }] }, now).runs[0];
+  const plain = value => JSON.parse(JSON.stringify(value));
+  assert.deepEqual(plain(read([deploy]).deploys), [kept]);
+  assert.ok(!JSON.stringify(read([deploy])).includes('10.0.0.7') && !JSON.stringify(read([deploy])).includes('never kept'), 'the address of the health check is not kept, whoever sends it');
+  assert.equal(plain(read([{ ...deploy, open: 'http://shop.dev.example.com:8080/' }]).deploys)[0].open, 'http://shop.dev.example.com:8080/', 'http is an address too');
+
+  const { open: _open, ...withoutOpen } = kept;
+  const bad = [
+    'javascript:alert(1)', 'ftp://shop.dev.example.com', 'data:text/html,<script>alert(1)</script>', 'shop.dev.example.com', '//shop.dev.example.com', 'https://',
+    'https://deploy:hunter2@shop.dev.example.com', 'https://deploy@shop.dev.example.com/', 'https://:hunter2@shop.dev.example.com', 'https://@shop.dev.example.com', 'HTTPS://deploy:hunter2@shop.dev.example.com', 'https://shop.dev.example.com\\@evil.example.com/',
+    `https://shop.dev.example.com/${'a'.repeat(272)}`, 'https://shop.dev.example.com/a b', 'https://shop.dev.example.com/"onclick="x', ' https://shop.dev.example.com', 7, null, true, ['https://shop.dev.example.com'], { href: 'https://shop.dev.example.com' }
+  ];
+  for (const open of bad) {
+    const run = read([{ ...deploy, open }]);
+    assert.deepEqual(plain(run.deploys), [withoutOpen], `${JSON.stringify(open).slice(0, 60)} is dropped and the deploy is kept`);
+    assert.deepEqual([run.id, run.title, run.branch, run.steps.length], ['run-1', 'Add /healthz', 'xdev/squad/run-1', 2], 'and so is the run');
+  }
+  assert.equal(plain(read([{ ...deploy, open: `https://shop.dev.example.com/${'a'.repeat(271)}` }]).deploys)[0].open.length, 300, '300 characters are kept, 301 are not');
+
+  // The other fields: cut to size, a wrong one left out, and an entry that names no repository or no branch dropped.
+  assert.deepEqual(plain(read([{ repo: 'web', from: 'main' }]).deploys), [{ repo: 'web', from: 'main' }], 'a deploy without a request, an address, or a health result');
+  const odd = plain(read([{ ...deploy, repo: `r${'x'.repeat(500)}`, from: ' dev\r\n', to: 7, mergeRequest: 'javascript:alert(1)', time: 'yesterday', health: { status: '200', time: iso(now) } }]).deploys)[0];
+  assert.deepEqual([odd.repo.length, odd.from, odd.to, odd.mr, odd.time, odd.health], [120, 'dev', undefined, undefined, undefined, { status: 0, time: now }]);
+  for (const health of [null, 'up', 200, [], { status: 200 }, { status: 200, time: 'now' }]) assert.equal(plain(read([{ ...deploy, health }]).deploys)[0].health, undefined, JSON.stringify(health));
+  assert.equal(plain(read([{ ...deploy, health: { status: 99_999, time: iso(now) } }]).deploys)[0].health.status, 999);
+  assert.deepEqual(plain(read([{ ...deploy, repo: '' }, { ...deploy, from: undefined }, null, 'deploy', [deploy], { ...deploy, repo: 'web' }]).deploys).map(item => item.repo), ['web']);
+  assert.equal(read(Array.from({ length: 500 }, (_, index) => ({ ...deploy, repo: `repo-${index}` }))).deploys.length, 20, 'a list of 500 is cut');
+  for (const none of [undefined, null, [], 'deploys', 7, { 0: deploy, length: 1 }, [{ open: 'https://shop.dev.example.com' }]]) assert.equal(read(none).deploys, undefined, `${JSON.stringify(none)} leaves the run without deploys`);
+
+  // Through the server: everyone who sees the run sees what it deployed, a viewer too, and a newer picture replaces it.
+  const { clock, admin, addUser, addMachine } = await withAdmin(t);
+  const guest = await addUser('guest', 'Viewer');
+  const pc = await addMachine('admin', 'PC-1');
+  const sent = picture(clock.now, projectA);
+  assert.equal((await pc.send('/api/ingest', sent)).status, 200);
+  assert.equal((await admin('/api/state')).data.runs[0].deploys, undefined, 'an older extension sends none, and the run is kept as before');
+  sent.runs[0].deploys = [deploy, { ...deploy, repo: 'web', open: 'https://deploy:hunter2@shop.dev.example.com' }];
+  assert.equal((await pc.send('/api/ingest', sent)).status, 200);
+  for (const page of [admin, guest]) {
+    const { data } = await page('/api/state');
+    assert.deepEqual(data.runs[0].deploys, [kept, { ...withoutOpen, repo: 'web' }]);
+    assert.ok(!JSON.stringify(data).includes('hunter2') && !JSON.stringify(data).includes('10.0.0.7'));
+    assert.equal(data.runs[0].title, 'Add /healthz');
+  }
+  delete sent.runs[0].deploys;
+  await pc.send('/api/ingest', sent);
+  assert.equal((await admin('/api/state')).data.runs[0].deploys, undefined, 'a newer picture without them removes them');
+});
+
+test('the page gets its QR encoder from the server, under the same rule for scripts', async t => {
+  const { base } = await serve(t);
+  const script = await fetch(`${base}/qr.js`);
+  assert.equal(script.status, 200);
+  assert.match(script.headers.get('content-type'), /javascript/);
+  assert.equal(script.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(await script.text(), readFileSync(join(__dirname, '..', 'server', 'public', 'qr.js'), 'utf8'));
+  const index = await fetch(`${base}/`);
+  assert.match(index.headers.get('content-security-policy'), /^default-src 'none'; script-src 'self'; /, 'scripts still come from the server only');
+  const html = await index.text();
+  assert.ok(html.indexOf('<script src="/qr.js"></script>') > 0 && html.indexOf('<script src="/qr.js"></script>') < html.indexOf('<script src="/app.js"></script>'), 'the page loads the encoder before the script that uses it');
+  assert.match(readFileSync(join(__dirname, '..', 'server', 'kustomization.yaml'), 'utf8'), /^\s+- public\/qr\.js$/m, 'and the Kubernetes deploy carries the file');
+});

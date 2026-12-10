@@ -143,7 +143,11 @@ async function main() {
   }));
   await machines.khoa('/api/ingest', picture(projects.shop, [
     run('stock', 'Tối ưu truy vấn tồn kho', 'done', 'done', [step('Implement', 'gpt-5.2-codex', 'high', 'done', 0.81, 70_000, 9), step('Tests', 'haiku', 'low', 'done', 0.1, 16_000, 3)],
-      { ago: 180, verify: { at: new Date(now() - 20 * 60_000).toISOString(), passed: 4, failed: 0 }, mergeRequest: 'https://git.example.com/shop/shop-api/-/merge_requests/141' })
+      {
+        ago: 180, verify: { at: new Date(now() - 20 * 60_000).toISOString(), passed: 4, failed: 0 }, mergeRequest: 'https://git.example.com/shop/shop-api/-/merge_requests/141',
+        // Deployed to dev, and it answers: the page shows the address with its QR code.
+        deploys: [{ repo: 'shop-api', from: 'dev', to: 'build-dev', mergeRequest: 'https://git.example.com/shop/shop-api/-/merge_requests/142', open: 'https://shop.dev.example.com', time: at(12), health: { status: 200, time: at(9) } }]
+      })
   ], { accounts: [{ name: 'Codex Team', provider: 'Codex', plan: 'team', state: 'signIn', windows: [] }] }));
 
   await machines.duy('/api/machine/library', {
