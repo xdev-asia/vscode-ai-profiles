@@ -591,3 +591,30 @@ test('the operations web works out the same figures of each change from what a m
   const flow = web.find(row => row.id === 'wf-1');
   assert.deepEqual([flow.leadMs, flow.workerMs, flow.waitMs, flow.costUsd, flow.tries], [7 * hour, 50 * minute, 7 * hour - 50 * minute, 3.75, 4]);
 });
+
+test('with stage documents on, the evidence file goes beside the report as the document Evidence; with them off, it is not built or sent', { timeout: 60_000 }, async t => {
+  const { page, machine } = await site(t);
+  const workflow = { id: 'wf-1', brief: 'Readiness probe', approved: ['REQ-1: health'], version: 2, time: Date.now() - 60_000 };
+  const evidence = '# Evidence file · Draft: not released\n\nSHA-256 of the JSON form: `abc`\n';
+  const withWorkflow = member => {
+    member.built = 0;
+    member.squad.snapshot = () => ({ runs: [], busyRuns: [], workflow, plan: undefined });
+    member.squad.evidenceFile = () => { member.built++; return { markdown: evidence, json: '{}\n', sha256: 'abc' }; };
+  };
+  const a = await machine('linh');
+  withWorkflow(a);
+  await a.connect(['documents']);
+  const b = await machine('minh');
+  withWorkflow(b);
+  await b.connect(['activity']);
+
+  const state = await page('/api/state');
+  // The web keeps a workflow per member who sent it.
+  const kept = member => state.workflows.find(item => item.id === 'wf-1' && item.m === member.name);
+  const sent = kept(a);
+  assert.deepEqual(sent.docs.map(doc => doc.name).sort(), ['Evidence', 'Report', 'Requirements']);
+  assert.equal((await page(`/api/document?workflow=${encodeURIComponent(sent.key)}&name=Evidence`)).text, evidence);
+  assert.ok(a.built > 0);
+  assert.deepEqual(kept(b).docs, [], 'documents off: no document');
+  assert.equal(b.built, 0, 'documents off: the file is not even built');
+});

@@ -10,7 +10,7 @@ import {
 import { chat, providers } from './core';
 import { isRole, noteLimit, readTask, roles, SquadStore, type Role } from './squad';
 import { guardDelivery, type DeliveryGuard } from './run-check';
-import { approvalSettings, checksStopped, disposableRun, limitActions, poolModes, runName, settledAt, SquadChat, type DeliveryPlan, type RunRecord, type RunTree, type SquadDelivery, type SquadOptions, type SquadStorage, type WorkerHost, type SkillSyncResult, type SquadMcpServers } from './squad-chat';
+import { approvalSettings, checksStopped, disposableRun, limitActions, poolModes, runName, settledAt, SquadChat, type DeliveryPlan, type GateOrigin, type RunRecord, type RunTree, type SquadDelivery, type SquadOptions, type SquadStorage, type WorkerHost, type SkillSyncResult, type SquadMcpServers } from './squad-chat';
 import { readClaudeQuota } from './account-usage';
 import { highestUse, type UsageStatus } from './usage-status';
 import { allEnvFiles, envFilesFor, loadEnv } from './squad-env';
@@ -75,6 +75,11 @@ function squadOptions(): SquadOptions {
 function workspaceFolder(): string | undefined {
   const folder = vscode.workspace.workspaceFolders?.[0]?.uri;
   return folder?.scheme === 'file' ? folder.fsPath : undefined;
+}
+
+/** Where the yes to a merge, push, or deploy is recorded as given: an MCP client asked for it, or the person at this view. */
+function gateOrigin(source: DeliveryGuard['source']): GateOrigin {
+  return { from: source === 'mcp' ? 'mcp' : 'vscode' };
 }
 
 /**
@@ -423,6 +428,7 @@ export function registerSquad(
     vscode.commands.registerCommand('xdevAi.squad.approvePlan', (planId?: unknown) => view.approvePlan(planId)),
     vscode.commands.registerCommand('xdevAi.checkSetup', () => checkSetupCommand(view.teamChat)),
     vscode.commands.registerCommand('xdevAi.sdlc.report', () => view.openWorkflowReport()),
+    vscode.commands.registerCommand('xdevAi.sdlc.exportEvidence', () => view.exportEvidence()),
     vscode.commands.registerCommand('xdevAi.squad.customizations', () => view.open('customizations')),
     vscode.commands.registerCommand('xdevAi.squad.memory', () => view.open('memory')),
     vscode.commands.registerCommand('xdevAi.squad.project', () => view.open('project')),
@@ -614,6 +620,9 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
         const config = vscode.workspace.getConfiguration('xdevAi.sdlc');
         return { comments: config.get<boolean>('issueComments', true), closeOnMerge: config.get<boolean>('closeIssueOnMerge', true) };
       },
+      // git answers with an error when no name is set: the gate then has no person.
+      gitUser: async folder => (await git(['config', 'user.name'], folder).catch(() => '')).trim() || undefined,
+      audit: (action, ok, details, error) => void this.audit?.record('user', action, ok, details, error),
       quota: async profile => {
         // Codex: the rate-limit windows the account status last read. Claude Code: the newest sample of its status line.
         if (profile.provider !== 'claude') return highestUse(usage?.usage(terminalProfileId(profile)));
@@ -1292,6 +1301,41 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     }
   }
 
+  /**
+   * Saves the evidence file of the current workflow to a folder the person picks, as Markdown and as JSON, at any
+   * stage. It is built after the folder is picked, from the records as they are then; before Release it says it is a draft.
+   */
+  async exportEvidence(): Promise<void> {
+    if (!this.teamChat.snapshot().workflow) {
+      void vscode.window.showWarningMessage('Start a workflow in xDev Squad → Workflow.');
+      return;
+    }
+    const picked = await vscode.window.showOpenDialog({
+      title: 'Export Evidence File', openLabel: 'Save Here', canSelectFiles: false, canSelectFolders: true, canSelectMany: false
+    });
+    const folder = picked?.[0];
+    if (!folder) return;
+    try {
+      const file = this.teamChat.evidenceFile();
+      const { workflow } = JSON.parse(file.json) as { workflow: { id: string; releasedAt?: string } };
+      const name = `evidence-${workflow.id.replace(/[^\w-]/g, '').slice(0, 8) || 'workflow'}-${workflow.releasedAt?.slice(0, 10) ?? 'draft'}`;
+      const [markdown, json] = ['md', 'json'].map(extension => join(folder.fsPath, `${name}.${extension}`));
+      const names = `${basename(markdown)} and ${basename(json)}`;
+      if ((existsSync(markdown) || existsSync(json)) && await vscode.window.showWarningMessage(`Replace ${names}?`, {
+        modal: true, detail: 'An evidence file of this workflow is already in that folder.'
+      }, 'Replace') !== 'Replace') return;
+      // The JSON is written as it was hashed, so the SHA-256 at the end of the Markdown matches the file.
+      writeFileSync(markdown, file.markdown, 'utf8');
+      writeFileSync(json, file.json, 'utf8');
+      const open = 'Open';
+      if (await vscode.window.showInformationMessage(`Evidence file saved: ${names}. SHA-256 of the JSON: ${file.sha256}`, open) === open) {
+        await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(markdown), { preview: false });
+      }
+    } catch (error) {
+      void vscode.window.showErrorMessage(error instanceof Error ? error.message : 'Could not save the evidence file.');
+    }
+  }
+
   async open(tab: SquadTab): Promise<void> {
     this.requestedTab = tab;
     await vscode.commands.executeCommand(`${viewId}.focus`);
@@ -1558,7 +1602,8 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
   /** Runs a teammate's request that the owner accepted. Checked against the current state by TeamSync first. */
   private async applyTeamAction(action: TeamAction): Promise<void> {
     if (action.kind === 'approvePlan') {
-      await (await this.teamChat.approve(action.planId, undefined, approval().approver)).finished;
+      // The yes is the teammate's, given on the team board; the gate of the plan names them, as a stage approval does.
+      await (await this.teamChat.approve(action.planId, undefined, approval().approver, undefined, { from: 'vscode', by: `team: ${action.by.name}` })).finished;
       return;
     }
     if (action.kind === 'approveStage') {
@@ -2121,7 +2166,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
   readonly delivery: SquadDelivery = {
     merge: runId => this.mergePlan(runId, 'mcp'),
     push: (runId, options) => this.pushPlan(runId, options, 'mcp'),
-    deploy: runId => this.deployPlan(runId),
+    deploy: runId => this.deployPlan(runId, 'mcp'),
     health: runId => this.checkHealth(runId, false, true),
     openStep: (runId, brief) => this.terminalStep(runId, brief),
     resumeSession: (runId, sessionId) => this.resumeSession(runId, sessionId),
@@ -2197,7 +2242,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
           } catch (error) {
             throw new Error(`${multiple ? `${tree.target}: ` : ''}${error instanceof Error ? error.message : 'Merge failed.'}${merged.length ? ` Already merged: ${merged.join(', ')}.` : ''}`);
           }
-          await this.teamChat.recordMerge(run.id, tree.target, into);
+          await this.teamChat.recordMerge(run.id, tree.target, into, gateOrigin(source));
           merged.push(multiple ? tree.target : into);
         }
         return { summary: `Merged ${trees[0].branch}${multiple ? ` in ${merged.join(', ')}` : ` into ${merged[0]}`}. Remove the run when you no longer need its worktree.`, links: [] };
@@ -2264,7 +2309,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       apply: async () => {
         for (const plan of plans) {
           const result = await this.worktrees.push(plan.tree, { target: plan.target, title, mode });
-          await this.teamChat.recordPush(run.id, plan.tree.target, result);
+          await this.teamChat.recordPush(run.id, plan.tree.target, result, gateOrigin(source));
         }
         const links = this.teamChat.run(run.id)?.trees?.flatMap(tree => tree.pushed?.url ? [tree.pushed.url] : []) ?? [];
         return { summary: `Pushed ${plans[0].tree.branch}.`, links };
@@ -2289,10 +2334,10 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
    * shows what would be deployed, and after you confirm opens a GitLab merge request from → to. Merging stays with you.
    */
   private async deployRun(id: unknown): Promise<void> {
-    await this.confirmDelivery(await this.deployPlan(id), 'Open merge request');
+    await this.confirmDelivery(await this.deployPlan(id, 'user'), 'Open merge request');
   }
 
-  private async deployPlan(id: unknown): Promise<DeliveryPlan | string> {
+  private async deployPlan(id: unknown, source: DeliveryGuard['source']): Promise<DeliveryPlan | string> {
     const run = this.requireRun(id);
     const items = (run.trees ?? []).flatMap(tree => {
       const target = deployFor(tree.target);
@@ -2333,10 +2378,10 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
               from: plan.target.from, to: plan.target.to, branch: `xdev/deploy/${run.id.slice(0, 8)}`,
               title: `Deploy ${plan.target.from} → ${plan.target.to}: ${runName(run)}`, mode
             });
-            await this.teamChat.recordDeploy(run.id, plan.tree.target, { from: plan.target.from, to: plan.target.to, url: result.url });
+            await this.teamChat.recordDeploy(run.id, plan.tree.target, { from: plan.target.from, to: plan.target.to, url: result.url }, gateOrigin(source));
           } else if (!plan.target.to && plan.merged) {
             // Merging into `from` is the deploy; until the run's merge request is merged there is nothing to record.
-            await this.teamChat.recordDeploy(run.id, plan.tree.target, { from: plan.target.from });
+            await this.teamChat.recordDeploy(run.id, plan.tree.target, { from: plan.target.from }, gateOrigin(source));
           }
         }
         await this.checkHealth(run.id, false);

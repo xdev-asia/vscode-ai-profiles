@@ -54,15 +54,17 @@ test('a rejected Copilot tool registration leaves Squad commands available', asy
 
 /* ---------- Merge and Push of a run that nothing checked ---------- */
 const { execFileSync } = require('node:child_process');
-const { mkdtempSync, rmSync, writeFileSync } = require('node:fs');
+const { createHash } = require('node:crypto');
+const { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join, sep } = require('node:path');
 
 /**
  * The Squad view in a window with no folder, with one finished run whose branch is committed in a real repository
- * that has a remote. Nothing checked the run. `answer` is what the person clicks in the dialog.
+ * that has a remote. Nothing checked the run. `answer` is what the person clicks in the dialog. `workflow` is saved
+ * as the workflow of the window, and `pick` is what the folder dialog answers.
  */
-function squadWithRun(t, answer = () => undefined, settings = {}) {
+function squadWithRun(t, answer = () => undefined, settings = {}, { workflow, pick } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'xdev-squad-view-'));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const origin = join(root, 'origin.git');
@@ -88,17 +90,20 @@ function squadWithRun(t, answer = () => undefined, settings = {}) {
     id: 'r1', request: 'Add a file', prompt: 'Add a file', time: 1, finished: 2, status: 'done', costUsd: 0, sessions: [],
     steps: [{ role: 'Implement', brief: 'Add NEW.md', profile: 'alex', kind: 'claude', accountId: 'claude:1', revision: 'r', status: 'done', tests: '', ended: 2 }],
     trees: [{ target: '.', repo, path: repo, branch: 'xdev/squad/1', base, source: 'main', commit, files: 1, stat: ' NEW.md | 1 +' }]
-  }] } };
+  }], ...(workflow ? { workflow } : {}) } };
   const disposable = { dispose() {} };
   const dialogs = [];
   const errors = [];
+  const infos = [];
+  const handlers = new Map();
   const api = {
-    commands: { registerCommand: () => disposable, async executeCommand() {} },
+    commands: { registerCommand: (id, handler) => { handlers.set(id, handler); return disposable; }, async executeCommand() {} },
     window: {
       registerWebviewViewProvider(_id, view) { api.provider = view; return disposable; },
       onDidChangeWindowState: () => disposable,
       async showWarningMessage(title, options, ...labels) { dialogs.push({ title, detail: options?.detail, labels }); return answer({ title, labels }); },
-      async showInformationMessage() {}, async showErrorMessage(text) { errors.push(text); }
+      async showInformationMessage(text) { infos.push(text); }, async showErrorMessage(text) { errors.push(text); },
+      async showOpenDialog(options) { dialogs.push({ title: options.title, open: options }); return pick; }
     },
     workspace: {
       isTrusted: true, onDidChangeConfiguration: () => disposable, onDidGrantWorkspaceTrust: () => disposable,
@@ -132,7 +137,7 @@ function squadWithRun(t, answer = () => undefined, settings = {}) {
     });
     receive(message);
   });
-  return { chat, audit, dialogs, errors, press, repo, sh };
+  return { chat, audit, dialogs, errors, infos, handlers, press, repo, root, sh, view: api.provider };
 }
 
 test('a merge or push asked through MCP goes through the guard: it warns, and the audit log names MCP', { timeout: 60_000 }, async t => {
@@ -150,6 +155,9 @@ test('a merge or push asked through MCP goes through the guard: it warns, and th
   assert.match(sh(repo, 'log', '--oneline', '-1', 'main'), /Merge branch 'xdev\/squad\/1'/);
   assert.equal(chat.run('r1').override.action, 'merge');
   assert.deepEqual(audit.slice(2).map(entry => [entry.source, entry.action, entry.ok]), [['mcp', 'squad_merge_unchecked', true]]);
+  // The run keeps the gate: asked through MCP, by the person git names in the repository, on a run that was not checked.
+  const gate = gate => [gate.kind, gate.repo, gate.from, gate.by, gate.override?.state];
+  assert.deepEqual(chat.run('r1').gates.map(gate), [['merge', '.', 'mcp', 'Test', 'unchecked']]);
 
   // A yes covers one action: the push is still warned about, and its own yes is recorded when it is given.
   const later = await chat.delivery.push('r1', {});
@@ -161,6 +169,7 @@ test('a merge or push asked through MCP goes through the guard: it warns, and th
   assert.deepEqual(chat.run('r1').override.actions, ['merge', 'push'], 'both were confirmed for this work');
   assert.deepEqual(chat.snapshot().runs[0].check.actions, ['merge', 'push']);
   assert.deepEqual(audit.slice(3).map(entry => [entry.source, entry.action, entry.ok]), [['mcp', 'squad_push_warned', true], ['mcp', 'squad_push_unchecked', true]]);
+  assert.deepEqual(chat.run('r1').gates.map(gate), [['merge', '.', 'mcp', 'Test', 'unchecked'], ['push', '.', 'mcp', 'Test', 'unchecked']]);
 });
 
 test('a merge that fails leaves the run unchecked and an audit entry that is not ok', { timeout: 60_000 }, async t => {
@@ -171,6 +180,7 @@ test('a merge that fails leaves the run unchecked and an audit entry that is not
   await assert.rejects(merge.apply(), /the checkout moved from main to elsewhere/);
   assert.equal(chat.run('r1').override, undefined);
   assert.equal(chat.run('r1').trees[0].merged, undefined);
+  assert.equal(chat.run('r1').gates, undefined, 'a merge that was not made is no gate');
   assert.deepEqual(audit.map(entry => [entry.source, entry.action, entry.ok]), [['mcp', 'squad_merge_warned', true], ['mcp', 'squad_merge_unchecked', false]]);
   assert.match(String(audit[1].error?.message ?? audit[1].error), /the checkout moved/);
 });
@@ -185,6 +195,7 @@ test('the Merge button of the Squad view asks with the warning, and the audit lo
   assert.match(sh(repo, 'log', '--oneline', '-1', 'main'), /Merge branch 'xdev\/squad\/1'/);
   assert.equal(chat.run('r1').override.action, 'merge');
   assert.deepEqual(audit.map(entry => [entry.source, entry.action, entry.ok]), [['user', 'squad_merge_warned', true], ['user', 'squad_merge_unchecked', true]]);
+  assert.deepEqual(chat.run('r1').gates.map(gate => [gate.kind, gate.from, gate.by, gate.override?.state]), [['merge', 'vscode', 'Test', 'unchecked']]);
 });
 
 test('declining the dialog of the Squad view merges nothing and records no yes', { timeout: 60_000 }, async t => {
@@ -193,6 +204,7 @@ test('declining the dialog of the Squad view merges nothing and records no yes',
   assert.equal(dialogs.length, 1);
   assert.doesNotMatch(sh(repo, 'log', '--oneline', '-1', 'main'), /Merge branch/);
   assert.equal(chat.run('r1').override, undefined);
+  assert.equal(chat.run('r1').gates, undefined);
   assert.deepEqual(audit.map(entry => entry.action), ['squad_merge_warned']);
 });
 
@@ -244,4 +256,64 @@ test('Stop of the Squad view ends the checks of a run with their command, and re
   assert.deepEqual(errors, [], 'the person stopped them: that is not an error');
   assert.equal(chat.run('r1').verify, undefined);
   assert.equal(chat.snapshot().runs[0].check.state, 'unchecked');
+});
+
+test('Export Evidence File without a workflow says so and asks for no folder', { timeout: 60_000 }, async t => {
+  const manifest = require('../package.json');
+  assert.ok(manifest.contributes.commands.some(command => command.command === 'xdevAi.sdlc.exportEvidence' && command.title === 'Export Evidence File' && command.category === 'xDev AI'));
+  const { handlers, dialogs } = squadWithRun(t);
+  await handlers.get('xdevAi.sdlc.exportEvidence')();
+  assert.deepEqual(dialogs.map(dialog => dialog.title), ['Start a workflow in xDev Squad → Workflow.']);
+});
+
+test('Export Evidence File saves the Markdown and the JSON of the workflow to the folder the person picks, as a draft before Release', { timeout: 60_000 }, async t => {
+  const workflow = {
+    id: '1a2b3c4d-0000-4000-8000-000000000000', brief: 'Add a file', version: 2, time: 1, approved: ['REQ-1: NEW.md exists', 'Design', 'Plan', 'Build'],
+    requirements: [{ id: 'REQ-1', text: 'NEW.md exists' }], runs: ['r1'],
+    log: ['Requirements', 'Design', 'Plan', 'Build'].map((stage, index) => ({ stage, time: 1 + index, by: index < 2 ? 'human' : 'auto' }))
+  };
+  const root = mkdtempSync(join(tmpdir(), 'xdev-evidence-export-'));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const { handlers, dialogs, errors, infos } = squadWithRun(t, ({ labels }) => labels[0], {}, { workflow, pick: [{ fsPath: root, scheme: 'file' }] });
+  await handlers.get('xdevAi.sdlc.exportEvidence')();
+  assert.deepEqual(errors, []);
+  assert.equal(dialogs[0].open.canSelectFolders, true);
+  assert.deepEqual(readdirSync(root).sort(), ['evidence-1a2b3c4d-draft.json', 'evidence-1a2b3c4d-draft.md']);
+  const markdown = readFileSync(join(root, 'evidence-1a2b3c4d-draft.md'), 'utf8');
+  const json = readFileSync(join(root, 'evidence-1a2b3c4d-draft.json'), 'utf8');
+  assert.match(markdown, /^# Evidence file · Draft: not released\n/);
+  assert.match(markdown, /\| REQ-1: NEW\.md exists \| — \| Not covered \|/);
+  assert.match(markdown, /\| Plan approved · Add a file \| not recorded \| not recorded \| +\|/, 'the run is from before gates were kept');
+  assert.equal(JSON.parse(json).workflow.id, workflow.id);
+  assert.ok(markdown.endsWith(`SHA-256 of the JSON form: \`${createHash('sha256').update(json, 'utf8').digest('hex')}\`\n`), 'the file on disk is the JSON that was hashed');
+  assert.match(infos.at(-1), /^Evidence file saved: evidence-1a2b3c4d-draft\.md and evidence-1a2b3c4d-draft\.json\./);
+
+  // Saving again asks before it replaces them.
+  writeFileSync(join(root, 'evidence-1a2b3c4d-draft.md'), 'old');
+  await handlers.get('xdevAi.sdlc.exportEvidence')();
+  assert.match(dialogs.at(-1).title, /^Replace evidence-1a2b3c4d-draft\.md and evidence-1a2b3c4d-draft\.json\?$/);
+  assert.equal(readFileSync(join(root, 'evidence-1a2b3c4d-draft.md'), 'utf8'), markdown);
+});
+
+test('a stage approved in the Workflow tab, with failing checks, or by a teammate on the team board records the person and VS Code', { timeout: 60_000 }, async t => {
+  const workflow = { id: 'wf-1', brief: 'Add a file', version: 2, time: 1, approved: [], draft: 'REQ-1: NEW.md exists' };
+  const { chat, press, repo, view } = squadWithRun(t, ({ labels }) => labels[0], {}, { workflow });
+  // git names the person in the first folder of the workspace: here the repository, whose user.name is Test.
+  chat.host.folder = () => repo;
+  const approve = async (step, output, action = 'approve') => assert.equal((await press({ type: 'workspace', action, id: 'wf-1', step, output })).error, undefined);
+  await approve(0, 'REQ-1: NEW.md exists');
+  // A teammate's request to approve Design, accepted on this computer.
+  await chat.submitStageDraft('wf-1', 1, 'Design text');
+  await view.applyTeamAction({ kind: 'approveStage', workflowId: 'wf-1', step: 1, draftHash: 'h', by: { id: 'linh', name: 'Linh' } });
+  // Plan and Build made outside Squad, then Verify with no check run, approved with the dialog's yes.
+  await approve(2, 'Planned outside Squad');
+  await approve(3, 'Built outside Squad');
+  await approve(4, 'Checked by hand', 'override');
+  assert.deepEqual(chat.snapshot().workflow.log.map(record => [record.stage, record.by, record.person, record.from, record.override]), [
+    ['Requirements', 'human', 'Test', 'vscode', undefined],
+    ['Design', 'team: Linh', 'team: Linh', 'vscode', undefined],
+    ['Plan', 'human', 'Test', 'vscode', undefined],
+    ['Build', 'human', 'Test', 'vscode', undefined],
+    ['Verify', 'human', 'Test', 'vscode', true]
+  ]);
 });

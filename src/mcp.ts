@@ -434,7 +434,7 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
         checks.length ? `${failed} of ${checks.length} checks failed. Approve Verify anyway?` : 'No checks ran. Approve Verify anyway?',
         'The workflow records that this stage was approved with failing checks. Release can still ship the branch.', 'Approve with Failing Checks', signal, async () => {
           squad.customizations.requireTool('xdev_sdlc');
-          await squad.approveStage(workflowId, step, result, undefined, { override: true });
+          await squad.approveStage(workflowId, step, result, undefined, { override: true, from: 'mcp' });
           return { approved: true, ...status() };
         });
     }, ['workflowId', 'step']),
@@ -445,6 +445,13 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
         const { runs, workflow } = squad.snapshot();
         return { changes: changeFigures(runs, workflow), note: 'The baseline and the saving are kept on the operations web, on the page Giá trị.' };
       }),
+    workflowTool('workflow_evidence', 'Read the evidence file of the SDLC workflow, written from xDev AI’s records: each requirement with its tasks, commits, and check state; each gate (stage approval, plan approval, merge, push, deploy) with who said yes, when, and where; the checks; and what is not covered. Markdown by default, or the same content as JSON with format "json"; the Markdown ends with the SHA-256 of the JSON, which is also returned. Before Release it is a draft.', true, {
+      format: { type: 'string', enum: ['markdown', 'json'], description: 'markdown (default) for a person, json for a tool.' }
+    }, ({ format }) => {
+      if (format !== undefined && format !== 'markdown' && format !== 'json') throw new Error('Give format as markdown or json.');
+      const file = squad.evidenceFile();
+      return { format: format ?? 'markdown', evidence: format === 'json' ? file.json : file.markdown, sha256: file.sha256 };
+    }, []),
     workflowTool('workflow_request_approval', 'Ask a human to approve the saved draft in VS Code. Call only when expressly requested by the user. If declined or cancelled, do not retry.', false,
       stageArgs, async ({ workflowId, step }, signal) => {
         const { workflow, busy } = squad.snapshot();
@@ -458,7 +465,7 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
         if (viaClient()) {
           return defer('workflow_request_approval', { workflowId, step }, `Approve the xDev ${stage.name} stage?`, draft, approve, async confirmed => {
             squad.customizations.requireTool('xdev_sdlc');
-            await squad.approveStage(workflowId as string, step as number, draft, { draft, signal: confirmed });
+            await squad.approveStage(workflowId as string, step as number, draft, { draft, signal: confirmed }, { from: 'mcp' });
             return { approved: true, ...status() };
           });
         }
@@ -470,7 +477,7 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
           signal.throwIfAborted();
           if (choice !== approve) return { approved: false };
           squad.customizations.requireTool('xdev_sdlc');
-          await squad.approveStage(workflowId as string, step as number, draft, { draft, signal });
+          await squad.approveStage(workflowId as string, step as number, draft, { draft, signal }, { from: 'mcp' });
           return { approved: true, ...status() };
         } finally {
           waitingForApproval = false;
@@ -1146,7 +1153,8 @@ ${item.entry}`, item);
       approver: { type: 'string', enum: [...approvers] }
     }, async ({ planId, approver }) => {
       const known = new Set(squad.snapshot().runs.map(record => record.id));
-      const started = await squad.approve(planId, undefined, approver ?? squad.snapshot().approver);
+      // The run keeps that its plan was approved through MCP.
+      const started = await squad.approve(planId, undefined, approver ?? squad.snapshot().approver, undefined, { from: 'mcp' });
       const entries = await started.finished;
       const records = squad.snapshot().runs.filter(candidate => !known.has(candidate.id));
       if (!records.length) throw new Error(entries.at(-1)?.text ?? 'The run could not be prepared.');

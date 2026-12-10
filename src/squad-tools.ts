@@ -141,7 +141,9 @@ export function registerSquadTools(context: vscode.ExtensionContext, squad: Squa
         ).join('\n\n');
         const headless = plan.jobs.some(job => job.kind === 'claude');
         const approve = 'Approve plan';
-        const choice = autoApprove() ? approve : await vscode.window.showWarningMessage('Approve this xDev Squad plan?', {
+        // With automatic approval no person says yes, and the gate of the plan says so.
+        const auto = autoApprove();
+        const choice = auto ? approve : await vscode.window.showWarningMessage('Approve this xDev Squad plan?', {
           modal: true,
           detail: `Nothing runs yet. You start, edit, or skip each step in xDev Squad → Chat → Worker runs.${headless
             ? ' Claude Code steps work in a new git worktree; nothing is pushed.' : ''}\n\n${preview}`
@@ -150,7 +152,7 @@ export function registerSquadTools(context: vscode.ExtensionContext, squad: Squa
         if (choice !== approve) return 'The user declined the xDev Squad plan. The plan is still pending.';
         squad.customizations.requireTool('xdev_squad_plan');
         const started = Date.now();
-        const run = await squad.approve(plan.id, signal, vscode.workspace.getConfiguration('xdevAi.squad').get('approver') ?? 'human');
+        const run = await squad.approve(plan.id, signal, vscode.workspace.getConfiguration('xdevAi.squad').get('approver') ?? 'human', undefined, { from: 'vscode', ...(auto ? { auto } : {}) });
         const approved = await run.finished;
         // A parallel plan makes several runs; they start together, as many as may work now.
         const records = autoApprove() ? (squad.snapshot().runs ?? []).filter(candidate => candidate.status === 'active' && candidate.time >= started) : [];

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Role } from './squad';
 import type { IssueRef } from './sdlc-issues';
 
@@ -65,10 +66,18 @@ export interface StageRecord {
   stage: string;
   /** When the stage was approved. */
   time: number;
-  /** Who approved it: 'human', 'auto' for a stage completed by Squad, or an MCP client. */
+  /** Who approved it: 'human', 'auto' for a stage completed by Squad, or `team: <name>` for a teammate's yes. */
   by?: string;
   /** The stage was approved although a check failed. */
   override?: boolean;
+  /**
+   * The person who said yes, as for a gate of a run: the teammate's `team: <name>`, else `git config user.name` of
+   * the workspace's first folder when the stage was approved. Absent when git gave no name, for a stage that Squad
+   * completed, and for a stage approved before stages kept it.
+   */
+  person?: string;
+  /** Where the yes was given. Absent for a stage that Squad completed and for one approved before stages kept it. */
+  from?: GateFrom;
 }
 
 export interface Workflow {
@@ -176,6 +185,29 @@ export function insertChangelog(existing: string, entry: string): string {
   return [...lines.slice(0, first), block, '', ...lines.slice(first)].join('\n');
 }
 
+/** Where the yes to a gate was given: VS Code at this computer, an MCP client, or the operations web. */
+export type GateFrom = 'vscode' | 'mcp' | 'web';
+
+/** One yes on a run: its plan was approved, or one of its repositories was merged, pushed, or deployed. */
+export interface RunGate {
+  kind: 'plan' | 'merge' | 'push' | 'deploy';
+  /** The repository as the run names it. Absent for the plan, which is approved for the whole run. */
+  repo?: string;
+  time: number;
+  /**
+   * The person who said yes: the name the caller gave, else `git config user.name` of the repository when the gate
+   * was recorded. Absent when git has no name, and for a plan that the setting approved.
+   */
+  by?: string;
+  from: GateFrom;
+  /** The name of the MCP client, when the server knows it. */
+  client?: string;
+  /** The plan was approved by xdevAi.squad.planApproval: no person said yes. */
+  auto?: boolean;
+  /** The gate went ahead on a run that was not checked, or whose checks failed. */
+  override?: { state: 'unchecked' | 'failed'; reasons: string[] };
+}
+
 export interface TraceRun {
   id: string;
   title: string;
@@ -183,6 +215,15 @@ export interface TraceRun {
   steps: { role: string; brief: string; status: string; summary?: string }[];
   branches: { repo: string; branch: string; commit?: string; pushed?: string; mergeRequest?: string }[];
   costUsd: number;
+  /** For the evidence file: how many times the steps of the run ran. */
+  attempts?: number;
+  /**
+   * For the evidence file: the gates of the run. One without `from` was read from a time that a run from before
+   * gates keeps: who said yes, and where, were not recorded.
+   */
+  gates?: (Omit<RunGate, 'from'> & { from?: GateFrom })[];
+  /** For the evidence file: the check state of the run. Absent while it is active, and for a run without a worktree. */
+  check?: { state: 'unchecked' | 'passed' | 'failed' | 'overridden'; reasons: string[] };
 }
 
 /** Markdown report of a workflow: stages, requirement traceability, runs, checks, and release commits. */
@@ -238,6 +279,236 @@ export function workflowReport(workflow: Workflow, runs: readonly TraceRun[], no
   for (const [index, result] of workflow.approved.entries()) {
     lines.push('', `## ${stages[index]?.name ?? `Stage ${index + 1}`} result`, '', result);
   }
+  return `${lines.join('\n')}\n`;
+}
+
+/** A short name for a workflow: the title of its issue or its spec, else the first line of its brief. */
+export function workflowTitle(workflow: Pick<Workflow, 'brief' | 'issue' | 'spec'>): string {
+  const line = (workflow.issue?.title ?? workflow.spec?.title ?? workflow.brief.trim().split('\n', 1)[0]).replace(/\s+/g, ' ').trim();
+  return (line.length > 80 ? `${line.slice(0, 79)}…` : line) || 'Workflow';
+}
+
+/** One row of the Gates part of the evidence file: a stage approval, or a gate of a run. */
+export interface EvidenceGate {
+  what: 'stage' | RunGate['kind'];
+  stage?: string;
+  /** The id and the title of the run, for a gate of a run. */
+  run?: string;
+  runTitle?: string;
+  repo?: string;
+  at: string;
+  by?: string;
+  from?: GateFrom;
+  client?: string;
+  auto?: true;
+  /** The gate went ahead although checks failed, or on a run that was not checked. */
+  note?: 'with failing checks' | 'not checked';
+  reasons?: string[];
+  /** Why no person is recorded for the gate. Such a gate is listed under what is not covered. */
+  noPerson?: string;
+}
+
+/** The evidence file as data: what the JSON form holds, and what the Markdown form is written from. */
+export interface Evidence {
+  v: 1;
+  /** False for a draft: the Release stage is not approved. */
+  released: boolean;
+  workflow: {
+    id: string; title: string; startedAt?: string; releasedAt?: string;
+    issue?: { repo: string; number: number; url: string; title: string }; spec?: { path: string; title: string };
+  };
+  releaseCommits: { repo: string; commit?: string; error?: string }[];
+  costUsd: number;
+  /** How many times the steps of the runs ran. */
+  tries: number;
+  requirements: {
+    id: string; text: string; state: 'done' | 'in progress' | 'not covered';
+    tasks: { run: string; role: string; status: string }[];
+    /** The runs that hold those tasks, with their branches, commits, and check state. */
+    runs: { id: string; title: string; status: string; branches: { repo: string; branch: string; commit?: string }[]; check?: TraceRun['check'] }[];
+  }[];
+  /** In order of time. */
+  gates: EvidenceGate[];
+  checks: { repo: string; command: string; ok: boolean; code: number | null; ms: number; output?: string }[];
+  notCovered: {
+    /** Requirements without a finished task. */
+    requirements: string[];
+    /** Runs that are still active, not checked, failed their checks, or went ahead without them. */
+    runs: { id: string; title: string; state: string; reasons: string[] }[];
+    /** Gates without a recorded person. */
+    gates: { what: EvidenceGate['what']; stage?: string; run?: string; repo?: string; at: string; why: string }[];
+  };
+}
+
+export interface EvidenceFile {
+  /** For a person. It ends with the SHA-256 of `json`. */
+  markdown: string;
+  /** For a tool: the same content. */
+  json: string;
+  /** The SHA-256 of `json` as UTF-8, in hex. */
+  sha256: string;
+}
+
+const noStagePerson = 'The stage records that a person approved it, not who or where.';
+const noOldGate = 'The run is from before gates were recorded: who said yes, and where, are not known.';
+const noAutoPerson = 'The plan was approved by the setting xdevAi.squad.planApproval, not by a person.';
+const noGitName = 'No person is recorded: git gave no user.name for the repository.';
+
+/**
+ * The evidence file of a workflow, for a person outside the team: every requirement with the tasks, commits, and
+ * checks that cover it, and every gate with who said yes, when, and where. It is put together from the records
+ * alone, and the same records give the same file, so it holds no time of its own. What the records do not cover
+ * is always said, at the end.
+ */
+export function evidenceFile(workflow: Workflow, runs: readonly TraceRun[]): EvidenceFile {
+  const stages = stagesOf(workflow);
+  const released = workflow.approved.length >= stages.length;
+  const releasedAt = released ? workflow.log?.[stages.length - 1]?.time : undefined;
+  const time = (value: number) => new Date(value).toISOString();
+
+  const requirements: Evidence['requirements'] = (workflow.requirements ?? []).map(requirement => {
+    const covers = (step: TraceRun['steps'][number]) => mentionedRequirements(`${step.brief}\n${step.summary ?? ''}`, [requirement]).length > 0;
+    const holding = runs.filter(run => run.steps.some(covers));
+    const tasks = holding.flatMap(run => run.steps.filter(covers).map(step => ({ run: run.id, role: step.role, status: step.status })));
+    return {
+      id: requirement.id, text: requirement.text,
+      state: !tasks.length ? 'not covered' : tasks.every(task => task.status === 'done') ? 'done' : 'in progress',
+      tasks,
+      runs: holding.map(run => ({
+        id: run.id, title: run.title, status: run.status,
+        branches: run.branches.map(({ repo, branch, commit }) => ({ repo, branch, ...(commit ? { commit } : {}) })),
+        ...(run.check ? { check: run.check } : {})
+      }))
+    };
+  });
+
+  const timed: { time: number; gate: EvidenceGate }[] = [];
+  (workflow.log ?? []).forEach((record, index) => {
+    if (!record) return;
+    const stage = stages[index]?.name ?? record.stage;
+    const note = record.override ? { note: 'with failing checks' as const } : {};
+    if (record.from && record.by !== 'auto') {
+      // Approved since stages keep who and where, as the gates of a run do.
+      timed.push({ time: record.time, gate: {
+        what: 'stage', stage, at: time(record.time), ...(record.person ? { by: record.person } : {}), from: record.from, ...note,
+        ...(record.person ? {} : { noPerson: noGitName })
+      } });
+      return;
+    }
+    // 'auto' is a stage that Squad completed from the runs; a name such as "team: Linh" is a person.
+    const person = record.by !== undefined && record.by !== 'human';
+    timed.push({ time: record.time, gate: {
+      what: 'stage', stage, at: time(record.time), ...(record.by ? { by: record.by } : {}),
+      ...note, ...(person ? {} : { noPerson: noStagePerson })
+    } });
+  });
+  for (const run of runs) {
+    for (const gate of run.gates ?? []) {
+      const noPerson = !gate.from ? noOldGate : gate.auto ? noAutoPerson : gate.by ? undefined : noGitName;
+      timed.push({ time: gate.time, gate: {
+        what: gate.kind, run: run.id, runTitle: run.title, ...(gate.repo ? { repo: gate.repo } : {}), at: time(gate.time),
+        ...(gate.by ? { by: gate.by } : {}), ...(gate.from ? { from: gate.from } : {}), ...(gate.client ? { client: gate.client } : {}),
+        ...(gate.auto ? { auto: true } : {}),
+        ...(gate.override ? { note: gate.override.state === 'failed' ? 'with failing checks' : 'not checked', reasons: gate.override.reasons } : {}),
+        ...(noPerson ? { noPerson } : {})
+      } });
+    }
+  }
+  // Gates of the same millisecond keep the order they were read in (the stages, then the runs), except that a stage
+  // Squad completed goes last: approving a plan completes the Plan stage, not the other way round.
+  const rank = (gate: EvidenceGate) => gate.what === 'stage' && !gate.from && gate.by === 'auto' ? 1 : 0;
+  const gates = timed.map((item, index) => ({ ...item, index }))
+    .sort((a, b) => a.time - b.time || rank(a.gate) - rank(b.gate) || a.index - b.index).map(item => item.gate);
+
+  const data: Evidence = {
+    v: 1,
+    released,
+    workflow: {
+      id: workflow.id, title: workflowTitle(workflow),
+      ...(workflow.time ? { startedAt: time(workflow.time) } : {}), ...(releasedAt ? { releasedAt: time(releasedAt) } : {}),
+      ...(workflow.issue ? { issue: { repo: workflow.issue.repo, number: workflow.issue.number, url: workflow.issue.url, title: workflow.issue.title } } : {}),
+      ...(workflow.spec ? { spec: { path: workflow.spec.path, title: workflow.spec.title } } : {})
+    },
+    releaseCommits: (workflow.released ?? []).map(({ repo, commit, error }) => ({ repo, ...(commit ? { commit } : {}), ...(error ? { error } : {}) })),
+    costUsd: Number(runs.reduce((sum, run) => sum + run.costUsd, 0).toFixed(4)),
+    tries: runs.reduce((sum, run) => sum + (run.attempts ?? 0), 0),
+    requirements,
+    gates,
+    checks: (workflow.checks ?? []).map(({ repo, command, ok, code, ms, output }) => ({ repo, command, ok, code, ms, ...(ok ? {} : { output: output.slice(-1_500) }) })),
+    notCovered: {
+      requirements: requirements.filter(item => !item.tasks.some(task => task.status === 'done')).map(item => item.id),
+      runs: runs.flatMap((run): Evidence['notCovered']['runs'] => run.status === 'active' ? [{ id: run.id, title: run.title, state: 'active', reasons: [] }]
+        : run.check && run.check.state !== 'passed' ? [{ id: run.id, title: run.title, state: run.check.state, reasons: run.check.reasons }] : []),
+      gates: gates.flatMap(gate => gate.noPerson ? [{
+        what: gate.what, ...(gate.stage ? { stage: gate.stage } : {}), ...(gate.run ? { run: gate.run } : {}), ...(gate.repo ? { repo: gate.repo } : {}),
+        at: gate.at, why: gate.noPerson
+      }] : [])
+    }
+  };
+  const json = `${JSON.stringify(data, null, 2)}\n`;
+  const sha256 = createHash('sha256').update(json, 'utf8').digest('hex');
+  return { markdown: evidenceMarkdown(data, workflow, sha256), json, sha256 };
+}
+
+const checkWords: Record<string, string> = {
+  passed: 'checked', unchecked: 'not checked', failed: 'checks failed', overridden: 'went ahead without passing checks', active: 'still active'
+};
+
+/** The Markdown form of the evidence file. The Checks part is the one the SDLC report has. */
+function evidenceMarkdown(data: Evidence, workflow: Workflow, sha256: string): string {
+  const inRepo = (repo: string | undefined) => repo && repo !== '.' ? ` (${cell(repo)})` : '';
+  /** A stage that Squad completed from the runs. A stage approved since stages keep where has `from`, and its `by` is a person. */
+  const automatic = (gate: EvidenceGate) => gate.what === 'stage' && !gate.from && gate.by === 'auto';
+  const what = (gate: EvidenceGate) => gate.what === 'stage' ? `Stage ${cell(gate.stage ?? '')} ${automatic(gate) ? 'completed' : 'approved'}`
+    : `${{ plan: 'Plan approved', merge: 'Merge', push: 'Push', deploy: 'Deploy' }[gate.what]} · ${cell(gate.runTitle ?? '')}${inRepo(gate.repo)}`;
+  const who = (gate: EvidenceGate) => automatic(gate) ? 'Squad (automatic)'
+    : gate.what === 'stage' && !gate.from ? gate.noPerson ? 'a person, name not recorded' : cell(gate.by ?? '')
+      : !gate.from ? 'not recorded' : gate.auto ? 'automatic (setting)' : gate.by ? cell(gate.by) : 'no name in git';
+  const where = (gate: EvidenceGate) => gate.from === 'vscode' ? 'VS Code' : gate.from === 'web' ? 'Operations web'
+    : gate.from === 'mcp' ? `MCP${gate.client ? ` (${cell(gate.client)})` : ''}` : automatic(gate) ? '—' : 'not recorded';
+  const lines: string[] = [
+    `# Evidence file${data.released ? '' : ' · Draft: not released'}`,
+    '',
+    `Workflow ${data.workflow.id}`,
+    '',
+    '## Summary',
+    '',
+    `- Title: ${oneLine(data.workflow.title)}`,
+    ...(data.workflow.issue ? [`- Issue: [${data.workflow.issue.repo}#${data.workflow.issue.number}](${data.workflow.issue.url}) · ${oneLine(data.workflow.issue.title)}`] : []),
+    ...(data.workflow.spec ? [`- Spec: ${data.workflow.spec.path} · ${oneLine(data.workflow.spec.title)}`] : []),
+    `- Started: ${data.workflow.startedAt ?? 'not recorded'}`,
+    `- Released: ${data.workflow.releasedAt ?? (data.released ? 'not recorded' : 'not released')}`,
+    `- Release commits: ${data.releaseCommits.map(item => `${item.repo}: ${item.commit ? item.commit.slice(0, 10) : `not committed (${oneLine(item.error ?? 'unknown')})`}`).join('; ') || 'none'}`,
+    `- Cost: $${data.costUsd.toFixed(2)} · Tries: ${data.tries}`,
+    '',
+    '## Requirements',
+    ''
+  ];
+  if (data.requirements.length) {
+    lines.push('| Requirement | Tasks | State | Branches and commits | Checks |', '| --- | --- | --- | --- | --- |');
+    for (const requirement of data.requirements) {
+      const several = requirement.runs.length > 1;
+      const branches = requirement.runs.flatMap(run => run.branches.map(branch =>
+        `\`${branch.branch}\`${branch.repo !== '.' ? ` in ${cell(branch.repo)}` : ''} · ${branch.commit ? `commit ${branch.commit.slice(0, 10)}` : 'no commit'}`));
+      const checks = requirement.runs.map(run => `${several ? `${cell(run.title)}: ` : ''}${checkWords[run.status === 'active' ? 'active' : run.check?.state ?? ''] ?? 'no worktree to check'}`);
+      lines.push(`| ${requirement.id}: ${cell(requirement.text)} | ${requirement.tasks.map(task => `${task.role} (${task.status})`).join(', ') || '—'} | ${{ done: 'Done', 'in progress': 'In progress', 'not covered': 'Not covered' }[requirement.state]} | ${branches.join('; ') || '—'} | ${checks.join('; ') || '—'} |`);
+    }
+  } else lines.push('The workflow has no requirements.');
+  lines.push('', '## Gates', '');
+  if (data.gates.length) {
+    lines.push('| When | What | Who | Where | Checks |', '| --- | --- | --- | --- | --- |');
+    for (const gate of data.gates) lines.push(`| ${gate.at} | ${what(gate)} | ${who(gate)} | ${where(gate)} | ${gate.note ?? ''} |`);
+  } else lines.push('No gate is recorded yet.');
+  lines.push('', '## Checks', '', verifyReport(workflow.checks ?? []), '', '## What is not covered', '');
+  // Stages approved before stages kept who and where are named on one line; every other gate without a person on its own.
+  const stagesWithoutPerson = data.notCovered.gates.filter(gate => gate.what === 'stage' && gate.why === noStagePerson).map(gate => gate.stage);
+  const open = [
+    ...data.notCovered.requirements.map(id => `- ${id} has no finished task.`),
+    ...data.notCovered.runs.map(run => `- Run “${oneLine(run.title)}”: ${checkWords[run.state] ?? run.state}.${run.reasons.length ? ` ${run.reasons.map(oneLine).join(' ')}` : ''}`),
+    ...(stagesWithoutPerson.length ? [`- Stage approvals record that a person approved, not who or where: ${stagesWithoutPerson.join(', ')}.`] : []),
+    ...data.gates.filter(gate => gate.noPerson && gate.noPerson !== noStagePerson).map(gate => `- ${what(gate)} (${gate.at}): ${gate.noPerson}`)
+  ];
+  lines.push(...(open.length ? open : ['Nothing.']), '', `SHA-256 of the JSON form: \`${sha256}\``);
   return `${lines.join('\n')}\n`;
 }
 

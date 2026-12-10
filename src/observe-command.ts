@@ -226,11 +226,17 @@ export function registerObserve(
     const snapshot = squad.snapshot();
     const [view, entries, where] = await Promise.all([overview(), audit.read(100), project()]);
     let report: string | undefined;
+    let evidence: string | undefined;
     if (flag('documents') && snapshot.workflow) {
       try {
         report = squad.workflowReport();
       } catch {
         // No report yet: the stage results are sent without it.
+      }
+      try {
+        evidence = squad.evidenceFile().markdown;
+      } catch {
+        // No evidence file yet: the other documents are sent without it.
       }
     }
     return observePayload({
@@ -238,7 +244,7 @@ export function registerObserve(
       runs: snapshot.runs, currentStep: run => squad.currentStep(run), workflow: snapshot.workflow, planTasks: snapshot.plan?.jobs.length ?? 0,
       roleModels: roleSetting('workerModels'), roleEfforts: roleSetting('workerEfforts'), audit: entries,
       live: flag('activity') ? await live(snapshot.busyRuns) : undefined,
-      documents: flag('documents') ? observeDocuments(snapshot.workflow, report) : undefined
+      documents: flag('documents') ? observeDocuments(snapshot.workflow, report, evidence) : undefined
     });
   }
 
@@ -545,7 +551,7 @@ export function registerObserve(
 
     const extras = [
       { key: 'activity' as const, label: 'Live log of working steps', detail: 'The files a worker reads and edits, its searches, and the commands it runs.' },
-      { key: 'documents' as const, label: 'Stage documents', detail: 'The approved result of each workflow stage and the SDLC report.' },
+      { key: 'documents' as const, label: 'Stage documents', detail: 'The approved result of each workflow stage, the SDLC report, and the evidence file.' },
       { key: 'library' as const, label: 'Team library', detail: 'Skills, Squad memory, and shared artifacts go up, and teammates’ come down to this machine.' }
     ];
     const picked = await vscode.window.showQuickPick(extras.map(item => ({ ...item, picked: turnedOn(item.key) })), {

@@ -97,7 +97,7 @@ Each project is agreed to by itself. Settings in `.vscode/settings.json` alone s
 | `xdevAi.observe.url` | | Address of the site. |
 | `xdevAi.observe.intervalSeconds` | `60` | Seconds between sends while nothing in the runs changes (quotas and audit). An unchanged picture is sent every five minutes. |
 | `xdevAi.observe.activity` | `false` | Also send the live log of working steps, every two seconds while a step works. |
-| `xdevAi.observe.documents` | `false` | Also send the approved result of each workflow stage and the SDLC report. |
+| `xdevAi.observe.documents` | `false` | Also send the approved result of each workflow stage, the SDLC report, and the evidence file. |
 | `xdevAi.observe.library` | `false` | Keep skills, Squad memory and shared artifacts in step with the site. |
 
 MCP clients can read these settings but not change them. Over MCP: `xdev_observe_status`, `xdev_observe_push`, `xdev_observe_sync_library`.
@@ -129,7 +129,7 @@ Always, for a connected project:
 Only when the member turned it on:
 
 - **Live log:** one line per tool call of a working step: the file it read or edited, the search, the command. No file contents. Common secret shapes in a command (tokens, `password=…`, credentials in a URL) are hidden before the line leaves the machine. That is a net for the usual shapes, not a guarantee.
-- **Stage documents:** the approved result of each SDLC stage and the report.
+- **Stage documents:** the approved result of each SDLC stage, the report, and the evidence file (`Evidence`), which names the person git has for each gate of a run.
 - **Library:** skills, Squad memory notes and shared artifacts.
 
 Never: API keys, sign-in data, source code, diffs, prompts, or chat text.

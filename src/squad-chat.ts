@@ -10,6 +10,7 @@ import { isRole, roles, SquadStore, type Role } from './squad';
 import { SquadCustomizations, type Skill } from './squad-customizations';
 import { taskSkillRule, taskSkills } from './default-skills';
 import type { SquadArtifacts } from './squad-artifacts';
+import { redactSecrets } from './observe';
 import { deliveryCheck, overrideActions, repoName, runCheckState, shownCheck, type RunCheck } from './run-check';
 import { SquadMemory } from './squad-memory';
 import { limited, maskValues, outputTail, readService, waitReady, type ServiceRead } from './squad-services';
@@ -27,8 +28,8 @@ import { terminalProfileId, terminalProviders, type TerminalProfile, type Termin
 import { closingReference, issueBrief, requirementsDraft, type Issue, type IssueRef } from './sdlc-issues';
 import { parseSpec, specBrief, specPathOf, specRequirementsDraft, type SpecSource } from './spec-kit';
 import {
-  parseRequirements, releaseComment, stagesOf, verifyReport, workflowBriefLimit, workflowOutputLimit, workflowReport, workflowStage, workflowText,
-  type StageKind, type TraceRun, type VerifyCheck, type Workflow, type WorkflowStage
+  evidenceFile, parseRequirements, releaseComment, stagesOf, verifyReport, workflowBriefLimit, workflowOutputLimit, workflowReport, workflowStage, workflowText, workflowTitle,
+  type EvidenceFile, type GateFrom, type RunGate, type StageKind, type StageRecord, type TraceRun, type VerifyCheck, type Workflow, type WorkflowStage
 } from './workflow';
 
 const storageKey = 'squadChat.v1';
@@ -248,6 +249,11 @@ export interface RunRecord {
    * `action` is the newest yes and `actions` every action confirmed for this work; one saved before the list was kept has only `action`.
    */
   override?: { time: number; action: 'merge' | 'push'; actions?: ('merge' | 'push')[]; state: 'unchecked' | 'failed'; reasons: string[] };
+  /**
+   * Every yes on the run, oldest first: the approval of its plan, and each merge, push, and deploy, with who said it
+   * and where. The evidence file is written from these. A run from before they were kept has none.
+   */
+  gates?: RunGate[];
   /** When the files last changed outside a step: a file was discarded. A verify from before is old. The release notes xDev AI writes itself do not count. */
   touched?: number;
   /**
@@ -255,6 +261,41 @@ export interface RunRecord {
    * `stopped` is still running: Finish and Remove run its stop command, also after a window reload.
    */
   services?: RunService[];
+}
+
+/**
+ * Where a yes to a gate comes from, as its caller knows it. Without `by`, the person is the one git names in the
+ * repository. `auto` is a plan that the setting approved, with no person.
+ */
+export interface GateOrigin {
+  from: GateFrom;
+  client?: string;
+  by?: string;
+  auto?: boolean;
+}
+
+/** A yes that nothing else is said about was given in VS Code, at this computer. */
+const inVsCode: GateOrigin = { from: 'vscode' };
+/** The most gates a run keeps; the oldest go first. */
+const gateLimit = 50;
+/** How long a gate or a stage approval waits for git to name the person. After that it names no one and goes on. */
+const gitNameMs = 3_000;
+
+/** The name git gives within gitNameMs; nothing when git fails or is slower, so that git never holds an approval. */
+function gitAnswer(read: () => Promise<string | undefined>): Promise<string | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), gitNameMs); });
+  return Promise.race([Promise.resolve().then(read).catch(() => undefined), late]).finally(() => clearTimeout(timer));
+}
+
+/** Adds a gate to a run. A merge, push, or deploy of a run that is not checked keeps the state and the reasons, as `override` does. */
+function addGate(saved: RunRecord, kind: RunGate['kind'], who: Pick<RunGate, 'by' | 'from' | 'client' | 'auto'>, repo?: string): void {
+  // What the run is without the person's earlier yes: that yes is why the gate went ahead, not a check.
+  const check = kind === 'plan' ? undefined : runCheckState({ ...saved, override: undefined });
+  saved.gates = [...(saved.gates ?? []), {
+    kind, ...(repo ? { repo } : {}), time: Date.now(), ...who,
+    ...(check?.state === 'unchecked' || check?.state === 'failed' ? { override: { state: check.state, reasons: check.reasons } } : {})
+  }].slice(-gateLimit);
 }
 
 export interface RunService {
@@ -513,6 +554,10 @@ export interface WorkerHost {
   readSpec?(path: string): Promise<SpecSource>;
   /** How the workflow writes back to its issue; both on unless the user turns them off. */
   issueSettings?(): { comments: boolean; closeOnMerge: boolean };
+  /** The name git has for the person in a repository's folder (`git config user.name`); undefined when it has none. */
+  gitUser?(folder: string): Promise<string | undefined>;
+  /** Writes one entry to the audit log for something xDev AI did by itself, such as keeping the evidence file. */
+  audit?(action: string, ok: boolean, details: Record<string, unknown>, error?: unknown): void;
 }
 
 /**
@@ -1296,7 +1341,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     if (!plan || this.stops !== stops) return entries;
     try {
       const begun = Date.now();
-      const approved = await this.approve(plan.id, undefined, options.approver);
+      const approved = await this.approve(plan.id, undefined, options.approver, undefined, { from: 'vscode', auto: true });
       const prepared = await approved.finished;
       const records = (this.read().runs ?? []).filter(candidate => candidate.status === 'active' && candidate.request === plan.prompt && candidate.time >= begun);
       if (!records.length || this.stops !== stops) return [...entries, ...prepared];
@@ -1526,8 +1571,9 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
    * Approving a plan only prepares a run: its steps and, for Claude Code steps, one git worktree per
    * repository the steps work in. No agent starts until the user runs a step.
    * `repoInput` is one repository for every Claude Code step, or one entry per step (empty keeps the plan's).
+   * `origin` is where the yes was given; each run keeps it as the gate of its plan.
    */
-  async approve(id: unknown, signal?: AbortSignal, approverInput: unknown = 'human', repoInput?: unknown): Promise<StartedRun> {
+  async approve(id: unknown, signal?: AbortSignal, approverInput: unknown = 'human', repoInput?: unknown, origin: GateOrigin = inVsCode): Promise<StartedRun> {
     this.requireChatIdle();
     const plan = this.requirePlan(id);
     const approver = approvers.find(candidate => candidate === approverInput);
@@ -1624,6 +1670,9 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       }
       const runId = records[0].id;
       const trees = records[0].trees ?? [];
+      // The person is the one git names where the run works; a run without a worktree is asked in the workspace folder.
+      const names = new Map<string, Promise<string | undefined>>();
+      for (const record of records) addGate(record, 'plan', await this.gateBy(origin, record.trees?.[0]?.repo ?? folder, names));
       await this.write(state => {
         state.runs = [...records, ...(state.runs ?? [])].slice(0, runLimit);
         linkRuns(state, records.map(record => record.id));
@@ -2862,12 +2911,46 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     });
   }
 
+  /**
+   * Who said yes to a gate, and where, read before the run is written. The person is the one the caller names, else
+   * the one git names in the repository's folder now. `names` keeps git's answer for each folder during one approval,
+   * so an approval asks git once per folder.
+   */
+  private async gateBy(
+    origin: GateOrigin, folder: string | undefined, names?: Map<string, Promise<string | undefined>>
+  ): Promise<Pick<RunGate, 'by' | 'from' | 'client' | 'auto'>> {
+    const host = this.host;
+    const asked = origin.auto || origin.by || !folder || !host?.gitUser ? undefined
+      : names?.get(folder) ?? gitAnswer(() => host.gitUser!(folder));
+    if (asked && folder) names?.set(folder, asked);
+    const read = await asked;
+    const by = origin.auto ? '' : (origin.by ?? read ?? '').replace(/\s+/g, ' ').trim().slice(0, 100);
+    return { from: origin.from, ...(origin.client ? { client: origin.client.slice(0, 100) } : {}), ...(origin.auto ? { auto: true } : {}), ...(by ? { by } : {}) };
+  }
+
+  /**
+   * Who approved a stage, and where, read as for a gate of a run, with the workspace's first folder as the
+   * repository. A teammate's yes names the teammate (`team: <name>`), as `by` does.
+   */
+  private async stageBy(by: string | undefined, from: GateFrom): Promise<Pick<StageRecord, 'person' | 'from'>> {
+    const named = by && by !== 'human' && by !== 'auto' ? by : undefined;
+    const who = await this.gateBy({ from, ...(named ? { by: named } : {}) }, this.host?.folder());
+    return { ...(who.by ? { person: who.by } : {}), from: who.from };
+  }
+
+  /** The folder of a run's repository, where git is asked who the person is. */
+  private repoFolder(id: string, repo: string): string | undefined {
+    return this.run(id)?.trees?.find(candidate => candidate.target === repo)?.repo;
+  }
+
   /** Records a push of one repository's branch, with the merge request link the remote returned. */
-  async recordPush(id: string, repo: string, result: PushResult): Promise<void> {
+  async recordPush(id: string, repo: string, result: PushResult, origin: GateOrigin = inVsCode): Promise<void> {
+    const who = await this.gateBy(origin, this.repoFolder(id, repo));
     await this.updateRun(id, (saved, state) => {
       const tree = saved.trees?.find(candidate => candidate.target === repo);
       if (!tree) throw new Error('This run has no such repository.');
       tree.pushed = { ...result, time: Date.now() };
+      addGate(saved, 'push', who, repo);
       state.entries.push({
         author: 'Squad', run: id,
         text: `Pushed ${tree.branch}${(saved.trees?.length ?? 0) > 1 ? ` (${repoName(repo)})` : ''} to ${result.remote}${result.mergeRequest ? `, merge request into ${result.target}` : ''}${result.url ? `: ${result.url}` : '.'}`
@@ -2881,11 +2964,13 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     }
   }
 
-  recordDeploy(id: string, repo: string, deploy: { from: string; to?: string; url?: string }): Promise<void> {
+  async recordDeploy(id: string, repo: string, deploy: { from: string; to?: string; url?: string }, origin: GateOrigin = inVsCode): Promise<void> {
+    const who = await this.gateBy(origin, this.repoFolder(id, repo));
     return this.updateRun(id, (saved, state) => {
       const tree = saved.trees?.find(candidate => candidate.target === repo);
       if (!tree) throw new Error('This run has no such repository.');
       tree.deploy = { ...deploy, time: Date.now(), health: tree.deploy?.health };
+      addGate(saved, 'deploy', who, repo);
       state.entries.push({
         author: 'Squad', run: id,
         text: deploy.to
@@ -2903,11 +2988,13 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     });
   }
 
-  recordMerge(id: string, repo: string, into: string): Promise<void> {
+  async recordMerge(id: string, repo: string, into: string, origin: GateOrigin = inVsCode): Promise<void> {
+    const who = await this.gateBy(origin, this.repoFolder(id, repo));
     return this.updateRun(id, (saved, state) => {
       const tree = saved.trees?.find(candidate => candidate.target === repo);
       if (!tree) return;
       tree.merged = Date.now();
+      addGate(saved, 'merge', who, repo);
       state.entries.push({ author: 'Squad', run: id, text: `Merged ${tree.branch}${(saved.trees?.length ?? 0) > 1 ? ` (${repoName(repo)})` : ''} into ${into} locally.` });
     });
   }
@@ -3087,10 +3174,11 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
    * Approves the current stage. Plan and Build stages normally complete by themselves from Squad; approving
    * them by hand records a result made outside Squad. Verify needs every check to pass, or `override`.
    * Release writes the entry to CHANGELOG.md in every worktree of the workflow's runs and commits it.
+   * The stage keeps who said yes and where (`from`, VS Code unless the caller says otherwise), as a gate of a run does.
    */
   async approveStage(
     id: unknown, step: unknown, input: unknown, approval?: { draft: string; signal: AbortSignal },
-    options: { override?: boolean; by?: string } = {}
+    options: { override?: boolean; by?: string; from?: GateFrom } = {}
   ): Promise<void> {
     this.requireIdle();
     const output = workflowText(input, workflowOutputLimit, 'a stage result');
@@ -3108,6 +3196,7 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
       const failed = checks.filter(check => !check.ok).length;
       if (failed) throw new Error(`${failed} of ${checks.length} checks failed. Fix them and run the checks again, or approve with failing checks.`);
     }
+    const who = await this.stageBy(options.by, options.from ?? 'vscode');
     let released: Workflow['released'];
     const commits = new Map<string, { target: string; commit?: string; stat?: string; files?: number }[]>();
     if (current.stage.kind === 'release' && this.host?.writeChangelog) {
@@ -3144,7 +3233,7 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
       }
       if (released) workflow.released = released;
       const failing = stage.kind === 'verify' && (!workflow.checks?.length || workflow.checks.some(check => !check.ok));
-      completeStage(state, workflow, output, options.by ?? 'human', failing);
+      completeStage(state, workflow, output, options.by ?? 'human', failing, who);
       if (released?.length) {
         const done = released.filter(item => item.commit).length;
         if (done && workflow.issue && (this.host?.issueSettings?.().closeOnMerge ?? true)) {
@@ -3158,6 +3247,7 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
     if (current.stage.kind === 'release') {
       const workflow = this.read().workflow;
       if (workflow?.id === current.workflow.id) await this.commentOnIssue(workflow.id, 'release', releaseComment(workflow, this.traceRuns(workflow)));
+      await this.keepEvidence(current.workflow.id);
       for (const listener of this.released) {
         try {
           listener(current.workflow.id);
@@ -3410,6 +3500,42 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
     const workflow = this.read().workflow;
     if (!workflow || (id !== undefined && workflow.id !== id)) throw new Error('Start a workflow in xDev Squad → Workflow.');
     return workflowReport(workflow, this.traceRuns(workflow));
+  }
+
+  /**
+   * The evidence file of the current workflow, at any stage: Markdown for a person and JSON for a tool, written from
+   * the records of the workflow and its runs. Before Release is approved it is a draft and says so.
+   */
+  evidenceFile(id?: unknown): EvidenceFile {
+    const workflow = this.read().workflow;
+    if (!workflow || (id !== undefined && workflow.id !== id)) throw new Error('Start a workflow in xDev Squad → Workflow.');
+    return evidenceFile(workflow, this.linkedRuns(workflow).map(evidenceRun));
+  }
+
+  /**
+   * Keeps the evidence file of a workflow whose Release was just approved, as a shared artifact, and writes its hash
+   * to the audit log. The release is done by then, so a failure is said in the chat and not thrown. A window without
+   * a place for artifacts keeps none.
+   */
+  private async keepEvidence(workflowId: string): Promise<void> {
+    if (!this.artifacts) return;
+    let text: string;
+    try {
+      const workflow = this.read().workflow;
+      if (workflow?.id !== workflowId) return;
+      const file = this.evidenceFile(workflowId);
+      const released = workflow.log?.[stagesOf(workflow).length - 1]?.time ?? Date.now();
+      const artifact = await this.artifacts.save({
+        name: evidenceName(workflow, released), kind: 'markdown', content: file.markdown,
+        description: `Evidence file of the release: requirements, gates, and checks. SHA-256 of its JSON form: ${file.sha256}`
+      }, 'xDev AI');
+      this.host?.audit?.('evidence_written', true, { workflowId, artifact: artifact.name, sha256: file.sha256 });
+      text = `Evidence file saved as the shared artifact “${artifact.name}”.`;
+    } catch (error) {
+      this.host?.audit?.('evidence_written', false, { workflowId }, error);
+      text = `The evidence file was not saved: ${(error instanceof Error ? error.message : 'unknown error').slice(0, 300)} The release is not affected. Save the file with “xDev AI: Export Evidence File”.`;
+    }
+    await this.write(state => { state.entries.push({ author: 'Squad', text }); }).catch(() => undefined);
   }
 
   private linkedRuns(workflow: Workflow): RunRecord[] {
@@ -3810,15 +3936,15 @@ function linkPlan(state: Thread): void {
   state.entries.push({ author: 'Squad', text: 'This plan is for the SDLC workflow. Approving it completes the Plan stage and starts Build.' });
 }
 
-/** Records an approved stage result and moves the workflow to the next stage. */
-function completeStage(state: Thread, workflow: Workflow, output: string, by: string, override = false): void {
+/** Records an approved stage result and moves the workflow to the next stage. `who` is the person and the place of a yes. */
+function completeStage(state: Thread, workflow: Workflow, output: string, by: string, override = false, who: Pick<StageRecord, 'person' | 'from'> = {}): void {
   const stage = workflowStage(workflow);
   if (!stage) return;
   const index = workflow.approved.length;
   workflow.approved.push(output.slice(0, workflowOutputLimit));
   workflow.draft = undefined;
   const log = workflow.log ?? [];
-  log[index] = { stage: stage.name, time: Date.now(), ...(by ? { by } : {}), ...(override ? { override } : {}) };
+  log[index] = { stage: stage.name, time: Date.now(), ...(by ? { by } : {}), ...(override ? { override } : {}), ...who };
   workflow.log = log;
   state.entries.push({ author: 'Squad', text: `SDLC stage ${by === 'auto' ? 'completed' : 'approved'} · ${stage.name}${override ? ' (with failing checks)' : ''}` });
 }
@@ -3857,6 +3983,49 @@ function traceRun(record: RunRecord): TraceRun {
       ...(tree.pushed?.url ? { mergeRequest: tree.pushed.url } : {})
     }))
   };
+}
+
+/**
+ * The reasons of a check as the evidence file gives them. The file is shared and can be sent to the operations
+ * web, and a verify command can hold a secret in a shape the redaction does not know: failed commands are counted,
+ * as on the web, and the Checks part of the file names them as the SDLC report does.
+ */
+function evidenceReasons(state: string, reasons: readonly string[]): string[] {
+  return state === 'failed' ? [`${reasons.length} verify command${reasons.length === 1 ? '' : 's'} failed.`] : reasons.map(redactSecrets);
+}
+
+/**
+ * A run as the evidence file reads it: with its gates, its check state, and how often its steps ran. A time that
+ * the run keeps without a gate, as a run from before gates does, gives a gate without who and where.
+ */
+function evidenceRun(record: RunRecord): TraceRun {
+  const kept = record.gates ?? [];
+  const has = (kind: RunGate['kind'], repo?: string) => kept.some(gate => gate.kind === kind && gate.repo === repo);
+  const old: NonNullable<TraceRun['gates']> = [];
+  // A run that combines others was made by Combine, not from a plan.
+  if (!has('plan') && !record.combined) old.push({ kind: 'plan', time: record.time });
+  for (const tree of record.trees ?? []) {
+    if (tree.merged && !has('merge', tree.target)) old.push({ kind: 'merge', repo: tree.target, time: tree.merged });
+    if (tree.pushed && !has('push', tree.target)) old.push({ kind: 'push', repo: tree.target, time: tree.pushed.time });
+    // A health check alone leaves a deploy without the branch it came from: that is no gate.
+    if (tree.deploy?.from && !has('deploy', tree.target)) old.push({ kind: 'deploy', repo: tree.target, time: tree.deploy.time });
+  }
+  const check = shownCheck(record);
+  // The reasons of an overridden run are those of the state the person confirmed past.
+  const reasoned = check?.state === 'overridden' && record.override ? record.override.state : check?.state ?? '';
+  return {
+    ...traceRun(record),
+    attempts: record.steps.reduce((sum, step) => sum + (step.attempts ?? 0), 0),
+    gates: [...old, ...kept.map(gate => gate.override ? { ...gate, override: { state: gate.override.state, reasons: evidenceReasons(gate.override.state, gate.override.reasons) } } : gate)]
+      .sort((a, b) => a.time - b.time),
+    ...(check ? { check: { state: check.state, reasons: evidenceReasons(reasoned, check.reasons) } } : {})
+  };
+}
+
+/** The name of the artifact that keeps the evidence file of a release: at most 80 characters, with the day of the release. */
+function evidenceName(workflow: Workflow, released: number): string {
+  const title = workflowTitle(workflow);
+  return `Evidence · ${title.length > 50 ? `${title.slice(0, 49)}…` : title} · ${new Date(released).toISOString().slice(0, 10)}`;
 }
 
 /** A changelog entry built from the workflow's results, for a Release stage without an AI to draft it. */
