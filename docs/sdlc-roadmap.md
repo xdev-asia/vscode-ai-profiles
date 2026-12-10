@@ -70,6 +70,7 @@ What a team shows to the person who decides about it: what the work cost and wha
 - V2: an evidence file for each release: every requirement (`REQ-n`) with its spec, tasks, commits, and check results, and who approved each gate and when. It is put together from what xDev AI already keeps.
 - V3: a run on the operations web shows the address of its deployed result as a link and a QR code.
 - V4: approve on the operations web. A person who may decide for a run approves its plan, a stage, a merge, a push, or a deploy on the site; the machine of the run's owner does it and records it. Until now the site only shows. The spec says who may approve what, how a machine agrees to take approvals from the site, and what someone who took over the server could then do. Approved 2026-12-10.
+- V5: the operations web as an app on a phone: it installs to the home screen, tells its user by a push notification when something waits for them, and opens at that item, where the user approves it (V4). No app for a store. Approved 2026-12-10, for 2026-12-17.
 
 A request that is not on this page gets a line here, approved by the reviewer, before its spec.
 
