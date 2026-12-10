@@ -1,6 +1,6 @@
 # Approve on the operations web design (V4)
 
-Status: proposed on 2026-12-10, not approved. No code is written before the reviewer approves this spec and answers the open questions at its end.
+Status: approved by the reviewer on 2026-12-10, with the recommended answer to each open question at its end.
 
 Roadmap line V4. The decision already taken (reviewer, 2026-12-10): the site gets approvals for plans, stages, merges, pushes, and deploys, not for plans and stages only.
 
