@@ -374,11 +374,13 @@ When Implement or Tests starts, Squad reads these files from your checkout and s
 ```json
 "xdevAi.squad.deployTargets": {
   "services/api": { "from": "dev", "to": "build-dev" },
-  "services/studio": { "from": "main", "health": "https://studio.dev.example.com/healthz" }
+  "services/studio": { "from": "main", "health": "https://studio.dev.example.com/healthz", "open": "https://studio.dev.example.com" }
 }
 ```
 
 On a pushed run, **Deploy** fetches the branches and shows, per repository, how many commits `from` has that `to` lacks and whether the run's merge request is merged into `from` yet (a squash merge is not detected). After you confirm, it opens a GitLab merge request from `from` into `to` (through a temporary `xdev/deploy/<id>` branch, removed when merged); merging it starts your pipeline. Without `to`, merging into `from` is the deploy and only the health check runs. **Check health** calls the `health` address from the extension host and shows the HTTP status on the run. Squad does not watch CI servers or merge anything.
+
+`open` is the address a person opens for the deployed app: an `http` or `https` address without a user name or password, of at most 300 characters. Another value is ignored, and **Squad → Project** says why. The run on the operations web then shows the address under **Bản đã deploy**, and a QR code of it once the health address answered 2xx after the deploy; before that, the link alone, so nobody scans a code that leads to the version before the run. With `open` and `health` set, the window that asked for the deploy calls the health address once a minute for 30 minutes after it, and stops at the first 2xx answer. The address is that of the environment (`dev`, for example), so it also holds what else was merged there. `xdev_squad_run` returns it with the deploy of each repository.
 
 **Keep the disk from filling up.** The Project tab shows free disk and, after **Check storage**, the size of each run's worktrees, unused worktree folders, worker transcripts, and Squad state. **Clean up…** lists what can go: runs whose work is merged or pushed, unused worktree folders (unmerged branches are kept), and transcripts of removed runs. Squad also:
 
@@ -424,7 +426,7 @@ The reviewer is the account assigned to Lead and must differ from the account th
 | `xdevAi.squad.codexModel` | `""` | The model for workers under a Codex account. Empty uses Codex's default. |
 | `xdevAi.squad.codexWindowsSandbox` | `mxc` | On Windows, the sandbox for a Codex worker's commands: `mxc` or `elevated`. |
 | `xdevAi.squad.workerEnvFiles` | `{}` | `.env` files per repository whose variables Implement and Tests get as environment variables. |
-| `xdevAi.squad.deployTargets` | `{}` | How each repository deploys (`from`, `to`, `health`), for **Deploy** and **Check health** on a run. |
+| `xdevAi.squad.deployTargets` | `{}` | How each repository deploys (`from`, `to`, `health`, `open`), for **Deploy** and **Check health** on a run, and the address the operations web shows for it. |
 
 Workers do not use `--dangerously-skip-permissions` or `--bare` (bare mode ignores claude.ai sign-in). Built-in tools a role does not need are not loaded, and only the MCP servers granted in `xdevAi.squad.mcpServers` start (`--strict-mcp-config` with `--mcp-config`), which keeps each request small. [Claude Code headless mode](https://code.claude.com/docs/en/headless) · [CLI reference](https://code.claude.com/docs/en/cli-reference)
 
@@ -504,7 +506,7 @@ The Project Overview shows one window. The operations web is a site your team ru
 1. Someone runs the server and creates an account for each member. [server/README.md](server/README.md) has the steps, the roles, and what the server keeps. `node server/demo.cjs` shows the site with sample data.
 2. On your computer, run **xDev AI: Connect Operations Web**. Paste the address and choose **Sign in with the browser**: the site opens, you sign in with your account and allow the machine that shows the same code as VS Code. Then choose what else to send, and confirm. The machine's token stays in VS Code secret storage and is sent only to that address. A change in a run reaches the site within a second.
 
-Always sent for a connected project: run titles; each step's role, model, effort, state, tokens, cost and time; the question of a blocked step and the summary of a failed one; branch names and merge request links; the workflow's stage; account names with quota percentages; and the audit log's actions without their details. Never sent: API keys, sign-in data, source code, diffs, prompts, or chat text. Three more things go only when you turn them on:
+Always sent for a connected project: run titles; each step's role, model, effort, state, tokens, cost and time; the question of a blocked step and the summary of a failed one; branch names and merge request links; for a deploy, its branches, the `open` address of its target, and the status and time of its last health check (never the health address); the workflow's stage; account names with quota percentages; and the audit log's actions without their details. Never sent: API keys, sign-in data, source code, diffs, prompts, or chat text. Three more things go only when you turn them on:
 
 - `xdevAi.observe.activity`: the live log of working steps (the files a worker reads and edits, its searches, and its commands, with common secret shapes hidden), so teammates can watch a task on the site.
 - `xdevAi.observe.documents`: the approved result of each workflow stage and the SDLC report, which the site keeps after your machine cleans up.
