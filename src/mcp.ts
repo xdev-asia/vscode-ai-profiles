@@ -17,7 +17,7 @@ import { artifactContentLimit, artifactDescriptionLimit, artifactKinds, artifact
 import { approvers, chatPromptLimit, poolModes, workerCli, workerProviders, type LiveActivity, type PoolMode, type DeliveryPlan, type RunRecord, type RunStep, type SquadChat, type SquadChatEntry, type SquadLeftover, type SquadStorage } from './squad-chat';
 import { formatBytes } from './squad-storage';
 import type { DroppedCommand } from './squad-worker';
-import { commandLines, maskServicesSetting } from './squad-services';
+import { commandBlock, maskServicesSetting } from './squad-services';
 import {
   maxNoteLength, maxTags, terminalProfileId, terminalProviderIds, type TerminalProfile, type TerminalProfiles, type TerminalProvider
 } from './terminal-profiles';
@@ -592,11 +592,13 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
       value: { description: 'The new value, of the type the setting has. null puts the default back.' }
     }, async ({ key, value }, signal) => {
       const change = needs(host?.setting)(String(key), value);
-      const show = (item: unknown) => clip(item === undefined ? '(default)' : JSON.stringify(item, null, 2), 1_500);
       // A setting that holds commands shows them first, one to a line, so that they cannot sit beyond the cut of the JSON.
-      const commands = commandLines(String(key), value ?? undefined);
-      const read = commands.length ? `${commands.join('\n')}\n\n${key === 'xdevAi.squad.services' ? 'xDev AI runs these commands on this computer when a run starts.' : 'xDev AI runs these commands on this computer.'}\n\n` : '';
-      return afterYes('settings_set', auditArgs('settings_set', { key, value }), `Change the setting ${String(key)}?`, `${read}From:\n${show(change.from)}\n\nTo:\n${show(value ?? undefined)}`, 'Change Setting', signal,
+      const commands = commandBlock(String(key), value ?? undefined);
+      if (commands.tooMany) throw new Error('Too many commands to show for a confirmation. Change the setting in VS Code.');
+      // The client sees the first 4,000 characters: what is cut is the JSON after the commands and the sentence that says they run.
+      const room = Math.max(200, Math.min(1_500, Math.floor((3_900 - commands.text.length) / 2)));
+      const showCut = (item: unknown) => clip(item === undefined ? '(default)' : JSON.stringify(item, null, 2), room);
+      return afterYes('settings_set', auditArgs('settings_set', { key, value }), `Change the setting ${String(key)}?`, `${commands.text}From:\n${showCut(change.from)}\n\nTo:\n${showCut(value ?? undefined)}`, 'Change Setting', signal,
         async () => {
           // Checked again: the user may have changed things while this waited.
           await needs(host?.setting)(String(key), value).apply();

@@ -387,7 +387,7 @@ test('the Verify stage starts the service of each linked run for its checks, pas
       : report({ status: 'done', summary: 'done', files_changed: ['src/health.ts'], tests: 'npm test passed', memory: [] }), {
     verifyCommands: () => ['npm test'],
     services: () => ({ trusted: true, setting }),
-    check: async (cwd, command, signal, env) => { calls.push({ command, env }); return { code: 0, output: 'ok', ms: 1 }; }
+    check: async (cwd, command, signal, env) => { calls.push({ command, env }); return { code: 0, output: command === 'npm test' ? `ok ${env?.DATABASE_URL}` : 'ok', ms: 1 }; }
   });
   worktrees.create = async (folder, runId) => ({ repo: folder, path: tmpdir(), branch: `xdev/squad/${runId.slice(0, 8)}`, base: 'base0' });
   const chat = open();
@@ -408,6 +408,8 @@ test('the Verify stage starts the service of each linked run for its checks, pas
   assert.deepEqual(calls.map(call => call.command), [`make db-${short}`, 'npm test', `make stop-${short}`]);
   assert.equal(calls[1].env.DATABASE_URL, `postgres://db/app_${short}`);
   assert.match(chat.snapshot().workflow.draft, /All 1 checks passed/);
+  assert.equal(chat.run(runId).verify.checks[0].output, 'ok <DATABASE_URL>', 'the run keeps the output without the value');
+  assert.doesNotMatch(JSON.stringify(chat.snapshot().workflow), new RegExp(`app_${short}`));
   assert.ok(chat.run(runId).services[0].stopped);
   assert.equal(calls.filter(call => /stop-/.test(call.command)).length, 1);
 });

@@ -1077,15 +1077,24 @@ test('runs get a short title for commits and merge requests', () => {
 });
 
 // Services a project declares (xdevAi.squad.services): started once before the first step, stopped when the run ends.
-async function serviceRun(t, { setting, trusted = true, results = () => 0, steps = 2, env, output = command => `out of ${command}` } = {}) {
+async function serviceRun(t, { setting, trusted = true, results = () => 0, steps = 2, env, output = command => `out of ${command}`, hang, hostExtra } = {}) {
   const calls = [];
   const folder = await mkdtemp(join(tmpdir(), 'xdev-service-'));
   t.after(() => rm(folder, { recursive: true, force: true }));
   const host = {
     services: () => ({ trusted, setting }),
     verifyCommands: () => ['npm test'],
-    check: async (cwd, command, signal, extra) => { calls.push({ cwd, command, env: extra }); return { code: await results(command, calls.length), output: output(command), ms: 1 }; },
-    ...(env ? { settings: () => ({ budgetUsd: 1, allowedCommands: ['npm test'], timeoutMs: 60_000, env }) } : {})
+    check: async (cwd, command, signal, extra) => {
+      calls.push({ cwd, command, env: extra });
+      // A command that does not return until its signal ends, as a ready check that waits for a service does.
+      if (hang?.(command)) {
+        await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+        return { code: null, output: `${command} was ended`, ms: 1 };
+      }
+      return { code: await results(command, calls.length), output: output(command), ms: 1 };
+    },
+    ...(env ? { settings: () => ({ budgetUsd: 1, allowedCommands: ['npm test'], timeoutMs: 60_000, env }) } : {}),
+    ...hostExtra
   };
   const tasks = [{ role: 'Implement', brief: 'Add it' }, { role: 'Tests', brief: 'Test it' }].slice(0, steps);
   const made = await setup(t, request => request.mode === 'plan'
@@ -1163,6 +1172,7 @@ test('a failing stop is reported in the chat and stops nothing else, and runs on
   assert.ok(entries().some(text => /Could not stop the service of .*exited with 3.*out of docker compose rm/.test(text)));
   assert.equal(worktrees.committed.length, 1);
   assert.ok(run().services[0].stopped, 'it is not run again');
+  assert.match(run().services[0].problem, /Could not stop the service of workspace.*exited with 3/, 'the failure stays on the run');
 });
 
 test('a failing start fails the step, no worker starts, and the next run of the step starts it again', async t => {
@@ -1309,24 +1319,59 @@ test('checks of an untrusted workspace run without the service', async t => {
   assert.equal(checks[0].ok, true);
 });
 
-test('a service that died is noticed by its ready check before the next step, and started again under the same record', async t => {
+test('a service that died gets its stop, and is started again under the same record, with a status line while it is asked', async t => {
   let alive = true;
-  const { chat, runs, calls, runId, run, entries } = await serviceRun(t, { setting: database, results: command => /pg_isready/.test(command) && !alive ? 1 : 0 });
+  let ref;
+  const seen = [];
+  const { chat, runs, calls, runId, run, entries } = await serviceRun(t, {
+    setting: database,
+    results: command => {
+      if (/pg_isready/.test(command)) seen.push(ref.snapshot().working.map(job => job.status));
+      return /pg_isready/.test(command) && !alive ? 1 : 0;
+    }
+  });
+  ref = chat;
   const short = runId.slice(0, 8);
   await (await chat.runStep(runId)).finished;
   assert.equal(ups(calls), 1);
   alive = false;
   const before = calls.length;
+  seen.length = 0;
   // The ready check fails once, as it does for a service that is gone, and passes after the new start.
   let asked = 0;
   const original = calls.push.bind(calls);
   calls.push = call => { if (/pg_isready/.test(call.command) && ++asked === 2) alive = true; return original(call); };
   await (await chat.runStep(runId)).finished;
-  assert.deepEqual(calls.slice(before).map(call => call.command).slice(0, 3), [`pg_isready -h db-${short}`, `docker compose up -d db-${short}`, `pg_isready -h db-${short}`]);
+  assert.deepEqual(calls.slice(before).map(call => call.command).slice(0, 4),
+    [`pg_isready -h db-${short}`, `docker compose rm -sf db-${short}`, `docker compose up -d db-${short}`, `pg_isready -h db-${short}`], 'the first start gets its stop before the next');
   assert.equal(ups(calls), 2);
+  assert.match(seen[0].join(), /Checking the service of workspace/);
   assert.equal(run().services.length, 1, 'one record');
   assert.ok(entries().some(text => /did not answer its ready check; starting it again/.test(text)));
   assert.equal(runs.at(-1).settings.env.DATABASE_URL, `postgres://db/app_${short}`);
+  assert.equal(run().status, 'done');
+  assert.equal(stops(calls), 2, 'one stop for each successful start');
+});
+
+test('a restart that fails keeps the first start\'s stop and its record, and ends with one stop for each start', async t => {
+  let alive = true;
+  let upFails = false;
+  const { chat, calls, runId, run, open } = await serviceRun(t, {
+    setting: database, results: command => (/pg_isready/.test(command) && !alive) || (upFails && /up -d/.test(command)) ? 1 : 0
+  });
+  const short = runId.slice(0, 8);
+  await (await chat.runStep(runId)).finished;
+  alive = false;
+  upFails = true;
+  const before = calls.length;
+  await (await chat.runStep(runId)).finished;
+  assert.equal(run().steps[1].status, 'failed');
+  assert.deepEqual(calls.slice(before).map(call => call.command), [`pg_isready -h db-${short}`, `docker compose rm -sf db-${short}`, `docker compose up -d db-${short}`]);
+  const item = run().services[0];
+  assert.ok(item.started && item.stopped && item.problem, 'the problem did not erase the record of the first start');
+  await open().finish(runId);
+  await open().removeRun(runId);
+  assert.equal(stops(calls), 1, 'the first start has its one stop, the second never started');
 });
 
 test('Stop during start, and Stop during ready, run stop once', async t => {
@@ -1390,4 +1435,103 @@ test('the values of a service\'s variables never reach the chat, the problem, th
   assert.doesNotMatch(JSON.stringify(checks), new RegExp(`app_${leaking.short}`));
   assert.match(checks[0].output, /<DATABASE_URL>/);
   assert.doesNotMatch(everything(), new RegExp(`app_${leaking.short}`));
+});
+
+test('a start that its time limit ended gets one stop', async t => {
+  const { chat, calls, runId, run, open } = await serviceRun(t, { setting: database, steps: 1, results: command => /up -d/.test(command) ? null : 0 });
+  await (await chat.runStep(runId)).finished;
+  assert.equal(run().steps[0].status, 'failed');
+  assert.equal(stops(calls), 1);
+  assert.ok(run().services[0].stopped && run().services[0].problem);
+  await open().removeRun(runId);
+  assert.equal(stops(calls), 1);
+});
+
+test('the output of a failing stop is masked on the run and in the chat', async t => {
+  const { chat, runId, run, entries } = await serviceRun(t, {
+    setting: database, steps: 1, results: command => /rm -sf/.test(command) ? 3 : 0,
+    output: command => /rm -sf/.test(command) ? `cannot remove postgres://db/app_${runId.slice(0, 8)}` : 'ok'
+  });
+  await (await chat.runStep(runId)).finished;
+  assert.match(run().services[0].problem, /cannot remove <DATABASE_URL>/);
+  assert.ok(entries().some(text => /Could not stop.*cannot remove <DATABASE_URL>/.test(text)));
+  assert.doesNotMatch(JSON.stringify([run().services, entries()]), new RegExp(`app_${runId.slice(0, 8)}`));
+});
+
+test('the output of the checks does not hold the values of the service\'s variables', async t => {
+  const { chat, runId, run } = await serviceRun(t, {
+    setting: database, steps: 1,
+    output: command => command === 'npm test' ? `12 tests passed against postgres://db/app_${runId.slice(0, 8)}` : 'ok'
+  });
+  await (await chat.runStep(runId)).finished;
+  const checks = await chat.verifyRun(runId);
+  assert.equal(checks[0].output, '12 tests passed against <DATABASE_URL>');
+  assert.doesNotMatch(JSON.stringify(run().verify), new RegExp(`app_${runId.slice(0, 8)}`));
+});
+
+test('one ready try is limited by readySeconds, and so is the check of a service that may have died', { timeout: 30_000 }, async t => {
+  const slow = { '.': { ...database['.'], readySeconds: 1 } };
+  const first = await serviceRun(t, { setting: slow, steps: 1, hang: command => /pg_isready/.test(command) });
+  await (await first.chat.runStep(first.runId)).finished;
+  assert.equal(first.run().steps[0].status, 'failed');
+  assert.match(first.run().steps[0].summary, /not ready after 1 seconds/);
+
+  // The first ready check of the second step, the one that asks whether the service still answers, does not return until it is ended.
+  let hangs = 1;
+  const hanging = await serviceRun(t, { setting: slow, steps: 2, hang: command => /pg_isready/.test(command) && hangs-- === 0 });
+  await (await hanging.chat.runStep(hanging.runId)).finished;
+  await (await hanging.chat.runStep(hanging.runId)).finished;
+  assert.equal(hanging.run().steps[1].status, 'done', 'the step went on after the check that did not return was ended and the service started again');
+  assert.equal(ups(hanging.calls), 2);
+});
+
+test('an error of the commands is not replaced by an error of releasing the service', async t => {
+  t.mock.method(console, 'error', () => undefined);
+  let broken = false;
+  const { chat, runId } = await serviceRun(t, {
+    setting: database, steps: 1,
+    results: command => { if (command === 'npm test') { broken = true; throw new Error('first'); } return 0; },
+    hostExtra: { services: () => { if (broken) throw new Error('second'); return { trusted: true, setting: database }; } }
+  });
+  await (await chat.runStep(runId)).finished;
+  await assert.rejects(chat.verifyRun(runId), /first/);
+});
+
+test('an error while the checks look at a service the run has running does not stop that service', async t => {
+  let breaking = false;
+  const { chat, calls, runId, run } = await serviceRun(t, {
+    setting: database, steps: 2, results: command => { if (breaking && /pg_isready/.test(command)) throw new Error('ready broke'); return 0; }
+  });
+  await (await chat.runStep(runId)).finished;
+  breaking = true;
+  await assert.rejects(chat.verifyRun(runId), /ready broke/);
+  assert.equal(stops(calls), 0, 'the service of the run is left running');
+  assert.equal(run().services[0].stopped, undefined);
+});
+
+test('Clean up and the automatic clean-up leave a run alone while its checks run', async t => {
+  let ref;
+  let during;
+  let baseline = 0;
+  const { chat, calls, runId, run } = await serviceRun(t, {
+    setting: database, steps: 1,
+    results: async command => {
+      if (command === 'npm test') {
+        const cleaned = await ref.cleanRun(runId).then(() => 'cleaned', error => error.message);
+        await ref.pruneRuns(1, Date.now() + 10 * 86_400_000);
+        during = { cleaned, there: Boolean(ref.run(runId)), stops: stops(calls) - baseline };
+      }
+      return 0;
+    }
+  });
+  ref = chat;
+  await (await chat.runStep(runId)).finished;
+  // Merged: a run whose work is safe elsewhere is one that clean-up may remove.
+  await chat.write(state => { state.runs[0].trees[0].merged = Date.now(); });
+  baseline = stops(calls);
+  await chat.verifyRun(runId);
+  assert.match(during.cleaned, /The checks of this run are running/);
+  assert.equal(during.there, true);
+  assert.equal(during.stops, 0, 'nothing was stopped under the checks');
+  assert.ok(run());
 });

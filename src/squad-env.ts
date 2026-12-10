@@ -3,9 +3,17 @@ import { isAbsolute, join, normalize, sep } from 'node:path';
 
 /**
  * Variables a project's .env may not set for workers: they would change the worker's own account, model, or
- * runtime instead of configuring the project's commands. Names are compared without regard to case: Windows reads them so.
+ * runtime instead of configuring the project's commands. On Windows, names are compared without regard to case.
  */
-export const blocked = /^(ANTHROPIC_|CLAUDE_|CLAUDECODE$|OPENAI_|CODEX_|PATH$|HOME$|USER$|SHELL$|NODE_OPTIONS$|LD_|DYLD_)/i;
+const blocked = /^(ANTHROPIC_|CLAUDE_|CLAUDECODE$|OPENAI_|CODEX_|PATH$|HOME$|USER$|SHELL$|NODE_OPTIONS$|LD_|DYLD_)/;
+
+/**
+ * Whether a project may not set a variable. On Windows names are compared without regard to case, since a child reads
+ * "anthropic_base_url" as ANTHROPIC_BASE_URL; elsewhere "path" and "PATH" are two variables.
+ */
+export function isBlockedName(name: string, platform: NodeJS.Platform = process.platform): boolean {
+  return blocked.test(platform === 'win32' ? name.toUpperCase() : name);
+}
 const namePattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const fileLimit = 10;
 const valueLimit = 32_000;
@@ -68,7 +76,7 @@ export function envFilesFor(
     try {
       const values = parseDotenv(readFileSync(path, 'utf8'));
       const names = Object.keys(values);
-      return { repo, file, path, names: names.filter(name => !blocked.test(name)), skipped: names.filter(name => blocked.test(name)) };
+      return { repo, file, path, names: names.filter(name => !isBlockedName(name)), skipped: names.filter(name => isBlockedName(name)) };
     } catch {
       return { repo, file, path, names: [], skipped: [], problem: 'File not found in your checkout.' };
     }
@@ -88,7 +96,7 @@ export function loadEnv(files: readonly EnvFile[]): Record<string, string> {
     if (file.problem) continue;
     try {
       const values = parseDotenv(readFileSync(file.path, 'utf8'));
-      for (const [name, value] of Object.entries(values)) if (namePattern.test(name) && !blocked.test(name)) env[name] = value;
+      for (const [name, value] of Object.entries(values)) if (namePattern.test(name) && !isBlockedName(name)) env[name] = value;
     } catch {
       // The file disappeared since it was listed; run without it.
     }

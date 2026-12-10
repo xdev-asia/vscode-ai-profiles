@@ -1439,3 +1439,24 @@ test('checks whose result cannot be saved do not hold the run: a step starts, an
   await (await chat.runStep(id)).finished;
   assert.equal(chat.run(id).steps[1].status, 'done');
 });
+
+test('the audit entry of a confirmed services setting keeps the names of the variables and not their values', async t => {
+  const xdevMcpTools = loadTools(t);
+  const { chat, accounts, profiles } = await squadWith();
+  const audited = [];
+  const host = {
+    level: () => 'manage', confirmIn: () => 'client',
+    confirm: async () => { throw new Error('No VS Code dialog is expected.'); },
+    notify: () => new Promise(() => undefined),
+    setting: () => ({ from: undefined, apply: async () => undefined }),
+    audit: (action, ok, details) => audited.push({ action, ok, details })
+  };
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
+  const asked = await call('settings_set', { key: 'xdevAi.squad.services', value: { api: { start: 'make db', env: { DATABASE_URL: 'postgres://u:hunter2@db/app' } } } });
+  assert.equal(asked.needsConfirmation, true);
+  assert.deepEqual(await call('confirm', { confirmId: asked.confirmId, approve: true }), { done: true });
+  const confirmed = audited.find(entry => entry.action === 'settings_set_confirmed');
+  assert.ok(confirmed, JSON.stringify(audited));
+  assert.deepEqual(confirmed.details.value, { api: { start: 'make db', env: { DATABASE_URL: '<DATABASE_URL>' } } });
+  assert.doesNotMatch(JSON.stringify(audited), /hunter2/);
+});

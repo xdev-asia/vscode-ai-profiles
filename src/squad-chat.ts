@@ -1798,7 +1798,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
             for (const command of service?.failed ? [] : target.commands) {
               if (controller.signal.aborted) break;
               const result = await host.check!(target.cwd, command, controller.signal, service?.env);
-              checks.push({ repo: target.repo, command, ok: result.code === 0, code: result.code, ms: result.ms, output: result.output });
+              checks.push({ repo: target.repo, command, ok: result.code === 0, code: result.code, ms: result.ms, output: maskValues(result.output, service?.env) });
             }
           } finally {
             await service?.release();
@@ -1907,6 +1907,20 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     }, run);
   }
 
+  /**
+   * Notes why a service is not in use or failed. The record of a start that still needs its stop, and of a stop that
+   * ran, is kept: a problem never erases `started` or `stopped`.
+   */
+  private noteProblem(id: string, repo: string, problem: string, run?: ActiveRun, text?: string): Promise<void> {
+    return this.updateRun(id, (saved, state) => {
+      const list = saved.services ??= [];
+      const item = list.find(candidate => candidate.repo === repo);
+      if (item) item.problem = problem;
+      else list.push({ repo, problem });
+      if (text) state.entries.push({ author: 'Squad', run: id, text });
+    }, run);
+  }
+
   private static commandEnd(command: string, result: { code: number | null; output: string }): string {
     const tail = outputTail(result.output);
     return `"${command}" ${result.code === null ? 'was stopped' : `exited with ${result.code}`}.${tail ? ` Output: ${tail}` : ''}`;
@@ -1942,17 +1956,23 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     if (own?.started && !own.stopped) {
       // Recorded as running: it may have died since, so its ready command is asked once. Without one, it is taken as running.
       if (!read.trusted || !read.service?.ready) return;
+      const before = run?.status;
+      if (run) run.status = `Checking the service of ${where}…`;
+      this.changed();
       const limit = limited(signal, read.service.readySeconds * 1000);
       const answer = await host.check(tree.path, read.service.ready, limit.signal, read.service.env).finally(limit.done);
       signal.throwIfAborted();
+      if (run) run.status = before!;
       if (answer.code === 0) return;
       await this.write(state => { state.entries.push({ author: 'Squad', run: id, text: `The service of ${where} did not answer its ready check; starting it again.` }); }, run);
+      // The first start gets its stop before the next one, so that no two services exist and every start has its stop.
+      await this.stopServices(id, run, repo);
     }
     if (!read.service && !read.problem) return;
     const problem = !read.trusted ? `Trust this workspace to start the service of ${where}; no service command ran.` : read.problem;
     if (!read.trusted || !read.service) {
       // Said once: the same reason is not repeated at every step.
-      if (own?.problem !== problem) await this.saveService(id, { repo, problem }, run, problem);
+      if (own?.problem !== problem) await this.noteProblem(id, repo, problem!, run, problem);
       return;
     }
     const { service } = read;
@@ -1967,7 +1987,13 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       signal.throwIfAborted();
       if (result.code !== 0) {
         const message = `The service of ${where} did not start: ${SquadChat.commandEnd(service.start, result)} Fix "start" in xdevAi.squad.services, or the project, and run the step again.`;
-        await this.saveService(id, { repo, problem: message }, run);
+        if (result.code === null) {
+          // Ended by its time limit: it may have left something running, so it gets its stop, as when Stop ends it.
+          await this.saveService(id, { repo, started: Date.now() }, run);
+          recorded = true;
+          await this.stopServices(id, run, repo);
+        }
+        await this.noteProblem(id, repo, message, run);
         throw new ServiceFailure(message, service.start, result);
       }
       const started = Date.now();
@@ -2044,7 +2070,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     const open = (record?.services ?? []).filter(item => item.started && !item.stopped && (only === undefined || item.repo === only));
     if (!record || !host?.check || !open.length) return;
     const trusted = host.services?.().trusted ?? true;
-    const done: { repo: string; text: string }[] = [];
+    const done: { repo: string; text: string; problem?: boolean }[] = [];
     for (const item of open) {
       const where = repoName(item.repo);
       const tree = record.trees?.find(candidate => candidate.target === item.repo);
@@ -2054,22 +2080,24 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       }
       const stop = this.serviceFor(id, item.repo).service?.stop;
       if (!stop || !tree) {
-        done.push({ repo: item.repo, text: `The service of ${where} was left running: ${!stop ? 'xdevAi.squad.services has no stop command for it' : 'its worktree is gone'}.` });
+        done.push({ repo: item.repo, problem: true, text: `The service of ${where} was left running: ${!stop ? 'xdevAi.squad.services has no stop command for it' : 'its worktree is gone'}.` });
         continue;
       }
       try {
         const env = this.serviceFor(id, item.repo).service?.env;
         const result = await host.check(tree.path, stop, new AbortController().signal, env);
-        done.push({ repo: item.repo, text: result.code === 0 ? `Stopped the service of ${where}.` : `Could not stop the service of ${where}: ${SquadChat.commandEnd(stop, { ...result, output: maskValues(result.output, env) })}` });
+        done.push({ repo: item.repo, problem: result.code !== 0, text: result.code === 0 ? `Stopped the service of ${where}.` : `Could not stop the service of ${where}: ${SquadChat.commandEnd(stop, { ...result, output: maskValues(result.output, env) })}` });
       } catch (error) {
-        done.push({ repo: item.repo, text: `Could not stop the service of ${where}: ${error instanceof Error ? maskValues(error.message, this.serviceFor(id, item.repo).service?.env).slice(0, 300) : 'the command failed'}` });
+        done.push({ repo: item.repo, problem: true, text: `Could not stop the service of ${where}: ${error instanceof Error ? maskValues(error.message, this.serviceFor(id, item.repo).service?.env).slice(0, 300) : 'the command failed'}` });
       }
     }
     const now = Date.now();
     await this.updateRun(id, (saved, state) => {
-      for (const { repo, text } of done) {
+      for (const { repo, text, problem } of done) {
         const item = saved.services?.find(candidate => candidate.repo === repo);
         if (item) item.stopped = now;
+        // Kept on the run, so that it is read after the chat scrolled away.
+        if (item && problem) item.problem = text;
         state.entries.push({ author: 'Squad', run: id, text });
       }
     }, run);
@@ -3185,7 +3213,7 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
               this.changed();
               const result = await host.check!(target.cwd, command, run.signal, service?.env);
               run.signal.throwIfAborted();
-              add({ repo: target.repo, command, ok: result.code === 0, code: result.code, ms: result.ms, output: result.output });
+              add({ repo: target.repo, command, ok: result.code === 0, code: result.code, ms: result.ms, output: maskValues(result.output, service?.env) });
             }
           } finally {
             await service?.release();
