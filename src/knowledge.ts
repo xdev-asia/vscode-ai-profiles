@@ -260,6 +260,24 @@ export function knowledgeHash(index: KnowledgeIndex): string {
   return createHash('sha256').update(JSON.stringify([index.remote, index.branch, index.head, index.entry, index.entries.map(item => [item.path, item.hash, item.title])])).digest('hex').slice(0, 16);
 }
 
+/**
+ * What git sees of a folder now, as one short text to compare with a later look: the commit that is checked out, and
+ * every file of the folder that is changed, staged, gone or new. Two looks that differ mean that something changed
+ * in between; they do not say who changed it. Looking takes no lock and writes nothing.
+ *
+ * Undefined when the folder is in no git repository or git did not answer: then there is nothing to compare. A file
+ * that already had changes and is changed again looks the same, and so does a file git ignores.
+ */
+export async function knowledgeFingerprint(root: string, git: KnowledgeGit): Promise<string | undefined> {
+  try {
+    const head = (await git(['--no-optional-locks', 'rev-parse', 'HEAD'], root)).trim();
+    const status = await git(['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--', '.'], root);
+    return createHash('sha256').update(`${head}\0${status}`).digest('hex');
+  } catch {
+    return undefined;
+  }
+}
+
 /** A folder name that may stand in the section: letters, digits, space, dot, dash and underscore, at most 40 characters. */
 const plainFolder = /^[\p{L}\p{M}\p{N} ._-]{1,40}$/u;
 
