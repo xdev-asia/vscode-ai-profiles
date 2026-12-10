@@ -527,6 +527,11 @@ function runOffers(run) {
   const list = (S.offers ?? []).filter(offer => offer.key === run.key);
   return list.length ? el('div', { class: 'acts', style: 'display:flex;gap:8px;flex-wrap:wrap' }, list.map(offerButton)) : null;
 }
+/* Nút duyệt của một workflow: bản nháp của giai đoạn, và plan đang chờ trên cùng máy, cùng dự án. */
+function flowOffers(flow) {
+  const list = (S.offers ?? []).filter(offer => offer.key === flow.key || (offer.kind === 'plan' && flow.planWaiting && offer.p === flow.p && offer.m === flow.m));
+  return list.length ? el('div', { class: 'acts', style: 'display:flex;gap:8px;flex-wrap:wrap' }, list.map(offerButton)) : null;
+}
 /* Những gì người duyệt cần đọc, đúng như máy gửi: mọi chữ đặt bằng text. */
 function offerFacts(offer) {
   const shown = offer.shown ?? {}, level = { stop: 'Chặn', warn: 'Lưu ý', note: 'Ghi chú' };
@@ -702,7 +707,7 @@ async function openRemote(title, sub, path, pick) {
 function openFlow(flow) {
   const body = el('pre', { class: 'doc', tabindex: 0, text: 'Chọn một tài liệu ở trên.' });
   const pick = async doc => { body.textContent = 'Đang tải…'; try { body.textContent = (await api(`/api/document?workflow=${encodeURIComponent(flow.key)}&name=${encodeURIComponent(doc.name)}`)).data.text; } catch (error) { body.textContent = error.message; } };
-  showDrawer(true, drawerHead(flow.title, `${flow.issue ? flow.issue + ' · ' : ''}${where(flow)}`),
+  showDrawer(true, drawerHead(flow.title, `${flow.issue ? flow.issue + ' · ' : ''}${where(flow)}`), flowOffers(flow),
     el('div', { style: 'display:flex;flex-wrap:wrap;gap:6px' }, flow.docs.map(doc => el('button', { class: 'btn', type: 'button', text: `${doc.name} · ${bytes(doc.size)}`, onclick: () => pick(doc) }))), body);
   if (flow.docs[0]) void pick(flow.docs[0]);
 }
@@ -843,6 +848,91 @@ $('#password').addEventListener('click', () => form('Đổi mật khẩu', `${us
 }));
 addEventListener('keydown', event => event.key === 'Escape' && closeDrawer());
 
+/* ---------- Ứng dụng trên điện thoại, và thông báo ---------- */
+/* Service worker giữ một trang báo mất mạng và hiện thông báo khi máy chủ đẩy tới. Tải trang không xin quyền nào. */
+const PUSH_WORDS = [['plan', 'Plan chờ duyệt'], ['stage', 'Bản nháp của giai đoạn chờ duyệt'], ['question', 'Bước đang hỏi'], ['step', 'Run chờ chạy bước kế'], ['failed', 'Run lỗi'],
+  ['merge', 'Merge chờ duyệt, trên máy của bạn'], ['push', 'Push chờ duyệt, trên máy của bạn'], ['deploy', 'Deploy chờ duyệt, trên máy của bạn']];
+let installPrompt = null;
+const worker = () => navigator.serviceWorker;
+if (worker()) {
+  worker().register('/sw.js').catch(() => undefined);
+  // Bấm vào thông báo khi ứng dụng đang mở: service worker đưa trang tới việc ấy.
+  worker().addEventListener('message', event => { if (user && typeof event.data?.open === 'string') void openRequest(new URL(event.data.open, location.origin).searchParams, false); });
+}
+// Trình duyệt mời cài trang thành ứng dụng: nút “Cài ứng dụng” trong menu thông báo dùng lời mời này.
+addEventListener('beforeinstallprompt', event => { event.preventDefault(); installPrompt = event; });
+const keyBytes = key => Uint8Array.from(atob(key.replace(/-/g, '+').replace(/_/g, '/')), char => char.charCodeAt(0));
+/* Thông báo mở trang tại việc đang chờ: ?open=run/<id> hoặc ?open=flow/<id>, kèm ?w=<workspace> của việc ấy. Đọc một lần khi tải trang, như ?connect=. */
+async function openRequest(params = new URLSearchParams(location.search), fromAddress = true) {
+  const wanted = params.get('open'), space = params.get('w');
+  if (!wanted && !space) return;
+  if (fromAddress) history.replaceState(null, '', location.pathname);
+  if (space && space !== SPACE && SPACES.some(item => item.id === space)) await switchSpace(space);
+  if (!wanted) return;
+  const [kind, ...rest] = wanted.split('/'), id = rest.join('/');
+  const run = kind === 'run' && S.runs.find(item => item.id === id), flow = kind === 'flow' && S.workflows.find(item => item.id === id);
+  if (run) return openRun(run);
+  if (flow) return openFlow(flow);
+  showDrawer(false, drawerHead('Không mở được việc này', wanted),
+    el('p', { class: 'note bad', text: kind === 'run' || kind === 'flow' ? 'Không còn việc này, hoặc bạn không được xem.' : 'Đường dẫn không nêu run hay workflow nào.' }));
+}
+/* Menu thông báo: bật hoặc tắt trên máy này, các loại việc báo cho bạn, và cài ứng dụng. Trình duyệt chỉ được hỏi quyền khi người dùng bấm bật. */
+async function openPush() {
+  const message = el('p', { class: 'msg', role: 'alert', id: 'push-msg' });
+  const ios = /iPhone|iPad|iPod/.test(navigator.userAgent), standalone = navigator.standalone === true || Boolean(window.matchMedia?.('(display-mode: standalone)')?.matches);
+  const able = Boolean(worker()) && 'PushManager' in window && 'Notification' in window;
+  let info = { kinds: PUSH_WORDS.map(([kind]) => kind), devices: 0 }, subscription = null, hint = false;
+  try { info = (await api('/api/push/key')).data; } catch (error) { message.textContent = error.message; }
+  if (able) try { subscription = await (await worker().ready).pushManager.getSubscription(); } catch { subscription = null; }
+  // Trên iPhone chưa thêm vào màn hình chính: nói cách thêm, một lần.
+  if (ios && !standalone) try { hint = !localStorage.getItem('xdev-ops-ios-hint'); localStorage.setItem('xdev-ops-ios-hint', '1'); } catch { hint = true; }
+  const turn = on => async () => {
+    message.textContent = '';
+    try {
+      const registration = await worker().ready;
+      if (on) {
+        if (await Notification.requestPermission() !== 'granted') throw new Error('Trình duyệt chưa cho phép thông báo. Cho phép trong cài đặt của trình duyệt rồi bật lại.');
+        const made = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(info.key) });
+        await api('/api/push/subscribe', made.toJSON());
+      } else {
+        const current = await registration.pushManager.getSubscription();
+        if (current) {
+          await api('/api/push/subscribe', { endpoint: current.endpoint }, 'DELETE');
+          await current.unsubscribe();
+        }
+      }
+      await openPush();
+    } catch (error) {
+      message.textContent = error.message;
+    }
+  };
+  const kinds = el('div', { class: 'checks', id: 'push-kinds' }, PUSH_WORDS.map(([kind, label]) => el('label', {}, el('input', { type: 'checkbox', value: kind, checked: info.kinds.includes(kind), onchange: async () => {
+    message.textContent = '';
+    try {
+      await api('/api/push/kinds', { kinds: [...kinds.querySelectorAll('input:checked')].map(input => input.value) });
+      message.textContent = 'Đã lưu.';
+    } catch (error) {
+      message.textContent = error.message;
+    }
+  } }), label)));
+  showDrawer(false, drawerHead('Thông báo', `${user.name} · ${info.devices ? `${info.devices} máy nhận thông báo` : 'chưa máy nào nhận thông báo'}`),
+    able ? el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, subscription
+      ? el('button', { class: 'btn', type: 'button', id: 'push-off', text: 'Tắt thông báo trên máy này', onclick: turn(false) })
+      : el('button', { class: 'btn primary', type: 'button', id: 'push-on', text: 'Bật thông báo trên máy này', onclick: turn(true) }))
+      : el('p', { class: 'note', text: ios && !standalone ? 'Trên iPhone, thông báo chỉ có khi mở xDev AI từ màn hình chính (iOS 16.4 trở lên).' : 'Trình duyệt này không nhận được thông báo đẩy.' }),
+    hint && el('p', { class: 'note ask', text: 'Cài lên iPhone: Chia sẻ → Thêm vào MH chính, rồi mở xDev AI từ màn hình chính.' }),
+    el('h3', { style: 'font-size:14px', text: 'Báo cho bạn khi có' }), kinds,
+    el('p', { class: 'sub', style: 'font-size:12px', text: 'Lời báo không mang nội dung của run qua dịch vụ đẩy: điện thoại hỏi máy chủ này việc gì đang chờ. Merge, push và deploy chỉ báo cho chủ máy.' }),
+    installPrompt && el('button', { class: 'btn', type: 'button', id: 'install', text: 'Cài ứng dụng', onclick: async () => {
+      const offered = installPrompt;
+      installPrompt = null;
+      await offered.prompt();
+      closeDrawer();
+    } }),
+    message);
+}
+$('#notify').addEventListener('click', () => void openPush());
+
 /* ---------- Khung ---------- */
 function go(next) {
   view = next; closeDrawer(); render(); scrollTo(0, 0);
@@ -982,6 +1072,7 @@ async function enter(data) {
   if (first && VIEWS[first] && (first !== 'admin' || user.role === 'Admin')) go(first); else go('overview');
   listen();
   void connectRequest();
+  void openRequest();
 }
 function signIn(formId, messageId, path, read) {
   $(formId).addEventListener('submit', async event => {
