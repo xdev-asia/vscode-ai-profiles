@@ -265,6 +265,7 @@ export function squadPage({ cspSource, nonce, script, chatScript, workspaceScrip
         <button type="button" id="mcp-copy">Copy client configuration…</button>
       </div>
       <p id="mcp-folder" class="subtle"></p>
+      <ul id="mcp-folders" class="subtle" hidden></ul>
     </section>
     <section class="detail mcp-levels">
       <h2>What clients may do</h2>

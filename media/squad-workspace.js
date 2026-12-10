@@ -233,7 +233,17 @@ function mountSquadWorkspace(vscode) {
     byId('mcp-folder').textContent = !usable ? ''
       : mcp.folderSetUp ? `.mcp.json in ${mcp.folder} has the xDev AI server. Claude Code sessions that xDev AI opens in this folder connect by themselves; the file holds no token.`
         : `Not set up for ${mcp.folder} yet. Set up asks what clients may do, keeps a fixed port, starts the server, and adds it to .mcp.json without the token.`;
-    byId('mcp-setup').textContent = mcp?.folderSetUp ? 'Set up again' : 'Set up for this folder';
+    const folders = Array.isArray(mcp?.folders) && mcp.folders.length > 1 ? mcp.folders : [];
+    if (usable && folders.length) {
+      byId('mcp-folder').textContent = `${folders.filter(folder => folder.setUp).length} of ${folders.length} folders have the xDev AI server in .mcp.json. Set up asks which folder gets the .mcp.json; what clients may do applies to every folder.`;
+    }
+    byId('mcp-folders').hidden = !(usable && folders.length);
+    byId('mcp-folders').replaceChildren(...(usable ? folders : []).map(folder => {
+      const item = document.createElement('li');
+      item.textContent = `${folder.name}: ${folder.setUp ? 'set up' : 'not set up'}`;
+      return item;
+    }));
+    byId('mcp-setup').textContent = folders.length ? 'Set up a folder…' : mcp?.folderSetUp ? 'Set up again' : 'Set up for this folder';
     byId('mcp-toggle').textContent = mcp?.running ? 'Stop' : 'Start';
     byId('mcp-setup').disabled = byId('mcp-toggle').disabled = byId('mcp-restart').disabled = busy || !usable;
     byId('mcp-restart').hidden = !mcp?.running;

@@ -578,6 +578,35 @@ exports.run = async () => {
     }
   });
 
+  // This window has one folder, and adding a second would restart the extension host, so the argument is tried with
+  // the folder it has and with one it does not have; no pick opens in a one-folder workspace or with an argument.
+  await commandsStep('Set up for this folder with a folder as its argument opens only the permission pick, and a folder outside the workspace is refused with an error message', async () => {
+    const outside = join(folder, '..', 'not-in-this-workspace');
+    mkdirSync(outside, { recursive: true });
+    const { showQuickPick, showErrorMessage } = vscode.window;
+    const picks = [];
+    const errors = [];
+    vscode.window.showErrorMessage = async message => { errors.push(message); return undefined; };
+    vscode.window.showQuickPick = async (items, options) => { const list = await items; picks.push(options?.title ?? ''); return list.find(item => item.label === 'Keep current settings'); };
+    try {
+      const before = readFileSync(file, 'utf8');
+      await within(Promise.resolve(vscode.commands.executeCommand('xdevAi.initMcp', outside)), 30_000, 'The refused setup');
+      if (picks.length) throw new Error(`a folder outside the workspace opened a pick: ${picks.join(' | ')}`);
+      if (!errors.some(message => /is not a folder of this workspace/.test(message))) throw new Error(`no error message named the refusal: ${JSON.stringify(errors)}`);
+      if (existsSync(join(outside, '.mcp.json'))) throw new Error('a .mcp.json was written outside the workspace');
+      if (readFileSync(file, 'utf8') !== before) throw new Error('the first folder\'s .mcp.json changed after a refused setup');
+      await within(Promise.resolve(vscode.commands.executeCommand('xdevAi.initMcp', folder)), 30_000, 'The setup with an argument');
+      if (picks.length !== 1 || /which folder/.test(picks[0])) throw new Error(`expected only the preset pick, got: ${picks.join(' | ')}`);
+      const written = JSON.parse(readFileSync(file, 'utf8'));
+      if (!written.mcpServers?.xdev_ai || !written.mcpServers?.docs) throw new Error(`the file is ${JSON.stringify(written)}`);
+      return `one pick (${picks[0]}); refused with: ${errors[0]}`;
+    } finally {
+      Object.assign(vscode.window, { showQuickPick, showErrorMessage });
+      rmSync(outside, { recursive: true, force: true });
+      await vscode.commands.executeCommand('notifications.clearAll');
+    }
+  });
+
   await mainStep('a client shares artifacts, and the Memory & Artifacts tab opens', async () => {
     const { client: session, call } = await client();
     try {

@@ -10,6 +10,10 @@
 
 - **Checks per repository in a workspace with several folders.** The new setting `xdevAi.sdlc.repositoryVerifyCommands` gives a repository its own verify commands, keyed by folder name or path, and by `"."` for the first folder (its own name never matches). The list replaces `xdevAi.sdlc.verifyCommands` for that repository, and an empty list means it has no checks, so a run of that repository stays "not checked" and merging and pushing it warn. A list with a command that cannot be used is ignored as a whole, and the Project tab says so. A folder after the first that has no list still gets `xdevAi.sdlc.verifyCommands`, as before, but no longer falls back to the workspace's allowed commands. **Squad → Project** shows each folder with its checks, where they come from, and its allowed commands.
 
+### Changed
+
+- **Several folders in one workspace: Set up for this folder asks which folder, and CodeGraph is used per folder.** **Set up MCP for This Folder** (and the button on the MCP tab, which then reads **Set up a folder…** and lists which folders are set up) asks which folder when the workspace has several; the command also takes a folder as an argument. The permissions you pick apply to every folder; only the `.mcp.json` is written in the chosen one. Squad explores a plan with CodeGraph in each repository that has an index, those the request names first, within the same time limit and the same size limit in total, and a worker gets CodeGraph only when its own repository has an index. After a timeout, only a folder that had at least half of the time to itself is paused for 10 minutes, not CodeGraph for all folders.
+
 ### Fixed
 
 - **Squad workers keep the knowledge repository unchanged.** The folders a worker is only given to read, the team's knowledge repository among them, are now closed to its tools by rules, not only by its instructions. A step also compares the knowledge repository before and after it ran and tells you when it changed. A knowledge repository that the rules cannot protect is not given to the worker, and Squad says why. A program started by an allowed command is still only detected, not stopped.
