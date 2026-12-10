@@ -53,7 +53,7 @@ h2 { font-size: 14px; font-weight: 600; }
 #plan-setup li.stop { color: var(--vscode-errorForeground); font-weight: 600; }
 #plan-setup li.warn::before { content: "\26A0  "; }
 #plan-setup li.stop::before { content: "\2716  "; }
-#plan-setup li.quiet { color: var(--muted); }
+#plan-setup li.quiet, #plan-setup li.note { color: var(--muted); }
 #plan-setup:empty { display: none; }
 #approve-plan { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
 #approve-plan:hover:not(:disabled) { background: var(--vscode-button-hoverBackground); }

@@ -409,6 +409,11 @@ type CliAgent = Extract<Agent, { kind: 'claude' }>;
 /** The CLIs that can work headless in a worktree. A step of kind 'claude' runs one of them, by its account's provider. */
 export const workerProviders: readonly TerminalProvider[] = ['claude', 'codex'];
 
+/** How many accounts a person can use in all: the API profiles and the enabled Claude Code and Codex accounts. */
+function usableAccounts(directory: { accounts: readonly unknown[]; terminals: readonly TerminalProfile[] }): number {
+  return directory.accounts.length + directory.terminals.filter(profile => !profile.disabled).length;
+}
+
 /** The CLI behind a job or a step, read from its account id. */
 export function workerCli(job: { kind?: AgentKind; accountId: string }): TerminalProvider | undefined {
   return job.kind !== 'claude' ? undefined : workerProviders.find(provider => job.accountId.startsWith(`${provider}:`)) ?? 'claude';
@@ -446,11 +451,15 @@ export interface WorkerHost {
   /** Trailers added to every commit of a run, and the convention Implement workers write commit messages in. */
   commitOptions?(): { trailers: readonly string[]; convention?: string };
   /**
-   * What the check of the setup needs to know about these repositories: the probe of the worker's shell (one, in the
-   * first repository; Windows only), and for each repository its dropped command entries, verify commands, allowed
-   * commands, and the reason its service is not used.
+   * What the check of the setup needs to know about these repositories, from the settings: for each its dropped command
+   * entries, verify commands, allowed commands, and the reason its service is not used. Starts no process.
    */
-  preflight?(repos: readonly string[], signal: AbortSignal): Promise<PreflightFacts>;
+  preflight?(repos: readonly string[]): Promise<PreflightFacts>;
+  /**
+   * One probe of the worker's shell in a repository, for the check of the setup: true when Git Bash hit the known
+   * fault. False when there is nothing to probe (not Windows), when the probe says nothing, and after its own time limit.
+   */
+  shellStuck?(repo: string, signal: AbortSignal): Promise<boolean>;
   /** The branch new worktrees start from, such as origin/dev; HEAD when undefined. */
   baseBranch?(repo?: string): string | undefined;
   /** Allowed commands per repository that differ from the workspace default. */
@@ -865,7 +874,7 @@ export interface SquadTeamRequests {
 export class SquadChat {
   private readonly released = new Set<(workflowId: string) => void>();
   /** The check of the setup for the pending plan, by plan id. Never saved: the shell fault comes and goes. */
-  private readonly setups = new Map<string, { findings?: PreflightFinding[]; work: Promise<PreflightFinding[]> }>();
+  private readonly setups = new Map<string, { findings?: PreflightFinding[]; work: Promise<PreflightFinding[]>; probe?: Promise<boolean> }>();
   /** Work in flight in this window: at most one chat request (key '') and one step per run (key: the run id). */
   private readonly working = new Map<string, ActiveRun>();
   /**
@@ -990,7 +999,7 @@ export class SquadChat {
     if (!entry) {
       const plan = this.read().plan;
       if (!plan || plan.id !== planId) return undefined;
-      void this.startSetup(plan);
+      void this.startSetup(plan, plan.jobs);
       entry = this.setups.get(planId)!;
     }
     return entry.findings ?? 'running';
@@ -1011,10 +1020,16 @@ export class SquadChat {
     }
   }
 
-  private startSetup(plan: Pick<Plan, 'id' | 'jobs'>, signal?: AbortSignal): Promise<PreflightFinding[]> {
+  /**
+   * Starts the check of the pending plan on these jobs. A check of the same plan that still runs gives its probe of the
+   * shell to this one, so approving while the first check waits starts no second probe.
+   */
+  private startSetup(plan: Pick<Plan, 'id'>, jobs: readonly Job[], signal?: AbortSignal): Promise<PreflightFinding[]> {
+    const previous = this.setups.get(plan.id);
+    const running = previous && previous.findings === undefined ? previous.probe : undefined;
     for (const key of [...this.setups.keys()]) if (key !== plan.id) this.setups.delete(key);
-    const entry: { findings?: PreflightFinding[]; work: Promise<PreflightFinding[]> } = { work: undefined as unknown as Promise<PreflightFinding[]> };
-    entry.work = this.checkPlan(plan, signal).then(findings => {
+    const entry: { findings?: PreflightFinding[]; work: Promise<PreflightFinding[]>; probe?: Promise<boolean> } = { work: undefined as unknown as Promise<PreflightFinding[]> };
+    entry.work = this.checkJobs(jobs, entry, running, signal).then(findings => {
       entry.findings = findings;
       if (this.setups.get(plan.id) === entry) this.changed();
       return findings;
@@ -1023,21 +1038,28 @@ export class SquadChat {
     return entry.work;
   }
 
-  /** The findings for a plan. A host that fails to answer gives none: the check never blocks a plan by failing. */
-  private async checkPlan(plan: Pick<Plan, 'jobs'>, signal: AbortSignal = new AbortController().signal): Promise<PreflightFinding[]> {
+  /**
+   * The findings for the jobs of a plan, on the repositories and accounts they will really use. The shell is probed only
+   * when some job runs on Claude Code; briefs are read only for those jobs. A host that fails to answer gives none: the
+   * check never blocks a plan by failing.
+   */
+  private async checkJobs(
+    jobs: readonly Job[], entry: { probe?: Promise<boolean> }, running?: Promise<boolean>, signal: AbortSignal = new AbortController().signal
+  ): Promise<PreflightFinding[]> {
     const host = this.host;
     if (!host?.preflight) return [];
     try {
-      const pool = this.poolProfiles(await this.directory(), this.options()).length > 0;
-      const tasks: PreflightTask[] = plan.jobs.map((job, index) => ({
-        role: job.role, brief: job.brief, task: index + 1,
-        ...(job.kind === 'claude' ? { repo: job.repo ?? '.' } : {}),
-        // With an account pool, the pool chose the account.
-        ...(pool && job.pooled ? {} : { account: job.accountId })
+      const tasks: PreflightTask[] = jobs.map((job, index) => ({
+        role: job.role, brief: job.brief, task: index + 1, account: job.accountId,
+        // Only a Claude Code worker has the allowed commands and the shell that the check looks at.
+        ...(workerCli(job) === 'claude' ? { repo: job.repo ?? '.' } : {})
       }));
       const repos = [...new Set(tasks.flatMap(task => task.repo ? [task.repo] : []))];
-      const facts = repos.length ? await host.preflight(repos, signal) : { repos: {} };
-      return preflight({ tasks, repos: facts.repos, shell: facts.shell });
+      // Started before anything is waited for, so that a second check can take it over.
+      if (repos.length && host.shellStuck) entry.probe = running ?? host.shellStuck(repos[0], signal).catch(() => false);
+      const [facts, directory] = await Promise.all([repos.length ? host.preflight(repos) : { repos: {} }, this.directory()]);
+      const stuck = entry.probe ? await entry.probe : false;
+      return preflight({ tasks, repos: facts.repos, ...(stuck ? { shell: { stuck } } : {}), accountsAvailable: usableAccounts(directory) });
     } catch {
       return [];
     }
@@ -1050,10 +1072,14 @@ export class SquadChat {
     const repositories = host.repositories ? await host.repositories() : ['.'];
     if (!repositories.length) return { repositories, findings: [] };
     const directory = await this.directory();
-    const pool = this.poolProfiles(directory, this.options()).length > 0;
-    const tasks: PreflightTask[] = pool ? [] : (['Implement', 'Review'] as const).map(role => ({ role, account: this.agentFor(role, directory)?.id }));
-    const facts = await host.preflight(repositories, signal);
-    return { repositories, findings: preflight({ workspace: true, tasks, repos: facts.repos, shell: facts.shell }) };
+    const pool = this.poolProfiles(directory, this.options());
+    const seats = (['Implement', 'Review'] as const).map(role => ({ role, agent: this.agentFor(role, directory) }));
+    // With an account pool the pool chooses each task's account, so the roles' own accounts do not say.
+    const tasks: PreflightTask[] = pool.length ? [] : seats.map(({ role, agent }) => ({ role, account: agent?.id }));
+    const claude = pool.length ? pool.some(profile => profile.provider === 'claude')
+      : [...seats.map(seat => seat.agent), this.agentFor('Tests', directory)].some(agent => agent && workerCli({ kind: agent.kind, accountId: agent.id }) === 'claude');
+    const [facts, stuck] = await Promise.all([host.preflight(repositories), claude && host.shellStuck ? host.shellStuck(repositories[0], signal).catch(() => false) : false]);
+    return { repositories, findings: preflight({ workspace: true, tasks, repos: facts.repos, ...(stuck ? { shell: { stuck } } : {}), accountsAvailable: usableAccounts(directory) }) };
   }
 
   /** The other window's run when its heartbeat is recent. */
@@ -1473,11 +1499,6 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     if (!approver) throw new Error('Choose who approves each step: human, ai+human, or ai.');
     const directory = await this.directory();
     for (const job of plan.jobs) this.verify(job, directory);
-    // The shell fault comes and goes, so the setup is checked again now: a worker that cannot run a command is not paid for.
-    if (this.host?.preflight) {
-      const stops = (await this.startSetup(plan, signal)).filter(finding => finding.level === 'stop');
-      if (stops.length) throw new Error(`${stops.map(finding => finding.text).join(' ')} The plan stays pending.`);
-    }
     const headlessJobs = plan.jobs.some(job => job.kind === 'claude');
     const folder = this.host?.folder();
     if (headlessJobs && (!this.host || !folder)) throw new Error('Open a workspace folder to run Claude Code workers.');
@@ -1495,6 +1516,12 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         }
         job.repo = chosen;
       }
+    }
+    // The shell fault comes and goes, so the setup is checked again now, on the repositories the person chose: a worker that
+    // cannot run a command is not paid for. Nothing is created before this refusal.
+    if (this.host?.preflight) {
+      const stops = (await this.startSetup(plan, jobs, signal)).filter(finding => finding.level === 'stop');
+      if (stops.length) throw new Error(`${stops.map(finding => finding.text).join(' ')} The plan stays pending.`);
     }
     // A parallel plan becomes one run per task, so each task has its own worktree and branch.
     const groups = plan.parallel && jobs.length > 1 ? jobs.map(job => [job]) : [jobs];

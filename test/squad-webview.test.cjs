@@ -722,28 +722,37 @@ test('the plan card lists the setup findings under the tasks: stops first, as te
   const finding = (level, code, text, extra = {}) => ({ level, code, text, ...extra });
   const findings = [
     finding('warn', 'dropped-command', 'xdevAi.squad.workerAllowedCommands: "rm -rf /" is not used: Only letters are allowed.'),
-    finding('warn', 'no-verify', 'No verify command, so its runs can never be checked: set xdevAi.sdlc.verifyCommands.', { repo: 'api' }),
+    finding('note', 'no-verify', 'Runs in api cannot be checked: no verify command is set in xdevAi.sdlc.verifyCommands or xdevAi.sdlc.repositoryVerifyCommands.', { repo: 'api' }),
     finding('warn', 'same-account', 'Review runs on the same account as Implement.', { task: 2 }),
-    finding('warn', 'command-not-allowed', 'The brief asks for `make all`, which Implement may not run in this repository.', { repo: 'api', task: 1 }),
+    finding('warn', 'command-not-allowed', 'The brief names `make all`, which workers may not run in api.', { repo: 'api', task: 1 }),
     finding('warn', 'service', 'xdevAi.squad.services["api"] is not used: The entry has no "start" command.', { repo: 'api' }),
-    finding('stop', 'shell', 'Git Bash could not start on this machine <b>now</b>.', { repo: '.' })
+    finding('stop', 'shell', 'Git Bash could not start on this machine <b>now</b>.')
   ];
   ui.post(state({ plan: { ...plan, preflight: 'running' } }));
   assert.deepEqual(ui.$$('#plan-setup li').map(row => row.textContent), ['Checking the setup…']);
   ui.post(state({ plan: { ...plan, preflight: findings } }));
   const rows = ui.$$('#plan-setup li');
-  assert.deepEqual(rows.map(row => row.className), ['stop', 'warn', 'warn', 'warn', 'warn', 'warn']);
+  assert.deepEqual(rows.map(row => row.className), ['stop', 'warn', 'warn', 'warn', 'warn', 'note']);
   assert.deepEqual(rows.map(row => row.textContent), [
-    '.: Git Bash could not start on this machine <b>now</b>.',
+    'Git Bash could not start on this machine <b>now</b>.',
     'xdevAi.squad.workerAllowedCommands: "rm -rf /" is not used: Only letters are allowed.',
-    'api: No verify command, so its runs can never be checked: set xdevAi.sdlc.verifyCommands.',
     'Task 2: Review runs on the same account as Implement.',
-    'Task 1: The brief asks for `make all`, which Implement may not run in this repository.',
-    'api: xdevAi.squad.services["api"] is not used: The entry has no "start" command.'
+    'Task 1: The brief names `make all`, which workers may not run in api.',
+    'api: xdevAi.squad.services["api"] is not used: The entry has no "start" command.',
+    'Runs in api cannot be checked: no verify command is set in xdevAi.sdlc.verifyCommands or xdevAi.sdlc.repositoryVerifyCommands.'
   ]);
   assert.equal(ui.$('#plan-setup b'), null, 'a finding is text, never HTML');
   ui.post(state({ plan: { ...plan, preflight: [] } }));
   assert.deepEqual(ui.$$('#plan-setup li').map(row => row.textContent), ['Setup checked.']);
   ui.post(state({ plan }));
   assert.deepEqual(ui.$$('#plan-setup li'), [], 'a host that cannot check shows nothing');
+});
+
+test('the workspace folder is named in front of a finding only when the plan has several repositories', () => {
+  const ui = mount();
+  const found = [{ level: 'warn', code: 'service', text: 'The service is not used.', repo: '.' }];
+  ui.post(state({ plan: { id: 'p1', jobs: [job('Implement', '.')], preflight: found } }));
+  assert.deepEqual(ui.$$('#plan-setup li').map(row => row.textContent), ['The service is not used.']);
+  ui.post(state({ plan: { id: 'p1', repos: ['.', 'web'], jobs: [job('Implement', '.'), job('Review', 'web')], preflight: found } }));
+  assert.deepEqual(ui.$$('#plan-setup li').map(row => row.textContent), ['.: The service is not used.']);
 });

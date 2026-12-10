@@ -204,6 +204,9 @@ exports.run = async () => {
         if (!refused || refused.level !== 'warn' || refused.task !== 1 || !String(refused.text).includes('make all')) throw new Error(`no finding for the command: ${JSON.stringify(findings)}`);
         if (findings.some(finding => finding.text?.includes('npm test') && finding.code === 'command-not-allowed')) throw new Error(`an allowed command was named: ${JSON.stringify(findings)}`);
         if (findings.some(finding => finding.code === 'shell')) throw new Error(`the shell is a finding: ${JSON.stringify(findings)}`);
+        // xdev_squad_status shows the same findings of the pending plan (or 'running' when the check has not ended).
+        const later = (await call('xdev_squad_status')).pendingPlan?.preflight;
+        if (JSON.stringify(later) !== JSON.stringify(findings)) throw new Error(`xdev_squad_status shows ${JSON.stringify(later)}, not the findings of the submit`);
         return `${findings.length} finding${findings.length === 1 ? '' : 's'}: ${findings.map(finding => finding.code).join(', ')}`;
       } finally {
         await call('xdev_squad_discard_plan', { planId: result.plan.id });

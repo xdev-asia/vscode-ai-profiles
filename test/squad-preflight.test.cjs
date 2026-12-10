@@ -18,6 +18,7 @@ test('a worker shell that could not start is a stop', () => {
   assert.equal(finding.level, 'stop');
   assert.equal(finding.code, 'shell');
   assert.match(finding.text, /Git Bash/);
+  assert.equal(finding.repo, undefined, 'the shell is about the computer, not a repository');
   assert.deepEqual(rest, []);
 });
 
@@ -43,20 +44,32 @@ test('a dropped entry of a repository the plan does not use is not reported', ()
   }), []);
 });
 
-test('a repository without a verify command is a warning naming the settings; unknown verify commands say nothing', () => {
+test('a repository without a verify command is a note naming the settings; unknown verify commands say nothing', () => {
   const [finding] = preflight({ tasks: [{ role: 'Implement', repo: 'api' }], repos: { api: repo({ verify: [] }) } });
   assert.equal(finding.code, 'no-verify');
-  assert.equal(finding.level, 'warn');
+  assert.equal(finding.level, 'note');
   assert.equal(finding.repo, 'api');
-  assert.match(finding.text, /xdevAi\.sdlc\.verifyCommands.*xdevAi\.sdlc\.repositoryVerifyCommands/);
+  assert.match(finding.text, /^Runs in api cannot be checked: no verify command is set in xdevAi\.sdlc\.verifyCommands or xdevAi\.sdlc\.repositoryVerifyCommands\.$/);
+  assert.match(preflight({ tasks: [{ role: 'Implement', repo: '.' }], repos: { '.': repo({ verify: [] }) } })[0].text, /^Runs in the workspace folder cannot be checked/);
   assert.deepEqual(preflight({ tasks: [{ role: 'Implement', repo: 'api' }], repos: { api: { allowed: [] } } }), []);
 });
 
-test('Review on the account of Implement is a warning on the Review task; the pool choosing says nothing', () => {
+test('a verify entry that is refused is named with its reason, and the setting is not said to be unset', () => {
+  const issue = { entry: 'npm test && npm run lint', reason: 'Only letters are allowed.', setting: 'xdevAi.sdlc.verifyCommands' };
+  const findings = preflight({ tasks: [{ role: 'Implement', repo: 'api' }], repos: { api: repo({ verify: [], verifyIssues: [issue] }) } });
+  assert.deepEqual(codes(findings), ['dropped-command', 'no-verify']);
+  assert.match(findings[0].text, /^xdevAi\.sdlc\.verifyCommands: "npm test && npm run lint" is not used: Only letters are allowed\./);
+  assert.doesNotMatch(findings[1].text, /no verify command is set/);
+  assert.match(findings[1].text, /Runs in api cannot be checked: .*listed above/);
+});
+
+test('Review on the account of Implement is a warning on the Review task; one account in all says nothing', () => {
   const tasks = [{ role: 'Implement', repo: '.', account: 'a', task: 1 }, { role: 'Review', repo: '.', account: 'a', task: 2 }];
   const [finding] = preflight({ tasks, repos: { '.': repo() } });
   assert.equal(finding.code, 'same-account');
   assert.equal(finding.task, 2);
+  assert.equal(preflight({ tasks, repos: { '.': repo() }, accountsAvailable: 2 }).length, 1);
+  assert.deepEqual(preflight({ tasks, repos: { '.': repo() }, accountsAvailable: 1 }), [], 'the person cannot change it');
   assert.deepEqual(preflight({ tasks: tasks.map(task => ({ ...task, account: undefined })), repos: { '.': repo() } }), []);
 });
 
@@ -76,7 +89,51 @@ test('a brief that names a command that is not allowed is a warning; allowed com
   assert.deepEqual(codes(findings), ['command-not-allowed']);
   assert.equal(findings[0].task, 1);
   assert.equal(quoted(findings[0]), 'npm run deploy');
-  assert.match(findings[0].text, /workerAllowedCommands/);
+  assert.match(findings[0].text, /^The brief names `npm run deploy`, which workers may not run in the workspace folder\. Allow it in xdevAi\.squad\.workerAllowedCommands or xdevAi\.squad\.repositoryAllowedCommands, or change the brief\.$/);
+});
+
+// Each row: a brief, and the commands it is reported for (none: nothing).
+const briefs = [
+  ['Use `Node 20`.', []],
+  ['Needs `Python 3.12` or newer.', []],
+  ['Start `Docker Compose` first.', []],
+  ['Install `npm`, `yarn` and `git`.', []],
+  ['Run `make` once.', []],
+  ['Then `go to the next step`.', []],
+  ['Please `make sure the tests pass`.', []],
+  ['Check `node 20` is installed.', []],
+  ['Use `go 1.22`.', []],
+  ['Do not run `git commit`.', []],
+  ['Never run `npm publish` here.', []],
+  ["Don't use `docker compose up`.", []],
+  ['You must not call `make clean`.', []],
+  ['It should not run `cargo build`.', []],
+  ['Edit src/a.ts. Do not run `make clean`.', []],
+  ['Add an `npm run build:web` script.', []],
+  ['Add a `make dist` target.', []],
+  ['Add a `yarn lint:fix` task.', []],
+  ['Change `src/app.ts`, the `Plan` type and `README.md`.', []],
+  ['Run `npm test`.', []],
+  ['Run `npm test -- --grep a` and `npm run build`.', []],
+  ['Run `git status` and `git diff HEAD`.', []],
+  ['Run `npm run deploy`.', ['npm run deploy']],
+  ['Run `make all`.', ['make all']],
+  ['Run `docker compose up`.', ['docker compose up']],
+  ['Run `git commit -m x`.', ['git commit -m x']],
+  ['Run `go test ./...`.', ['go test ./...']],
+  ['Run `cd api && cargo build`.', ['cargo build']],
+  ['Do not touch the config. Run `npm run deploy`.', ['npm run deploy']],
+  ['Run `cargo build` then `cargo test`.', ['cargo build', 'cargo test']],
+  ['Never mind the old plan; run `pnpm install`.', ['pnpm install']],
+  ['Run `python -m pytest`, not `python manage.py migrate`.', ['python -m pytest', 'python manage.py migrate']]
+];
+
+test('a brief is reported only for a command that is spelled as one and asked for: a table of 32 briefs', () => {
+  assert.equal(briefs.length, 32);
+  for (const [brief, expected] of briefs) {
+    const found = preflight({ tasks: [{ role: 'Implement', repo: '.', brief, task: 1 }], repos: { '.': { verify: ['x'], allowed: ['npm test', 'npm run build'] } } });
+    assert.deepEqual(found.map(quoted), expected, brief);
+  }
 });
 
 test('an allowed command of a folder is matched by the command itself, and the first word of an allowed command counts as a command', () => {
@@ -105,15 +162,48 @@ test('several findings come together with the stop first', () => {
     repos: { '.': repo({ verify: [], service: 'xdevAi.squad.services["."] is not used: bad.' }) },
     shell: { stuck: true, repo: '.' }
   });
-  assert.deepEqual(codes(findings), ['shell', 'no-verify', 'service', 'same-account', 'command-not-allowed']);
-  assert.deepEqual(findings.map(item => item.level), ['stop', 'warn', 'warn', 'warn', 'warn']);
+  assert.deepEqual(codes(findings), ['shell', 'service', 'same-account', 'command-not-allowed', 'no-verify']);
+  assert.deepEqual(findings.map(item => item.level), ['stop', 'warn', 'warn', 'warn', 'note']);
 });
 
 test('for the workspace every repository is checked, and the accounts of the roles are compared', () => {
-  const findings = preflight({
-    workspace: true,
-    tasks: [{ role: 'Implement', account: 'a' }, { role: 'Review', account: 'a' }],
-    repos: { '.': repo({ verify: [] }), web: repo({ verify: [] }) }
-  });
-  assert.deepEqual(codes(findings), ['no-verify', 'no-verify', 'same-account']);
+  const repos = { '.': repo({ verify: [] }), web: repo({ verify: [] }) };
+  const same = preflight({ workspace: true, tasks: [{ role: 'Implement', account: 'a' }, { role: 'Review', account: 'a' }], repos });
+  assert.deepEqual(codes(same), ['same-account', 'no-verify', 'no-verify']);
+  const apart = preflight({ workspace: true, tasks: [{ role: 'Implement', account: 'a' }, { role: 'Review', account: 'b' }], repos });
+  assert.deepEqual(codes(apart), ['no-verify', 'no-verify']);
+});
+
+test('each code has a short plain name', () => {
+  const { findingName } = require('../dist/squad-preflight.js');
+  assert.deepEqual(['shell', 'dropped-command', 'no-verify', 'same-account', 'command-not-allowed', 'service'].map(findingName),
+    ['Shell cannot start', 'Dropped command', 'No checks', 'Same account', 'Command not allowed', 'Service']);
+});
+
+test('the facts of a repository come from the settings: dropped entries, verify commands, refused verify entries, allowed commands, service', () => {
+  const { repoFacts } = require('../dist/squad-preflight.js');
+  const settings = {
+    trusted: true, otherLabels: [], repo: 'api',
+    verifyCommands: ['npm test && npm run lint', 'npm run lint'],
+    repositoryVerifyCommands: {},
+    workerAllowedCommands: ['npm test', 'npm test | tee log'],
+    repositoryAllowedCommands: { api: ['make all', { x: 1 }] },
+    services: { api: { ready: 'true' } }
+  };
+  const facts = repoFacts(settings);
+  assert.deepEqual(facts.dropped.map(item => [item.setting, item.entry]), [['workerAllowedCommands', 'npm test | tee log'], ['repositoryAllowedCommands["api"]', '{"x":1}']]);
+  assert.deepEqual(facts.verify, ['npm run lint']);
+  assert.deepEqual(facts.verifyIssues.map(item => [item.setting, item.entry]), [['xdevAi.sdlc.verifyCommands', 'npm test && npm run lint']]);
+  assert.deepEqual(facts.allowed, ['npm test', 'make all']);
+  assert.match(facts.service, /xdevAi\.squad\.services\["api"\] is not used: .*start/);
+  const own = repoFacts({ ...settings, repositoryVerifyCommands: { api: ['npm run a && b', 'npm run c'] } });
+  assert.deepEqual(own.verify, ['npm run lint'], 'an own list with a refused entry is ignored as a whole');
+  assert.deepEqual(own.verifyIssues.map(item => [item.setting, item.entry]), [
+    ['xdevAi.sdlc.verifyCommands', 'npm test && npm run lint'], ['xdevAi.sdlc.repositoryVerifyCommands["api"]', 'npm run a && b']
+  ]);
+  const none = repoFacts({ ...settings, verifyCommands: [], workerAllowedCommands: [], repositoryAllowedCommands: {}, services: {} });
+  assert.deepEqual([none.verify, none.service, none.verifyIssues], [[], undefined, []]);
+  const untrusted = repoFacts({ ...settings, trusted: false });
+  assert.equal(untrusted.verify, undefined, 'nothing runs in an untrusted workspace, so the checks are not known');
+  assert.deepEqual(untrusted.verifyIssues, []);
 });

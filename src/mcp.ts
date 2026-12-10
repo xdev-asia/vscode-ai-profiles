@@ -774,10 +774,17 @@ ${item.entry}`, item);
       sessions: record.sessions.map(({ role, profile, sessionId, repo }) => ({ role, account: profile, sessionId, repo }))
     })
   });
-  const planView = () => {
+  // The setup check of the pending plan: its findings, 'running' while it works, or nothing when this window cannot check.
+  const setupView = (planId: string) => {
+    const found = squad.setupOf(planId);
+    return found === undefined || found === 'running' ? found
+      : found.map(({ level, code, text, repo, task }) => ({ level, code, text, repo, task }));
+  };
+  const planView = (withSetup = true) => {
     const plan = squad.pendingPlan();
     return plan ? {
       id: plan.id, parallel: plan.parallel,
+      ...(withSetup ? { preflight: setupView(plan.id) } : {}),
       tasks: plan.jobs.map(job => ({
         role: job.role, account: job.profile, kind: job.kind, cli: job.kind === 'claude' ? job.cli ?? 'claude' : undefined, repo: job.repo, model: job.model, effort: job.effort, brief: job.brief,
         // What the task's Claude Code worker will be given as "allowed_commands"; absent for Review, Codex, and API tasks.
@@ -1098,7 +1105,7 @@ ${item.entry}`, item);
     }
   };
   const squadRunTools = [
-    squadRunTool('squad_submit_plan', 'Hand out work as the lead: save a plan of one to eight tasks for Squad workers. Each task names a worker role, a brief, and optionally the Claude Code account that does it the model it uses, and its effort; choose the cheapest model and the lowest effort that can do each task, and give one focused task instead of several that read the same code. Tasks run in the order given, one at a time, in a git worktree on a new local branch. For independent tasks that do not need each other’s changes, set parallel true: each task then becomes its own run with its own worktree and branch, and the runs can work at the same time under different accounts. Nothing runs until xdev_squad_approve_plan. The result has "preflight": the findings of a check of the setup (dropped command entries, a shell that cannot start, no verify command, Review on the account of Implement, a command in a brief that is not allowed).', {
+    squadRunTool('squad_submit_plan', 'Hand out work as the lead: save a plan of one to eight tasks for Squad workers. Each task names a worker role, a brief, and optionally the Claude Code account that does it the model it uses, and its effort; choose the cheapest model and the lowest effort that can do each task, and give one focused task instead of several that read the same code. Tasks run in the order given, one at a time, in a git worktree on a new local branch. For independent tasks that do not need each other’s changes, set parallel true: each task then becomes its own run with its own worktree and branch, and the runs can work at the same time under different accounts. Nothing runs until xdev_squad_approve_plan. The result has "preflight": the findings of a check of the setup (dropped command entries, a shell that cannot start, no verify command, Review on the account of Implement, a command in a brief that is not allowed). It can be "running" when the check takes longer than 20 seconds; read it later with xdev_squad_status (pendingPlan.preflight).', {
       request: { type: 'string', maxLength: chatPromptLimit, description: 'The user’s request the plan answers.' },
       summary: { type: 'string', maxLength: 4_000, description: 'A short summary of the plan, shown in the Squad chat.' },
       tasks: { type: 'array', minItems: 1, maxItems: 8, items: taskSchema },
@@ -1107,11 +1114,12 @@ ${item.entry}`, item);
     }, async args => {
       const plan = await squad.submitPlan(args, 'Lead through MCP');
       // The setup check (dropped commands, shell, verify commands, accounts, briefs): up to 20 seconds, else it is still running.
-      const preflight = await squad.setupFor(plan.id, 20_000);
+      await squad.setupFor(plan.id, 20_000);
+      const preflight = setupView(plan.id);
       return {
-        plan: planView(),
-        ...(preflight ? { preflight: preflight === 'running' ? 'running' : preflight.map(({ level, code, text, repo, task }) => ({ level, code, text, repo, task })) } : {}),
-        note: 'Nothing runs yet. Call xdev_squad_approve_plan with the plan id. A finding with level "stop" refuses the approval until it is fixed; "warn" findings only say what to check.'
+        plan: planView(false),
+        ...(preflight ? { preflight } : {}),
+        note: 'Nothing runs yet. Call xdev_squad_approve_plan with the plan id. A finding with level "stop" refuses the approval until it is fixed; "warn" and "note" findings only say what to check. If preflight is "running", read it later with xdev_squad_status.'
       };
     }),
     squadRunTool('squad_ask', 'Send a message to Squad’s own Lead, or to one role with @Implement, @Review or @Tests. Lead may answer with a plan, which then waits as the pending plan.', {

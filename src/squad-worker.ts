@@ -1053,16 +1053,19 @@ async function shellReady(request: WorkerRequest, env: NodeJS.ProcessEnv, check:
   }
 }
 
+/** How long the check of the setup waits for its one probe; a worker step waits longer (shellPatienceMs) and tries again. */
+export const preflightShellPatienceMs = 20_000;
+
 /**
  * One probe of the worker's shell, for the check of the setup: whether Git Bash hit the known fault now. No wait, no
  * second probe. False when there is nothing to probe (not Windows, no bash), when the probe ended in any other way,
- * and when `signal` stopped it.
+ * when it took longer than `preflightShellPatienceMs` (the process is left alone), and when `signal` stopped it.
  */
 export async function shellStuckNow(cwd: string, env: NodeJS.ProcessEnv, check: ShellCheck = {}, signal?: AbortSignal): Promise<boolean> {
   if ((check.platform ?? process.platform) !== 'win32') return false;
   try {
     const bash = (check.bash ?? (worker => workerBash(worker)))(env);
-    return bash ? Boolean((await probeOnce(bash, cwd, env, check, signal))?.crashed) : false;
+    return bash ? Boolean((await probeOnce(bash, cwd, env, { ...check, patienceMs: check.patienceMs ?? preflightShellPatienceMs }, signal))?.crashed) : false;
   } catch {
     return false;
   }

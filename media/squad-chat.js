@@ -69,7 +69,7 @@ function mountSquadChat(vscode, roles) {
       row.append(brief);
       return row;
     }));
-    byId('plan-setup').replaceChildren(...setupRows(plan?.preflight));
+    byId('plan-setup').replaceChildren(...setupRows(plan?.preflight, (plan?.repos ?? []).length > 1));
     const headless = (plan?.jobs ?? []).filter(job => job.kind === 'claude').length;
     const workers = state.sync?.workers;
     const commands = workers?.allowedCommands?.length ? workers.allowedCommands.join(', ') : 'read-only git only';
@@ -114,8 +114,11 @@ function mountSquadChat(vscode, roles) {
   function jobRepo(job, index) {
     return jobRepos.get(index) ?? job.repo ?? '';
   }
-  /** The setup check under the tasks: stops first, each as text with its repository or task in front; one quiet line when nothing is found. */
-  function setupRows(found) {
+  /**
+   * The setup check under the tasks: stops, then warnings, then notes, each as text with its task or repository in front
+   * (the workspace folder only when the plan has several repositories); one quiet line when nothing is found.
+   */
+  function setupRows(found, several) {
     if (found === undefined) return [];
     const row = (className, text) => {
       const item = document.createElement('li');
@@ -125,9 +128,12 @@ function mountSquadChat(vscode, roles) {
     };
     if (found === 'running') return [row('quiet', 'Checking the setup…')];
     if (!Array.isArray(found) || !found.length) return [row('quiet', 'Setup checked.')];
-    return [...found].sort((a, b) => Number(b.level === 'stop') - Number(a.level === 'stop')).map(finding => {
-      const where = finding.task ? `Task ${finding.task}: ` : finding.repo ? `${finding.repo}: ` : '';
-      return row(finding.level === 'stop' ? 'stop' : 'warn', `${where}${finding.text}`);
+    const order = { stop: 0, warn: 1, note: 2 };
+    return [...found].sort((a, b) => (order[a.level] ?? 1) - (order[b.level] ?? 1)).map(finding => {
+      const level = order[finding.level] === undefined ? 'warn' : finding.level;
+      // The note about checks names its repository itself.
+      const named = finding.repo && finding.code !== 'no-verify' && (finding.repo !== '.' || several) ? `${finding.repo}: ` : '';
+      return row(level, `${finding.task ? `Task ${finding.task}: ` : named}${finding.text}`);
     });
   }
 
