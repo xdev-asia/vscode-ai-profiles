@@ -491,6 +491,23 @@ function mountSquadWorkspace(vscode) {
       ['Allowed commands', settings.allowedCommands.length ? settings.allowedCommands.join(', ') : 'read-only git only', 'workerAllowedCommands'],
       // Lists are merged: a repository's entries are added to workerAllowedCommands, never in place of them.
       ...commands.map(([repo, list]) => [`  ${repo}`, list.length ? `adds ${list.join(', ')}` : '—', 'repositoryAllowedCommands']),
+      // One block per workspace folder: its checks, where they come from, and the commands its workers may run.
+      // Only with several folders, labelled by the key a person writes in the setting: "." is the first folder.
+      ...(project.folders ?? []).slice(0, 6).flatMap(folder => {
+        const verify = folder.verify.length ? folder.verify.join(', ') : '';
+        const checks = folder.verifySource === 'own' ? (verify ? `${verify} (its own list)` : 'none (its own list is empty: runs here are not checked)')
+          : folder.verifySource === 'workspace' ? `${verify} (the workspace list${folder.verifyShared ? ', shared with the other folders' : ''})`
+          : folder.verifySource === 'allowed' ? `${verify} (from its allowed commands)` : 'none set';
+        const ignored = folder.verifyIgnored ?? [];
+        const why = ignored.map(item => `${item.entry}: ${item.reason}`).join('; ');
+        const shared = folder.allowed.filter(command => !folder.ownAllowed.includes(command));
+        const allowed = [shared.length ? shared.join(', ') : '', folder.ownAllowed.length ? `its own: ${folder.ownAllowed.join(', ')}` : ''].filter(Boolean).join(' · ');
+        return [
+          [`Checks · ${folder.repo}`, ignored.length ? `${checks} · its own list is ignored: ${why}` : checks, 'repositoryVerifyCommands', ignored.length ? { problem: why } : undefined],
+          [`Allowed · ${folder.repo}`, allowed || 'read-only git only', 'repositoryAllowedCommands']
+        ];
+      }),
+      ...((project.folders ?? []).length > 6 ? [['More folders', `+${project.folders.length - 6} more`, '']] : []),
       ...(settings.droppedCommands ?? []).map(item => ['  Not given to workers', `${item.entry} · ${item.reason}`, item.setting?.replace(/\[.*$/, ''), { problem: item.reason }]),
       ...Object.entries(settings.setupCommands ?? {}).filter(([, list]) => list.length)
         .map(([repo, list]) => [repo === '*' ? 'Worktree setup' : `Worktree setup · ${repo}`, list.join(', '), 'worktreeSetupCommands']),

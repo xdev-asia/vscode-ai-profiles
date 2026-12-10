@@ -34,6 +34,7 @@ import { memoryTextLimit } from './squad-memory';
 import { CodegraphPauses, codegraphFolder, exploreRepositories, labelRoots, resolveRepository, workspaceRepositories, type LabeledRoot } from './squad-codegraph';
 import { folderFingerprint, workspaceKnowledge } from './knowledge-command';
 import { codexWindowsSandboxes, runWorker, sessionIdPattern } from './squad-codex';
+import { allowedFor, listFor, repositoryLists, verifyPlanFor } from './squad-verify';
 import { commandText, launch, readCommands, terminalArguments, workerSummary, type DroppedCommand, type WorkerSettings, workerEffort } from './squad-worker';
 import { git, validBranch, Worktrees, type LeftoverWorktree, type MergeRequestMode } from './squad-worktree';
 import { mergeSkills, readSyncFolder, syncProfileSkills, writeSyncFolder } from './skill-sync';
@@ -96,17 +97,12 @@ function repositoryCommands(): Record<string, string[]> {
 }
 
 function repositoryEntries(): Record<string, unknown[]> {
-  const configured = squadSetting<Record<string, unknown>>('repositoryAllowedCommands', {});
-  if (!configured || typeof configured !== 'object' || Array.isArray(configured)) return {};
-  return Object.fromEntries(Object.entries(configured).flatMap(([repo, commands]) =>
-    Array.isArray(commands) && repo.trim() ? [[repo.trim().replace(/\/+$/, '') || '.', commands]] : []));
+  return repositoryLists(squadSetting<unknown>('repositoryAllowedCommands', {}));
 }
 
 /** The entries of the repository's own list in xdevAi.squad.repositoryAllowedCommands, by its path or folder name. */
 function ownEntries(repo: string | undefined): unknown[] {
-  if (!repo) return [];
-  const extra = repositoryEntries();
-  return extra[repo] ?? extra[repo.split('/').at(-1)!] ?? [];
+  return repo ? listFor(repositoryEntries(), repo) ?? [] : [];
 }
 
 /**
@@ -114,7 +110,7 @@ function ownEntries(repo: string | undefined): unknown[] {
  * repository's own list in repositoryAllowedCommands, which adds to it and replaces nothing.
  */
 function commandsFor(repo: string | undefined): string[] {
-  return [...new Set([...readCommands(squadSetting<unknown[]>('workerAllowedCommands', [])).commands, ...readCommands(ownEntries(repo)).commands])];
+  return allowedFor(squadSetting<unknown[]>('workerAllowedCommands', []), squadSetting<unknown>('repositoryAllowedCommands', {}), repo);
 }
 
 /** xdevAi.squad.commitTrailers, lines such as "Co-Authored-By: Name <mail>", and xdevAi.squad.commitConvention. */
@@ -276,16 +272,44 @@ function workerEnv(role: Role, repo?: string): Pick<WorkerSettings, 'env' | 'den
   return { ...(env && Object.keys(env).length ? { env } : {}), ...(denyRead.length ? { denyRead } : {}) };
 }
 
+/** The Verify commands of a repository and where they come from. See verifyFor in squad-verify.ts. */
+function verifyPlan(repo?: string) {
+  const config = vscode.workspace.getConfiguration('xdevAi.sdlc');
+  return verifyPlanFor({
+    trusted: vscode.workspace.isTrusted, repo,
+    otherLabels: workspaceRoots().slice(1).map(root => root.label),
+    verifyCommands: config.get<unknown>('verifyCommands', []),
+    repositoryVerifyCommands: config.get<unknown>('repositoryVerifyCommands', {}),
+    workerAllowedCommands: squadSetting<unknown>('workerAllowedCommands', []),
+    repositoryAllowedCommands: squadSetting<unknown>('repositoryAllowedCommands', {})
+  });
+}
+
 /**
- * The SDLC Verify commands for a repository: xdevAi.sdlc.verifyCommands, else the allowed worker commands that
- * look like checks (test, lint, build, typecheck). Never "*", and nothing in an untrusted workspace.
+ * The SDLC Verify commands for a repository: its own list in xdevAi.sdlc.repositoryVerifyCommands, which replaces the
+ * others, else xdevAi.sdlc.verifyCommands, else the allowed worker commands that look like checks (in a folder after
+ * the first, only that folder's own allowed commands). Never "*", and nothing in an untrusted workspace.
  */
 function verifyCommandsFor(repo?: string): string[] {
-  if (!vscode.workspace.isTrusted) return [];
-  const entries = vscode.workspace.getConfiguration('xdevAi.sdlc').get<unknown[]>('verifyCommands', []);
-  const configured = readCommands(entries).commands;
-  const commands = configured.length ? configured : commandsFor(repo).filter(command => /\b(test|lint|build|check|typecheck|tsc|vet)\b/i.test(command));
-  return [...new Set(commands.filter(command => command !== '*'))].slice(0, 12);
+  return verifyPlan(repo).commands;
+}
+
+/** Every workspace folder with its Verify and allowed commands, for the Project tab. */
+function folderCommands() {
+  const roots = workspaceRoots();
+  // One folder looks as before: the tab adds nothing for it.
+  if (roots.length < 2) return [];
+  return roots.map(root => {
+    // The first folder is read through "." for both lists, the key a person writes in the settings.
+    const repo = root.label || '.';
+    const plan = verifyPlan(repo);
+    return {
+      name: root.name, repo,
+      verify: plan.commands, verifySource: plan.source, verifyShared: plan.shared, verifyIgnored: plan.ignored ?? [],
+      allowed: commandsFor(repo),
+      ownAllowed: readCommands(ownEntries(repo)).commands
+    };
+  });
 }
 
 function issueClis(): IssueClis {
@@ -668,6 +692,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       folder: folder ?? '',
       trusted: vscode.workspace.isTrusted,
       repositories: await this.repositories().catch(() => [] as string[]),
+      folders: folderCommands(),
       settings: {
         baseBranch: squadSetting<string>('baseBranch', '').trim(),
         repositoryBases: repositoryBases(),

@@ -639,3 +639,79 @@ test('Run Checks is offered on a run with worktrees while no step works, and the
   other.click(button(other.$$('#run-list li.run')[1], 'Stop Checks'));
   assert.deepEqual(other.last('stop'), { type: 'squadChat', action: 'stop', id: 'v' });
 });
+
+test('the Project tab shows the checks and the allowed commands of each folder of a workspace', () => {
+  const ui = mount();
+  const project = {
+    name: 'two', folder: '/w/ai-studio', trusted: true, repositories: ['.', 'vscode-ai-sdlc'],
+    folders: [
+      { name: 'ai-studio', repo: '.', verify: ['pytest'], verifySource: 'own', verifyShared: false, allowed: ['git log', 'pytest'], ownAllowed: ['pytest'] },
+      { name: 'vscode-ai-sdlc', repo: 'vscode-ai-sdlc', verify: ['npm test'], verifySource: 'workspace', verifyShared: true, allowed: ['git log'], ownAllowed: [] },
+      { name: 'docs', repo: 'docs', verify: [], verifySource: 'own', verifyShared: false, allowed: [], ownAllowed: [] },
+      { name: 'infra', repo: 'infra', verify: [], verifySource: 'none', verifyShared: false, allowed: [], ownAllowed: [] }
+    ],
+    settings: { baseBranch: '', mergeRequests: 'auto', mergeRequestTarget: '', budgetUsd: 1, timeoutMinutes: 20, allowedCommands: ['git log'], repositoryCommands: {}, worktreeLinks: [], codegraph: true, cleanupAfterDays: 7, minFreeDiskGb: 2 },
+    scopes: {}, mcp: [], mcpFile: false, mcpAvailable: [],
+    disk: { free: 1024 ** 3, minimum: 0 }, runs: { count: 0, limit: 10 }, memory: { notes: 0, limit: 200 }, storageBusy: false
+  };
+  ui.post(state({}, { project }));
+  ui.click(ui.$('#show-project'));
+  const rows = Object.fromEntries(ui.$$('#project-settings dt').map((term, index) => [term.textContent, ui.$$('#project-settings dd')[index].textContent]));
+  assert.equal(rows['Checks · .'], 'pytest (its own list)', 'the first folder is labelled by its key');
+  assert.equal(rows['Checks · ai-studio'], undefined);
+  assert.equal(rows['Checks · vscode-ai-sdlc'], 'npm test (the workspace list, shared with the other folders)');
+  assert.equal(rows['Checks · docs'], 'none (its own list is empty: runs here are not checked)');
+  assert.equal(rows['Checks · infra'], 'none set');
+  assert.equal(rows['Allowed · .'], 'git log · its own: pytest');
+  assert.equal(rows['Allowed · vscode-ai-sdlc'], 'git log');
+  assert.equal(rows['Allowed · docs'], 'read-only git only');
+});
+
+const projectOf = folders => ({
+  name: 'w', folder: '/w', trusted: true, repositories: [], folders,
+  settings: { baseBranch: '', mergeRequests: 'auto', mergeRequestTarget: '', budgetUsd: 1, timeoutMinutes: 20, allowedCommands: [], repositoryCommands: {}, worktreeLinks: [], codegraph: true, cleanupAfterDays: 7, minFreeDiskGb: 2 },
+  scopes: {}, mcp: [], mcpFile: false, mcpAvailable: [],
+  disk: { free: 1024 ** 3, minimum: 0 }, runs: { count: 0, limit: 10 }, memory: { notes: 0, limit: 200 }, storageBusy: false
+});
+const folderOf = (repo, extra = {}) => ({ name: repo, repo, verify: [], verifySource: 'none', verifyShared: false, verifyIgnored: [], allowed: [], ownAllowed: [], ...extra });
+const projectLabels = ui => ui.$$('#project-settings dt').map(term => term.textContent);
+
+test('a workspace with one folder shows no checks or allowed rows of folders', () => {
+  const ui = mount();
+  ui.post(state({}, { project: projectOf([]) }));
+  ui.click(ui.$('#show-project'));
+  assert.deepEqual(projectLabels(ui).filter(label => /^((Checks|Allowed) · |More folders)/.test(label)), []);
+});
+
+test('two folders with the same name give distinct rows, labelled by the key of the setting', () => {
+  const ui = mount();
+  const folders = [folderOf('.', { name: 'app', verify: ['npm test'], verifySource: 'own' }), folderOf('app~2', { name: 'app', verify: ['pytest'], verifySource: 'own' })];
+  ui.post(state({}, { project: projectOf(folders) }));
+  ui.click(ui.$('#show-project'));
+  const rows = Object.fromEntries(ui.$$('#project-settings dt').map((term, index) => [term.textContent, ui.$$('#project-settings dd')[index].textContent]));
+  assert.equal(rows['Checks · .'], 'npm test (its own list)');
+  assert.equal(rows['Checks · app~2'], 'pytest (its own list)');
+});
+
+test('the folders are capped at six with a "+n more" line', () => {
+  const ui = mount();
+  const folders = Array.from({ length: 9 }, (_, index) => folderOf(index ? `f${index}` : '.'));
+  ui.post(state({}, { project: projectOf(folders) }));
+  ui.click(ui.$('#show-project'));
+  const labels = projectLabels(ui);
+  assert.equal(labels.filter(label => label.startsWith('Checks · ')).length, 6);
+  assert.equal(labels.filter(label => label.startsWith('Allowed · ')).length, 6);
+  const more = ui.$$('#project-settings dt').findIndex(term => term.textContent === 'More folders');
+  assert.equal(ui.$$('#project-settings dd')[more].textContent, '+3 more');
+});
+
+test('an own list that is ignored says which entry and why, instead of "empty"', () => {
+  const ui = mount();
+  const folders = [folderOf('.'), folderOf('api', { verify: ['npm test'], verifySource: 'workspace', verifyShared: true, verifyIgnored: [{ entry: 'npm test && npm run lint', reason: 'Pipes, redirects, and chained commands are not allowed.' }] })];
+  ui.post(state({}, { project: projectOf(folders) }));
+  ui.click(ui.$('#show-project'));
+  const rows = Object.fromEntries(ui.$$('#project-settings dt').map((term, index) => [term.textContent, ui.$$('#project-settings dd')[index]]));
+  assert.match(rows['Checks · api'].textContent, /its own list is ignored: npm test && npm run lint: Pipes, redirects/);
+  assert.doesNotMatch(rows['Checks · api'].textContent, /empty/);
+  assert.ok(rows['Checks · api'].classList.contains('problem'));
+});
