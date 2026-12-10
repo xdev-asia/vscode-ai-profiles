@@ -150,6 +150,9 @@ test('a merge or push asked through MCP goes through the guard: it warns, and th
   assert.match(sh(repo, 'log', '--oneline', '-1', 'main'), /Merge branch 'xdev\/squad\/1'/);
   assert.equal(chat.run('r1').override.action, 'merge');
   assert.deepEqual(audit.slice(2).map(entry => [entry.source, entry.action, entry.ok]), [['mcp', 'squad_merge_unchecked', true]]);
+  // The run keeps the gate: asked through MCP, by the person git names in the repository, on a run that was not checked.
+  const gate = gate => [gate.kind, gate.repo, gate.from, gate.by, gate.override?.state];
+  assert.deepEqual(chat.run('r1').gates.map(gate), [['merge', '.', 'mcp', 'Test', 'unchecked']]);
 
   // A yes covers one action: the push is still warned about, and its own yes is recorded when it is given.
   const later = await chat.delivery.push('r1', {});
@@ -161,6 +164,7 @@ test('a merge or push asked through MCP goes through the guard: it warns, and th
   assert.deepEqual(chat.run('r1').override.actions, ['merge', 'push'], 'both were confirmed for this work');
   assert.deepEqual(chat.snapshot().runs[0].check.actions, ['merge', 'push']);
   assert.deepEqual(audit.slice(3).map(entry => [entry.source, entry.action, entry.ok]), [['mcp', 'squad_push_warned', true], ['mcp', 'squad_push_unchecked', true]]);
+  assert.deepEqual(chat.run('r1').gates.map(gate), [['merge', '.', 'mcp', 'Test', 'unchecked'], ['push', '.', 'mcp', 'Test', 'unchecked']]);
 });
 
 test('a merge that fails leaves the run unchecked and an audit entry that is not ok', { timeout: 60_000 }, async t => {
@@ -171,6 +175,7 @@ test('a merge that fails leaves the run unchecked and an audit entry that is not
   await assert.rejects(merge.apply(), /the checkout moved from main to elsewhere/);
   assert.equal(chat.run('r1').override, undefined);
   assert.equal(chat.run('r1').trees[0].merged, undefined);
+  assert.equal(chat.run('r1').gates, undefined, 'a merge that was not made is no gate');
   assert.deepEqual(audit.map(entry => [entry.source, entry.action, entry.ok]), [['mcp', 'squad_merge_warned', true], ['mcp', 'squad_merge_unchecked', false]]);
   assert.match(String(audit[1].error?.message ?? audit[1].error), /the checkout moved/);
 });
@@ -185,6 +190,7 @@ test('the Merge button of the Squad view asks with the warning, and the audit lo
   assert.match(sh(repo, 'log', '--oneline', '-1', 'main'), /Merge branch 'xdev\/squad\/1'/);
   assert.equal(chat.run('r1').override.action, 'merge');
   assert.deepEqual(audit.map(entry => [entry.source, entry.action, entry.ok]), [['user', 'squad_merge_warned', true], ['user', 'squad_merge_unchecked', true]]);
+  assert.deepEqual(chat.run('r1').gates.map(gate => [gate.kind, gate.from, gate.by, gate.override?.state]), [['merge', 'vscode', 'Test', 'unchecked']]);
 });
 
 test('declining the dialog of the Squad view merges nothing and records no yes', { timeout: 60_000 }, async t => {
@@ -193,6 +199,7 @@ test('declining the dialog of the Squad view merges nothing and records no yes',
   assert.equal(dialogs.length, 1);
   assert.doesNotMatch(sh(repo, 'log', '--oneline', '-1', 'main'), /Merge branch/);
   assert.equal(chat.run('r1').override, undefined);
+  assert.equal(chat.run('r1').gates, undefined);
   assert.deepEqual(audit.map(entry => entry.action), ['squad_merge_warned']);
 });
 

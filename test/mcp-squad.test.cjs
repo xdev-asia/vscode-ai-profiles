@@ -118,6 +118,7 @@ test('an MCP client leads Squad: it hands tasks to accounts, runs the steps, and
   assert.equal(run.status, 'active');
   assert.equal(run.currentStep, 0);
   assert.equal(runs.length, 0, 'approving runs nothing');
+  assert.deepEqual(chat.run(run.id).gates.map(gate => [gate.kind, gate.from, gate.by]), [['plan', 'mcp', undefined]], 'the run keeps that its plan was approved through MCP');
   assert.match(run.repositories[0].branch, /^xdev\/squad\//);
 
   const first = await call('squad_run_step', { runId: run.id });
