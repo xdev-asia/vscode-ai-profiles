@@ -639,3 +639,29 @@ test('Run Checks is offered on a run with worktrees while no step works, and the
   other.click(button(other.$$('#run-list li.run')[1], 'Stop Checks'));
   assert.deepEqual(other.last('stop'), { type: 'squadChat', action: 'stop', id: 'v' });
 });
+
+test('the Project tab shows the checks and the allowed commands of each folder of a workspace', () => {
+  const ui = mount();
+  const project = {
+    name: 'two', folder: '/w/ai-studio', trusted: true, repositories: ['.', 'vscode-ai-sdlc'],
+    folders: [
+      { name: 'ai-studio', repo: '.', verify: ['pytest'], verifySource: 'own', verifyShared: false, allowed: ['git log', 'pytest'], ownAllowed: ['pytest'] },
+      { name: 'vscode-ai-sdlc', repo: 'vscode-ai-sdlc', verify: ['npm test'], verifySource: 'workspace', verifyShared: true, allowed: ['git log'], ownAllowed: [] },
+      { name: 'docs', repo: 'docs', verify: [], verifySource: 'own', verifyShared: false, allowed: [], ownAllowed: [] },
+      { name: 'infra', repo: 'infra', verify: [], verifySource: 'none', verifyShared: false, allowed: [], ownAllowed: [] }
+    ],
+    settings: { baseBranch: '', mergeRequests: 'auto', mergeRequestTarget: '', budgetUsd: 1, timeoutMinutes: 20, allowedCommands: ['git log'], repositoryCommands: {}, worktreeLinks: [], codegraph: true, cleanupAfterDays: 7, minFreeDiskGb: 2 },
+    scopes: {}, mcp: [], mcpFile: false, mcpAvailable: [],
+    disk: { free: 1024 ** 3, minimum: 0 }, runs: { count: 0, limit: 10 }, memory: { notes: 0, limit: 200 }, storageBusy: false
+  };
+  ui.post(state({}, { project }));
+  ui.click(ui.$('#show-project'));
+  const rows = Object.fromEntries(ui.$$('#project-settings dt').map((term, index) => [term.textContent, ui.$$('#project-settings dd')[index].textContent]));
+  assert.equal(rows['Checks · ai-studio'], 'pytest (its own list)');
+  assert.equal(rows['Checks · vscode-ai-sdlc'], 'npm test (the workspace list, shared with the other folders)');
+  assert.equal(rows['Checks · docs'], 'none (its own list is empty)');
+  assert.equal(rows['Checks · infra'], 'none set');
+  assert.equal(rows['Allowed · ai-studio'], 'git log · its own: pytest');
+  assert.equal(rows['Allowed · vscode-ai-sdlc'], 'git log');
+  assert.equal(rows['Allowed · docs'], 'read-only git only');
+});

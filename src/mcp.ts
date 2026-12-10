@@ -1128,7 +1128,7 @@ ${item.entry}`, item);
       await squad.runStep(runId, brief || undefined);
       return outcome(await settle(waitSeconds, signal, maxWaitSeconds, runId), runId);
     }, ['runId']),
-    squadRunTool('squad_verify', 'Run the quality-gate commands (xdevAi.sdlc.verifyCommands, or the allowed test, lint, and build commands) in every worktree of a run, and return each command’s exit code and the end of its output. Nothing is changed or committed. Returns finished false when the checks still run after waitSeconds; call it again for the result.', {
+    squadRunTool('squad_verify', 'Run the quality-gate commands (xdevAi.sdlc.verifyCommands, or the allowed test, lint, and build commands; a repository’s own list in xdevAi.sdlc.repositoryVerifyCommands replaces them) in every worktree of a run, and return each command’s exit code and the end of its output. Nothing is changed or committed. Returns finished false when the checks still run after waitSeconds; call it again for the result.', {
       ...runArg, ...waitArg
     }, async ({ runId, waitSeconds }, signal) => {
       const record = findRun(runId);

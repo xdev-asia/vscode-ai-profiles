@@ -1061,7 +1061,38 @@
             ]
           },
           "default": [],
-          "markdownDescription": "Commands the SDLC **Verify** stage runs in each worktree of the workflow's runs, for example `npm test`, `npm run lint`, `npm run build`. Every command must exit with 0 to approve Verify without an override. When empty, Verify uses the commands from `#xdevAi.squad.workerAllowedCommands#` that look like checks (test, lint, build, typecheck). Runs only in a trusted workspace."
+          "markdownDescription": "Commands the SDLC **Verify** stage runs in each worktree of the workflow's runs, for example `npm test`, `npm run lint`, `npm run build`. Every command must exit with 0 to approve Verify without an override. When empty, Verify uses the commands from `#xdevAi.squad.workerAllowedCommands#` that look like checks (test, lint, build, typecheck). In a workspace with several folders, every folder without a list in `#xdevAi.sdlc.repositoryVerifyCommands#` runs these commands. Runs only in a trusted workspace."
+        },
+        "xdevAi.sdlc.repositoryVerifyCommands": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "cwd": {
+                      "type": "string",
+                      "description": "Folder of the repository the command runs in, such as api."
+                    },
+                    "command": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "command"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            }
+          },
+          "default": {},
+          "markdownDescription": "Verify commands per repository, for a workspace with several folders. A repository's list replaces `#xdevAi.sdlc.verifyCommands#` for that repository, and an empty list `[]` means it has no checks. A repository without a list uses `#xdevAi.sdlc.verifyCommands#`. Key by the repository's path in the workspace or by its folder name, and `\".\"` for the first folder, for example `{ \".\": [\"npm test\"], \"ai-studio\": [\"pytest\", \"ruff check .\"] }`. Runs only in a trusted workspace."
         },
         "xdevAi.sdlc.checkTimeoutMinutes": {
           "type": "number",
