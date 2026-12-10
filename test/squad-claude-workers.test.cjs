@@ -1075,3 +1075,236 @@ test('runs get a short title for commits and merge requests', () => {
   assert.equal(runTitle('Fix the login\nwith more detail'), 'Fix the login');
   assert.equal(runTitle('x'.repeat(100)).length, 72);
 });
+
+// Services a project declares (xdevAi.squad.services): started once before the first step, stopped when the run ends.
+async function serviceRun(t, { setting, trusted = true, results = () => 0, steps = 2, env } = {}) {
+  const calls = [];
+  const folder = await mkdtemp(join(tmpdir(), 'xdev-service-'));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const host = {
+    services: () => ({ trusted, setting }),
+    verifyCommands: () => ['npm test'],
+    check: async (cwd, command, signal, extra) => { calls.push({ cwd, command, env: extra }); return { code: results(command, calls.length), output: `out of ${command}`, ms: 1 }; },
+    ...(env ? { settings: () => ({ budgetUsd: 1, allowedCommands: ['npm test'], timeoutMs: 60_000, env }) } : {})
+  };
+  const tasks = [{ role: 'Implement', brief: 'Add it' }, { role: 'Tests', brief: 'Test it' }].slice(0, steps);
+  const made = await setup(t, request => request.mode === 'plan'
+    ? report({ reply: 'Go', tasks })
+    : report({ status: 'done', summary: 'Done', files_changed: ['a.ts'], tests: '', memory: [] }), host);
+  // The checks run only in a worktree whose folder is there.
+  made.worktrees.create = async (repoFolder, id) => ({ repo: repoFolder, path: folder, branch: `xdev/squad/${id.slice(0, 8)}`, base: 'base0' });
+  const chat = made.open();
+  await chat.send('Add the repository layer');
+  await settle(chat);
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  return {
+    ...made, chat, calls, runId: chat.snapshot().runs[0].id,
+    run: () => made.open().snapshot().runs[0], entries: () => made.open().snapshot().entries.map(entry => entry.text)
+  };
+}
+
+const database = { '.': { start: 'docker compose up -d db-${runId}', ready: 'pg_isready -h db-${runId}', stop: 'docker compose rm -sf db-${runId}', env: { DATABASE_URL: 'postgres://db/app_${runId}' } } };
+const ups = calls => calls.filter(call => /up -d/.test(call.command)).length;
+const stops = calls => calls.filter(call => /rm -sf/.test(call.command)).length;
+
+test('a service starts once before the first step, the worker gets its variable, and a second step does not start it again', async t => {
+  const { chat, runs, calls, runId, run, entries } = await serviceRun(t, { setting: database });
+  const short = runId.slice(0, 8).toLowerCase();
+  assert.deepEqual(calls, [], 'approving starts nothing');
+  await (await chat.runStep(runId)).finished;
+  assert.deepEqual(calls.map(call => call.command), [`docker compose up -d db-${short}`, `pg_isready -h db-${short}`]);
+  assert.equal(calls[0].cwd, run().trees[0].path, 'in the worktree of the run');
+  const worker = runs.at(-1);
+  assert.equal(worker.settings.env.DATABASE_URL, `postgres://db/app_${short}`);
+  assert.match(worker.system, /DATABASE_URL/);
+  assert.doesNotMatch(worker.system + worker.prompt, new RegExp(`app_${short}`), 'names only, never values');
+  assert.equal(run().services[0].repo, '.');
+  assert.ok(run().services[0].started);
+  assert.equal(run().services[0].ready, true);
+  assert.ok(entries().some(text => /^Started the service of /.test(text)));
+
+  await (await chat.runStep(runId)).finished;
+  assert.equal(calls.filter(call => /up -d/.test(call.command)).length, 1, 'the second step starts nothing');
+  assert.equal(runs.at(-1).settings.env.DATABASE_URL, `postgres://db/app_${short}`, 'every worker of the run gets it');
+  assert.equal(run().status, 'done');
+  assert.equal(stops(calls), 1, 'finishing the run stops it once');
+  assert.deepEqual(calls.at(-1).command, `docker compose rm -sf db-${short}`);
+  assert.ok(run().services[0].stopped);
+  assert.ok(entries().some(text => /^Stopped the service of /.test(text)));
+});
+
+test('a service variable wins over the .env value of the same name', async t => {
+  const { chat, runs, runId } = await serviceRun(t, { setting: { '.': { start: 'make db', env: { DATABASE_URL: 'from-service' } } }, env: { DATABASE_URL: 'from-env', OTHER: '1' } });
+  await (await chat.runStep(runId)).finished;
+  assert.deepEqual(runs.at(-1).settings.env, { DATABASE_URL: 'from-service', OTHER: '1' });
+});
+
+test('Finish runs stop once, and Remove runs it only when Finish did not, after a window reload too', async t => {
+  const first = await serviceRun(t, { setting: database });
+  await (await first.chat.runStep(first.runId)).finished;
+  const reopened = first.open();
+  assert.ok(reopened.snapshot().runs[0].services[0].started, 'the record survives a reload');
+  await reopened.finish(first.runId);
+  assert.equal(stops(first.calls), 1);
+  await first.open().removeRun(first.runId);
+  assert.equal(stops(first.calls), 1, 'Remove does not stop it a second time');
+
+  const second = await serviceRun(t, { setting: database });
+  await (await second.chat.runStep(second.runId)).finished;
+  await second.open().removeRun(second.runId);
+  assert.equal(stops(second.calls), 1, 'Remove stops what Finish did not');
+});
+
+test('a failing stop is reported in the chat and stops nothing else, and runs once', async t => {
+  const { chat, calls, runId, entries, worktrees, run } = await serviceRun(t, { setting: database, steps: 1, results: command => /rm -sf/.test(command) ? 3 : 0 });
+  await (await chat.runStep(runId)).finished;
+  assert.equal(run().status, 'done', 'the run finished');
+  assert.equal(stops(calls), 1);
+  assert.ok(entries().some(text => /Could not stop the service of .*exited with 3.*out of docker compose rm/.test(text)));
+  assert.equal(worktrees.committed.length, 1);
+  assert.ok(run().services[0].stopped, 'it is not run again');
+});
+
+test('a failing start fails the step, no worker starts, and the next run of the step starts it again', async t => {
+  let failing = true;
+  const { chat, runs, calls, runId, run } = await serviceRun(t, { setting: database, results: command => failing && /up -d/.test(command) ? 1 : 0 });
+  const before = runs.length;
+  await (await chat.runStep(runId)).finished;
+  assert.equal(runs.length, before, 'no worker started');
+  assert.equal(run().steps[0].status, 'failed');
+  assert.match(run().steps[0].summary, /service of workspace did not start.*"docker compose up -d db-[0-9a-f]{8}" exited with 1.*out of docker compose up/i);
+  assert.equal(stops(calls), 0, 'stop runs only when start succeeded');
+  assert.ok(run().services[0].problem);
+  failing = false;
+  await (await chat.runStep(runId)).finished;
+  assert.equal(runs.length, before + 1);
+  assert.equal(calls.filter(call => /up -d/.test(call.command)).length, 2);
+});
+
+test('a ready check that never passes fails the step and runs stop', async t => {
+  const { chat, runs, calls, runId, run } = await serviceRun(t, {
+    setting: { '.': { ...database['.'], readySeconds: 1 } }, results: command => /pg_isready/.test(command) ? 1 : 0
+  });
+  const before = runs.length;
+  await (await chat.runStep(runId)).finished;
+  assert.equal(runs.length, before);
+  assert.equal(run().steps[0].status, 'failed');
+  assert.match(run().steps[0].summary, /"pg_isready -h db-[0-9a-f]{8}".*out of pg_isready/);
+  assert.equal(stops(calls), 1);
+  assert.ok(run().services[0].stopped);
+});
+
+test('an untrusted workspace runs no service command and the run says why', async t => {
+  const { chat, runs, calls, runId, run, entries } = await serviceRun(t, { setting: database, trusted: false });
+  const before = runs.length;
+  await (await chat.runStep(runId)).finished;
+  assert.deepEqual(calls, []);
+  assert.equal(runs.length, before + 1, 'the step still runs, without the service');
+  assert.equal(runs.at(-1).settings.env, undefined);
+  assert.match(run().services[0].problem, /Trust this workspace/);
+  assert.ok(entries().some(text => /Trust this workspace.*service of /i.test(text)));
+  await (await chat.runStep(runId)).finished;
+  assert.equal(entries().filter(text => /Trust this workspace/.test(text)).length, 1, 'said once');
+  assert.deepEqual(calls, [], 'finishing runs no stop either');
+});
+
+test('a refused entry leaves the service unused with its reason, and the step still runs', async t => {
+  const { chat, runs, calls, runId, run, entries } = await serviceRun(t, { setting: { '.': { start: 'make db', env: { PATH: '/x' } } } });
+  const before = runs.length;
+  await (await chat.runStep(runId)).finished;
+  assert.deepEqual(calls, []);
+  assert.equal(runs.length, before + 1);
+  assert.match(run().services[0].problem, /"PATH".*may not set it/);
+  assert.ok(entries().some(text => /services\["\."\] is not used/.test(text)));
+});
+
+test('a repository without an entry is untouched', async t => {
+  const { chat, runs, calls, runId, run } = await serviceRun(t, { setting: { other: { start: 'make db' } } });
+  await (await chat.runStep(runId)).finished;
+  assert.deepEqual(calls, []);
+  assert.equal(run().services, undefined);
+  assert.equal(runs.at(-1).settings.env, undefined);
+});
+
+test('the checks of an active run use the service the run has running, and leave it running', async t => {
+  const { chat, calls, runId, run } = await serviceRun(t, { setting: database });
+  const short = runId.slice(0, 8);
+  await (await chat.runStep(runId)).finished;
+  const before = calls.length;
+  const checks = await chat.verifyRun(runId);
+  assert.deepEqual(calls.slice(before).map(call => call.command), ['npm test']);
+  assert.equal(calls.at(-1).env.DATABASE_URL, `postgres://db/app_${short}`);
+  assert.equal(checks[0].ok, true);
+  assert.equal(stops(calls), 0, 'the service is left running');
+  assert.equal(ups(calls), 1);
+  assert.equal(run().services[0].stopped, undefined);
+});
+
+test('the checks of a finished run start the service, pass its variable, and stop it once, also when a command fails', async t => {
+  let failing = false;
+  const { chat, calls, runId, run, open } = await serviceRun(t, { setting: database, steps: 1, results: command => failing && command === 'npm test' ? 1 : 0 });
+  const short = runId.slice(0, 8);
+  await (await chat.runStep(runId)).finished;
+  assert.equal(run().status, 'done');
+  assert.equal(stops(calls), 1);
+  const before = calls.length;
+  await chat.verifyRun(runId);
+  assert.deepEqual(calls.slice(before).map(call => call.command), [`docker compose up -d db-${short}`, `pg_isready -h db-${short}`, 'npm test', `docker compose rm -sf db-${short}`]);
+  const test = calls.find((call, at) => at >= before && call.command === 'npm test');
+  assert.equal(test.env.DATABASE_URL, `postgres://db/app_${short}`);
+  assert.equal(calls[before].env.DATABASE_URL, `postgres://db/app_${short}`, 'start gets the variables too');
+  assert.equal(stops(calls), 2, 'one stop for each start');
+  assert.ok(run().services[0].stopped);
+
+  failing = true;
+  const second = calls.length;
+  const checks = await chat.verifyRun(runId);
+  assert.equal(checks[0].ok, false);
+  assert.equal(stops(calls), 3, 'a failing check still stops it');
+  await open().removeRun(runId);
+  assert.equal(stops(calls), 3, 'Remove runs no second stop');
+  assert.ok(second > before);
+});
+
+test('stopped checks stop the service they started', async t => {
+  let ref;
+  const { chat, calls, runId } = await serviceRun(t, {
+    setting: database, steps: 1,
+    // Stop of the run ends the checks while their command runs.
+    results: command => { if (command === 'npm test') ref.verifying.get(runId).controller.abort(); return 0; }
+  });
+  ref = chat;
+  await (await chat.runStep(runId)).finished;
+  const before = stops(calls);
+  await assert.rejects(chat.verifyRun(runId), /stopped/);
+  assert.equal(stops(calls) - before, 1);
+});
+
+test('a service that cannot start for the checks gives one failed check and runs no command of that tree', async t => {
+  let breaking = false;
+  const { chat, calls, runId, run, open, entries } = await serviceRun(t, { setting: database, steps: 1, results: command => breaking && /up -d/.test(command) ? 4 : 0 });
+  await (await chat.runStep(runId)).finished;
+  breaking = true;
+  const before = calls.length;
+  const checks = await chat.verifyRun(runId);
+  assert.equal(checks.length, 1);
+  assert.match(checks[0].command, /^docker compose up -d db-[0-9a-f]{8}$/);
+  assert.equal(checks[0].ok, false);
+  assert.equal(checks[0].code, 4);
+  assert.match(checks[0].output, /out of docker compose up/);
+  assert.equal(calls.slice(before).some(call => call.command === 'npm test'), false);
+  assert.ok(entries().some(text => /did not start.*The checks of workspace did not run/.test(text)));
+  assert.equal(run().verify.checks[0].ok, false);
+  const stopsBefore = stops(calls);
+  await open().removeRun(runId);
+  assert.equal(stops(calls), stopsBefore, 'Remove runs no second stop');
+});
+
+test('checks of an untrusted workspace run without the service', async t => {
+  const { chat, calls, runId } = await serviceRun(t, { setting: database, steps: 1, trusted: false });
+  await (await chat.runStep(runId)).finished;
+  const checks = await chat.verifyRun(runId);
+  assert.deepEqual(calls.map(call => call.command), ['npm test']);
+  assert.deepEqual(calls[0].env ?? {}, {});
+  assert.equal(checks[0].ok, true);
+});

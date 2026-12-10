@@ -501,11 +501,14 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       },
       options: squadOptions,
       verifyCommands: verifyCommandsFor,
-      check: (cwd, command, signal) => {
+      services: () => ({ trusted: vscode.workspace.isTrusted, setting: squadSetting<unknown>('services', {}) }),
+      check: (cwd, command, signal, extra) => {
         if (!vscode.workspace.isTrusted) return Promise.reject(new Error('Trust this workspace to run checks.'));
         const repo = relative(workspaceFolder() ?? cwd, cwd);
         const env = workerEnv('Tests', repo && !repo.startsWith('..') ? repo : undefined).env;
-        return runCheck(cwd, command, signal, checkTimeoutMs(), env ? { ...process.env, ...env } : process.env);
+        // The variables of a service win over the project's .env values.
+        const merged = extra && Object.keys(extra).length ? { ...env, ...extra } : env;
+        return runCheck(cwd, command, signal, checkTimeoutMs(), merged ? { ...process.env, ...merged } : process.env);
       },
       writeChangelog,
       issue: async reference => {

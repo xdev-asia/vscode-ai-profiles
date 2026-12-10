@@ -59,6 +59,8 @@ process.stdin.on('end', () => {
   if (process.env.XDEV_E2E_WORKER_LOG) {
     appendFileSync(process.env.XDEV_E2E_WORKER_LOG, `${JSON.stringify({
       argv: process.argv.slice(2), cwd: process.cwd(), prompt, setupRan: existsSync(join(process.cwd(), 'api', '.setup-ran')),
+      // The variable of a stand-in service, and whether its start command had run in the worktree before this worker.
+      serviceUrl: process.env.E2E_SERVICE_URL, serviceUp: existsSync(join(process.cwd(), 'api', '.service-up')) || existsSync(join(process.cwd(), '.service-up')),
       // The instructions the worker was started with, as far as the file is readable.
       system: (file => { try { return file ? readFileSync(file, 'utf8') : ''; } catch { return ''; } })(process.argv[process.argv.indexOf('--append-system-prompt-file') + 1])
     })}\n`);

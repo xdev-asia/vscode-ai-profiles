@@ -376,3 +376,38 @@ test('a check that outlives its timeout is ended with every process under it', {
   for (let waited = 0; alive(pid) && waited < 2_000; waited += 50) await new Promise(resolve => setTimeout(resolve, 50));
   assert.equal(alive(pid), false, 'the command still runs');
 });
+
+test('the Verify stage starts the service of each linked run for its checks, passes the variable, and stops it afterwards', async () => {
+  const calls = [];
+  const setting = { '.': { start: 'make db-${runId}', stop: 'make stop-${runId}', env: { DATABASE_URL: 'postgres://db/app_${runId}' } } };
+  const { open, worktrees } = await setup(request => request.mode === 'plan'
+    ? report({ reply: 'One step', tasks: [{ role: 'Implement', brief: 'REQ-1: add GET /health' }] })
+    : request.mode === 'ask'
+      ? report({ status: 'done', summary: 'Design ready', files_changed: [], tests: '', memory: [], artifacts: [{ name: 'Design', kind: 'markdown', content: '# Design' }] })
+      : report({ status: 'done', summary: 'done', files_changed: ['src/health.ts'], tests: 'npm test passed', memory: [] }), {
+    verifyCommands: () => ['npm test'],
+    services: () => ({ trusted: true, setting }),
+    check: async (cwd, command, signal, env) => { calls.push({ command, env }); return { code: 0, output: 'ok', ms: 1 }; }
+  });
+  worktrees.create = async (folder, runId) => ({ repo: folder, path: tmpdir(), branch: `xdev/squad/${runId.slice(0, 8)}`, base: 'base0' });
+  const chat = open();
+  await chat.startWorkflow('Add a health endpoint');
+  const { id } = chat.snapshot().workflow;
+  await chat.approveStage(id, 0, '- REQ-1: GET /health returns 200');
+  await (await chat.draftStage(id, 1)).finished;
+  await chat.approveStage(id, 1, chat.snapshot().workflow.draft);
+  await (await chat.draftStage(id, 2)).finished;
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  const runId = chat.snapshot().runs[0].id;
+  await (await chat.runStep(runId)).finished;
+  await settle(chat);
+  assert.equal(chat.snapshot().runs[0].status, 'done');
+  const short = runId.slice(0, 8);
+  calls.length = 0;
+  await (await chat.draftStage(id, 4)).finished;
+  assert.deepEqual(calls.map(call => call.command), [`make db-${short}`, 'npm test', `make stop-${short}`]);
+  assert.equal(calls[1].env.DATABASE_URL, `postgres://db/app_${short}`);
+  assert.match(chat.snapshot().workflow.draft, /All 1 checks passed/);
+  assert.ok(chat.run(runId).services[0].stopped);
+  assert.equal(calls.filter(call => /stop-/.test(call.command)).length, 1);
+});

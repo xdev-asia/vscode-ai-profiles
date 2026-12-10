@@ -755,6 +755,11 @@ ${item.entry}`, item);
           commands: tree.setup.checks.map(check => ({ command: check.command, exitCode: check.code, ok: check.ok, seconds: Math.round(check.ms / 100) / 10, output: clip(check.output, check.ok ? 300 : 2_000) }))
         }
       })),
+      // xdevAi.squad.services: what this run started for the tests, and a service that is not used with the reason.
+      services: record.services?.map(item => ({
+        repo: item.repo, started: item.started ? iso(item.started) : undefined, ready: item.ready, stopped: item.stopped ? iso(item.stopped) : undefined,
+        problem: item.problem && clip(item.problem, 500)
+      })),
       // The Claude Code session of each headless step, which the user can continue from the run in VS Code.
       sessions: record.sessions.map(({ role, profile, sessionId, repo }) => ({ role, account: profile, sessionId, repo }))
     })
