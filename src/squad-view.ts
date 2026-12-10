@@ -34,7 +34,7 @@ import { memoryTextLimit } from './squad-memory';
 import { exploreCode, hasCodegraph, labelRoots, resolveRepository, workspaceRepositories, type LabeledRoot } from './squad-codegraph';
 import { folderFingerprint, workspaceKnowledge } from './knowledge-command';
 import { codexWindowsSandboxes, runWorker, sessionIdPattern } from './squad-codex';
-import { inOtherFolder, listFor, repositoryLists, verifyFor, type VerifySource } from './squad-verify';
+import { allowedFor, listFor, repositoryLists, verifyPlanFor } from './squad-verify';
 import { commandText, launch, readCommands, terminalArguments, workerSummary, type DroppedCommand, type WorkerSettings, workerEffort } from './squad-worker';
 import { git, validBranch, Worktrees, type LeftoverWorktree, type MergeRequestMode } from './squad-worktree';
 import { mergeSkills, readSyncFolder, syncProfileSkills, writeSyncFolder } from './skill-sync';
@@ -110,7 +110,7 @@ function ownEntries(repo: string | undefined): unknown[] {
  * repository's own list in repositoryAllowedCommands, which adds to it and replaces nothing.
  */
 function commandsFor(repo: string | undefined): string[] {
-  return [...new Set([...readCommands(squadSetting<unknown[]>('workerAllowedCommands', [])).commands, ...readCommands(ownEntries(repo)).commands])];
+  return allowedFor(squadSetting<unknown[]>('workerAllowedCommands', []), squadSetting<unknown>('repositoryAllowedCommands', {}), repo);
 }
 
 /** xdevAi.squad.commitTrailers, lines such as "Co-Authored-By: Name <mail>", and xdevAi.squad.commitConvention. */
@@ -273,16 +273,16 @@ function workerEnv(role: Role, repo?: string): Pick<WorkerSettings, 'env' | 'den
 }
 
 /** The Verify commands of a repository and where they come from. See verifyFor in squad-verify.ts. */
-function verifyPlan(repo?: string): { commands: string[]; source: VerifySource; shared: boolean } {
-  if (!vscode.workspace.isTrusted) return { commands: [], source: 'none', shared: false };
+function verifyPlan(repo?: string) {
   const config = vscode.workspace.getConfiguration('xdevAi.sdlc');
-  const workspace = config.get<unknown[]>('verifyCommands', []);
-  const own = listFor(repositoryLists(config.get<unknown>('repositoryVerifyCommands', {})), repo);
-  const others = workspaceRoots().slice(1).map(root => root.label);
-  // Another folder's allowed commands are not this folder's checks: only its own list counts as a fallback there.
-  const allowed = inOtherFolder(repo, others) ? readCommands(ownEntries(repo)).commands : commandsFor(repo);
-  const plan = verifyFor({ own, workspace, allowed });
-  return { ...plan, shared: plan.source === 'workspace' && others.length > 0 };
+  return verifyPlanFor({
+    trusted: vscode.workspace.isTrusted, repo,
+    otherLabels: workspaceRoots().slice(1).map(root => root.label),
+    verifyCommands: config.get<unknown>('verifyCommands', []),
+    repositoryVerifyCommands: config.get<unknown>('repositoryVerifyCommands', {}),
+    workerAllowedCommands: squadSetting<unknown>('workerAllowedCommands', []),
+    repositoryAllowedCommands: squadSetting<unknown>('repositoryAllowedCommands', {})
+  });
 }
 
 /**
@@ -296,13 +296,18 @@ function verifyCommandsFor(repo?: string): string[] {
 
 /** Every workspace folder with its Verify and allowed commands, for the Project tab. */
 function folderCommands() {
-  return workspaceRoots().map(root => {
-    const plan = verifyPlan(root.label || undefined);
+  const roots = workspaceRoots();
+  // One folder looks as before: the tab adds nothing for it.
+  if (roots.length < 2) return [];
+  return roots.map(root => {
+    // The first folder is read through "." for both lists, the key a person writes in the settings.
+    const repo = root.label || '.';
+    const plan = verifyPlan(repo);
     return {
-      name: root.name, repo: root.label || '.',
-      verify: plan.commands, verifySource: plan.source, verifyShared: plan.shared,
-      allowed: commandsFor(root.label || '.'),
-      ownAllowed: readCommands(ownEntries(root.label || '.')).commands
+      name: root.name, repo,
+      verify: plan.commands, verifySource: plan.source, verifyShared: plan.shared, verifyIgnored: plan.ignored ?? [],
+      allowed: commandsFor(repo),
+      ownAllowed: readCommands(ownEntries(repo)).commands
     };
   });
 }

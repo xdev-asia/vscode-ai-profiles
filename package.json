@@ -1092,7 +1092,7 @@
             }
           },
           "default": {},
-          "markdownDescription": "Verify commands per repository, for a workspace with several folders. A repository's list replaces `#xdevAi.sdlc.verifyCommands#` for that repository, and an empty list `[]` means it has no checks. A repository without a list uses `#xdevAi.sdlc.verifyCommands#`. Key by the repository's path in the workspace or by its folder name, and `\".\"` for the first folder, for example `{ \".\": [\"npm test\"], \"ai-studio\": [\"pytest\", \"ruff check .\"] }`. Runs only in a trusted workspace."
+          "markdownDescription": "Verify commands per repository, for a workspace with several folders. A repository's list replaces `#xdevAi.sdlc.verifyCommands#` for that repository, and an empty list `[]` means it has no checks: a run of that repository with commits and no check stays *not checked*, so merging and pushing it warn. A list with a command that cannot be used (a pipe, a chained command) is ignored as a whole. A repository without a list uses `#xdevAi.sdlc.verifyCommands#`. Key a folder after the first by its folder name or its path in the workspace, and the **first folder** by `\".\"` (its own name never matches), for example, with the folders `ai-studio` (first) and `vscode-ai-sdlc`: `{ \".\": [\"pytest\", \"ruff check .\"], \"vscode-ai-sdlc\": [\"npm test\", \"npm run lint\"] }`. Runs only in a trusted workspace."
         },
         "xdevAi.sdlc.checkTimeoutMinutes": {
           "type": "number",

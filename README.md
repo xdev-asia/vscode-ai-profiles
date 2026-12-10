@@ -204,12 +204,13 @@ A workflow takes one change from requirements to a release commit: **Requirement
 5. **Build.** Run each step of the linked run under **Chat → Worker runs** (see [Run Claude Code workers on the repository](#run-claude-code-workers-on-the-repository)). When the run finishes and commits its branch, Build completes by itself.
 6. **Verify.** Click **Run checks**. xDev runs each command in `xdevAi.sdlc.verifyCommands` (for example `npm test`, `npm run lint`) in every worktree of the run. When the setting is empty, it uses the allowed worker commands that look like checks. You can approve only when every check passes. Otherwise, fix the failure and run the checks again, or click **Approve with failing checks**. The workflow records that override.
 
-   In a workspace with several folders, give each repository its own checks in `xdevAi.sdlc.repositoryVerifyCommands`, keyed by folder name or path (`"."` is the first folder). A repository's list **replaces** `xdevAi.sdlc.verifyCommands` for that repository, and an empty list means it has no checks. A repository without a list uses `xdevAi.sdlc.verifyCommands`, so every such folder runs the same commands; in a folder after the first, the fallback to allowed commands is only that folder's own `repositoryAllowedCommands`. **Squad → Project** lists each folder with its checks and where they come from.
+   In a workspace with several folders, give each repository its own checks in `xdevAi.sdlc.repositoryVerifyCommands`, keyed by the path or folder name of a folder after the first, and by `"."` for the **first folder**: its own name never matches (the same holds for `xdevAi.squad.repositoryAllowedCommands`). A repository's list **replaces** `xdevAi.sdlc.verifyCommands` for that repository. An empty list means it has no checks, and a run of a repository with commits and no check stays "not checked", so merging and pushing it warn. A repository without a list uses `xdevAi.sdlc.verifyCommands`, so every such folder runs the same commands; in a folder after the first, the fallback to allowed commands is only that folder's own `repositoryAllowedCommands`. A list with a command that cannot be used (a pipe, a chained command) is ignored as a whole, and **Squad → Project** says so. With several folders, **Squad → Project** lists each folder with its checks and where they come from.
 
    ```json
+   // Folders: ai-studio (the first), then vscode-ai-sdlc
    "xdevAi.sdlc.repositoryVerifyCommands": {
-     ".": ["npm test", "npm run lint"],
-     "ai-studio": ["pytest", "ruff check ."]
+     ".": ["pytest", "ruff check ."],
+     "vscode-ai-sdlc": ["npm test", "npm run lint"]
    }
    ```
 7. **Release.** Draft the changelog entry, or click **Draft from results** when Lead has no account. Approving writes the entry to `CHANGELOG.md` on the run branch and commits it. Then use **Push & MR** on the run.

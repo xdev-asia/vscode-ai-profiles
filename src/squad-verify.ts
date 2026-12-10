@@ -1,15 +1,18 @@
-import { readCommands } from './squad-worker';
+import { readCommands, type DroppedCommand } from './squad-worker';
 
-/** The lists of a setting that maps repositories to command lists: by key, with blank keys and non-lists left out. */
+/**
+ * The lists of a setting that maps repositories to command lists: by key, with blank keys and non-lists left out.
+ * A key is a path with forward slashes ("\" is read as "/"); "." is the first folder, and its own name never matches it.
+ */
 export function repositoryLists(configured: unknown): Record<string, unknown[]> {
   if (!configured || typeof configured !== 'object' || Array.isArray(configured)) return {};
   return Object.fromEntries(Object.entries(configured as Record<string, unknown>).flatMap(([repo, commands]) =>
-    Array.isArray(commands) && repo.trim() ? [[repo.trim().replace(/\/+$/, '') || '.', commands]] : []));
+    Array.isArray(commands) && repo.trim() ? [[repo.trim().replace(/\\/g, '/').replace(/\/+$/, '') || '.', commands]] : []));
 }
 
 /** The list of a repository, by its path in the workspace or by its folder name; '.' (the default) is the first folder. */
 export function listFor(lists: Record<string, unknown[]>, repo: string | undefined): unknown[] | undefined {
-  const name = repo || '.';
+  const name = (repo || '.').replace(/\\/g, '/');
   const last = name.split('/').at(-1)!;
   return Object.hasOwn(lists, name) ? lists[name] : Object.hasOwn(lists, last) ? lists[last] : undefined;
 }
@@ -31,20 +34,70 @@ export interface VerifyInput {
   allowed: readonly string[];
 }
 
+export interface VerifyResult {
+  commands: string[];
+  source: VerifySource;
+  /** Entries of an own list that made the whole list unusable, so that it was not used. */
+  ignored?: DroppedCommand[];
+}
+
 const checkLike = /\b(test|lint|build|check|typecheck|tsc|vet)\b/i;
 
 /**
- * The Verify commands of a repository. Its own list replaces the workspace list, and an empty own list means no checks.
- * Without one: the workspace list, else the allowed commands that look like checks. A list that holds anything but
- * strings and { command } objects is not used, as if it was not set. Never "*".
+ * The Verify commands of a repository. Its own list replaces the workspace list, and an empty own list `[]` means no
+ * checks. An own list with any entry that is not a usable command (or is "*") is ignored as a whole, as if it was not
+ * set, and the entries are returned with their reasons. Without a usable own list: the workspace list, else the allowed
+ * commands that look like checks. Never "*".
  */
-export function verifyFor({ own, workspace, allowed }: VerifyInput): { commands: string[]; source: VerifySource } {
-  const usable = (list: unknown[] | undefined): list is unknown[] =>
-    Array.isArray(list) && list.every(item => typeof item === 'string' || (item !== null && typeof item === 'object' && !Array.isArray(item)));
+export function verifyFor({ own, workspace, allowed }: VerifyInput): VerifyResult {
   const finish = (commands: readonly string[]) => [...new Set(commands.filter(command => command !== '*'))].slice(0, 12);
-  if (usable(own)) return { commands: finish(readCommands(own).commands), source: 'own' };
+  let ignored: DroppedCommand[] | undefined;
+  if (Array.isArray(own)) {
+    const read = readCommands(own);
+    const star = own.filter(entry => entry === '*').map(entry => ({ entry: entry as string, reason: '"*" is not a check: write the commands.' }));
+    const problems = [...read.dropped, ...star];
+    if (!problems.length) return { commands: finish(read.commands), source: 'own' };
+    ignored = problems;
+  }
   const shared = finish(readCommands(workspace).commands);
-  if (shared.length) return { commands: shared, source: 'workspace' };
+  const rest = ignored ? { ignored } : {};
+  if (shared.length) return { commands: shared, source: 'workspace', ...rest };
   const fallback = finish(allowed.filter(command => checkLike.test(command)));
-  return { commands: fallback, source: fallback.length ? 'allowed' : 'none' };
+  return { commands: fallback, source: fallback.length ? 'allowed' : 'none', ...rest };
+}
+
+/** The commands workers may run in a repository: the workspace list plus the repository's own list, which adds. */
+export function allowedFor(workerAllowed: unknown, repositoryAllowed: unknown, repo: string | undefined): string[] {
+  const own = repo ? listFor(repositoryLists(repositoryAllowed), repo) ?? [] : [];
+  return [...new Set([...readCommands(workerAllowed).commands, ...readCommands(own).commands])];
+}
+
+export interface VerifyPlanInput {
+  trusted: boolean;
+  /** The labels of the workspace folders after the first. */
+  otherLabels: readonly string[];
+  /** The repository; undefined and '.' are the first folder. */
+  repo?: string;
+  /** xdevAi.sdlc.verifyCommands, xdevAi.sdlc.repositoryVerifyCommands. */
+  verifyCommands: unknown;
+  repositoryVerifyCommands: unknown;
+  /** xdevAi.squad.workerAllowedCommands, xdevAi.squad.repositoryAllowedCommands. */
+  workerAllowedCommands: unknown;
+  repositoryAllowedCommands: unknown;
+}
+
+/**
+ * What a repository runs as checks, from the settings values. The first folder is read through the key "." for both
+ * of its lists. A folder after the first, without an own list and without a workspace list, falls back to its own
+ * allowed commands only: the workspace's allowed commands are the first folder's.
+ */
+export function verifyPlanFor(input: VerifyPlanInput): VerifyResult & { shared: boolean } {
+  if (!input.trusted) return { commands: [], source: 'none', shared: false };
+  const repo = input.repo || '.';
+  const own = listFor(repositoryLists(input.repositoryVerifyCommands), repo);
+  const allowed = inOtherFolder(repo, input.otherLabels)
+    ? allowedFor([], input.repositoryAllowedCommands, repo)
+    : allowedFor(input.workerAllowedCommands, input.repositoryAllowedCommands, repo);
+  const plan = verifyFor({ own, workspace: input.verifyCommands, allowed });
+  return { ...plan, shared: plan.source === 'workspace' && input.otherLabels.length > 0 };
 }
