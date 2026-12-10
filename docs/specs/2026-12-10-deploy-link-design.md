@@ -1,6 +1,6 @@
 # Deployed result as a link and a QR code design (V3)
 
-Status: proposed on 2026-12-10, not approved. No code is written before the reviewer approves this spec and answers the open questions at its end.
+Status: approved by the reviewer on 2026-12-10, with the recommended answer to each open question at its end.
 
 Roadmap line V3, approved on 2026-12-10. Read from: `origin/main` (479eeab).
 
