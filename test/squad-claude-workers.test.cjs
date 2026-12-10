@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const { mkdtemp, readFile, rm, writeFile } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
-const { join } = require('node:path');
+const { basename, join } = require('node:path');
 const { setImmediate: tick } = require('node:timers/promises');
 const { test } = require('node:test');
 const { Accounts } = require('../dist/accounts.js');
@@ -566,6 +566,176 @@ test('with a knowledge repository, Lead and each worker may read it and are told
     assert.ok(!(plain.runs[0].readDirs ?? []).includes(kb));
     assert.ok(!plain.runs[0].system.includes('Team knowledge'));
   }
+});
+
+const changedNotice = folder => `The knowledge repository changed while this step ran. Workers must not change it: check ${basename(folder)} with git status.`;
+
+/** A knowledge folder, and a host that says what the folder looks like: `look()` is asked before and after each worker. */
+async function knowledgeSetup(t, respond, look, prefix = 'xdev-knowledge-folder-', extraHost = () => ({})) {
+  const kb = await mkdtemp(join(tmpdir(), prefix));
+  t.after(() => rm(kb, { recursive: true, force: true }));
+  const context = `Team knowledge (read-only): ${kb}\nIt holds 3 documents.\nRead what the task needs. Change nothing there.`;
+  const asked = [];
+  const made = await setup(t, respond, { knowledge: async () => ({ root: kb, context }), fingerprint: async folder => { asked.push(folder); return look(); }, ...extraHost(kb) });
+  return { ...made, kb, asked };
+}
+
+test('a change in the knowledge repository while a step ran is reported on that step, which is not failed', async t => {
+  let seen = 'first';
+  const { open, runs, kb, asked } = await knowledgeSetup(t, request => {
+    if (request.mode === 'plan') return report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do it' }, { role: 'Review', brief: 'Review it' }] });
+    // Something changes the folder while Implement runs: the worker, a command it started, or anyone else.
+    if (request.role === 'Implement') seen = 'second';
+    return report({ status: 'done', summary: `${request.role} finished`, files_changed: [], tests: '', memory: [] });
+  }, () => seen);
+  const chat = open();
+  await chat.send('Do it');
+  await settle(chat);
+  assert.deepEqual(asked, [kb, kb], 'the folder is looked at before and after Lead ran');
+  assert.ok(!chat.snapshot().entries.some(entry => /knowledge repository changed/.test(entry.text)), 'nothing changed while Lead planned');
+
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  const runId = chat.snapshot().runs[0].id;
+  const entries = await (await chat.runStep(runId)).finished;
+  assert.equal(runs[1].role, 'Implement');
+  let [run] = chat.snapshot().runs;
+  assert.equal(run.steps[0].status, 'done', 'the step is not failed, and nothing is put back');
+  assert.equal(run.steps[0].summary, `Implement finished\n${changedNotice(kb)}`, 'the step carries the line after what the worker reported');
+  assert.ok(entries.some(entry => entry.author === 'Implement' && entry.text.endsWith(changedNotice(kb))), 'and so does its reply in the chat');
+
+  await (await chat.runStep(runId)).finished;
+  [run] = chat.snapshot().runs;
+  assert.equal(run.steps[1].summary, 'Review finished', 'a later step during which nothing changed says nothing');
+  assert.deepEqual(run.steps.map(step => step.problems), [0, 0], 'the line is not counted as a command the allowed list blocked');
+  assert.equal(asked.length, 6, 'two looks for each worker');
+});
+
+test('a change in the knowledge repository is reported when the worker fails, and when Lead ran', async t => {
+  let seen = 0;
+  const { open, kb } = await knowledgeSetup(t, request => {
+    seen++;
+    if (request.mode === 'plan') return report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do it' }] });
+    throw new Error('Claude Code exited with code 1');
+  }, () => String(seen));
+  const chat = open();
+  await chat.send('Do it');
+  await settle(chat);
+  assert.ok(chat.snapshot().entries.some(entry => entry.author === 'Squad' && entry.text === changedNotice(kb)), 'a run that is no step says it in the chat');
+
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  const entries = await (await chat.runStep(chat.snapshot().runs[0].id)).finished;
+  const [run] = chat.snapshot().runs;
+  assert.equal(run.steps[0].status, 'failed');
+  assert.equal(run.steps[0].summary, `Claude Code exited with code 1 ${changedNotice(kb)}`);
+  assert.ok(entries.some(entry => entry.text === `Implement: Claude Code exited with code 1 ${changedNotice(kb)}`));
+});
+
+test('a knowledge repository that looks the same, or that git cannot describe, is not reported', async t => {
+  const answers = request => request.mode === 'plan'
+    ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do it' }] })
+    : report({ status: 'done', summary: 'ok', files_changed: [], tests: '', memory: [] });
+  let looks = 0;
+  const cases = [
+    ['the same', () => 'same'],
+    ['not a git repository', () => undefined],
+    ['unknown before the run', () => looks++ % 2 ? 'after' : undefined],
+    ['unknown after the run', () => looks++ % 2 ? undefined : 'before'],
+    ['git failed', () => { throw new Error('git is missing'); }]
+  ];
+  for (const [name, look] of cases) {
+    looks = 0;
+    const { open, asked } = await knowledgeSetup(t, answers, look);
+    const chat = open();
+    await chat.send('Do it');
+    await settle(chat);
+    await (await chat.approve(chat.snapshot().plan.id)).finished;
+    await (await chat.runStep(chat.snapshot().runs[0].id)).finished;
+    const snapshot = chat.snapshot();
+    assert.equal(snapshot.runs[0].steps[0].summary, 'ok', name);
+    assert.equal(snapshot.runs[0].steps[0].status, 'done', name);
+    assert.ok(!snapshot.entries.some(entry => /knowledge repository changed/.test(entry.text)), name);
+    assert.ok(asked.length >= 2, `${name}: the folder was looked at`);
+  }
+});
+
+test('a worker that gets no knowledge repository never has one looked at', async t => {
+  const answers = request => request.mode === 'plan'
+    ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do it' }] })
+    : report({ status: 'done', summary: 'ok', files_changed: [], tests: '', memory: [] });
+  const asked = [];
+  const fingerprint = async folder => { asked.push(folder); return String(asked.length); };
+  const gone = join(tmpdir(), 'xdev-knowledge-folder-that-is-not-there');
+  for (const knowledge of [undefined, async () => undefined, async () => ({ root: gone, context: 'Team knowledge (read-only): gone' })]) {
+    const { open, runs } = await setup(t, answers, { ...(knowledge ? { knowledge } : {}), fingerprint });
+    const chat = open();
+    await chat.send('Do it');
+    await settle(chat);
+    await (await chat.approve(chat.snapshot().plan.id)).finished;
+    await (await chat.runStep(chat.snapshot().runs[0].id)).finished;
+    assert.equal(runs.length, 2);
+    assert.equal(chat.snapshot().runs[0].steps[0].summary, 'ok');
+  }
+  assert.deepEqual(asked, []);
+});
+
+test('a knowledge repository whose path no rule can express is kept from the workers, and the person reads why once; the project folder is passed on as before', async t => {
+  const answers = request => request.mode === 'plan'
+    ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do it' }, { role: 'Review', brief: 'Review it' }] })
+    : report({ status: 'done', summary: 'ok', files_changed: [], tests: '', memory: [] });
+  const withheld = 'The knowledge repository was not given to this worker: its path holds a character the read-only rule cannot express.';
+  const project = await mkdtemp(join(tmpdir(), 'xdev-project (client) '));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  const { open, runs, kb, asked } = await knowledgeSetup(t, answers, () => 'same', 'xdev-knowledge (odd) ', () => ({ folder: () => project }));
+  const chat = open();
+  await chat.send('Do it');
+  await settle(chat);
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  const runId = chat.snapshot().runs[0].id;
+  await (await chat.runStep(runId)).finished;
+  await (await chat.runStep(runId)).finished;
+  assert.deepEqual(runs.map(request => request.role), ['Lead', 'Implement', 'Review']);
+  for (const request of runs) {
+    assert.ok(!(request.readDirs ?? []).includes(kb), `${request.role} does not get the folder`);
+    assert.ok(!request.system.includes('Team knowledge'), `${request.role} is told nothing about it`);
+  }
+  assert.ok(runs[1].readDirs.includes(project) && runs[2].readDirs.includes(project), 'a project path with a parenthesis is still the main checkout its workers read');
+  assert.equal(chat.snapshot().entries.filter(entry => entry.author === 'Squad' && entry.text === withheld).length, 1, 'said once, not for every worker');
+  assert.deepEqual(asked, [], 'a folder no worker got is not looked at');
+  assert.deepEqual(chat.snapshot().runs[0].steps.map(step => step.summary), ['ok', 'ok']);
+
+  // The project is itself the knowledge repository: a worker that edits does not get that folder under either name.
+  const both = await knowledgeSetup(t, answers, () => 'same', 'xdev-knowledge (odd) ', folder => ({ folder: () => folder }));
+  const other = both.open();
+  await other.send('Do it');
+  await settle(other);
+  assert.match(both.runs[0].system, /Team knowledge/, 'Lead works in the folder itself, reads it as before, and has no tool that edits');
+  await (await other.approve(other.snapshot().plan.id)).finished;
+  await (await other.runStep(other.snapshot().runs[0].id)).finished;
+  assert.equal(both.runs[1].role, 'Implement');
+  assert.ok(!(both.runs[1].readDirs ?? []).includes(both.kb));
+  assert.ok(!both.runs[1].system.includes('Team knowledge'));
+  assert.equal(other.snapshot().entries.filter(entry => entry.text === withheld).length, 1);
+});
+
+test('a knowledge repository that holds the working directory goes to a worker that only reads, not to one that edits there', async t => {
+  const answers = request => request.mode === 'plan'
+    ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do it' }] })
+    : report({ status: 'done', summary: 'ok', files_changed: [], tests: '', memory: [] });
+  // The workspace folder is a folder of the knowledge repository, and this test's worktrees are made below it.
+  const { open, runs, kb, asked } = await knowledgeSetup(t, answers, () => 'same', undefined, folder => ({ folder: () => join(folder, 'app') }));
+  const chat = open();
+  await chat.send('Do it');
+  await settle(chat);
+  assert.ok(runs[0].readDirs.includes(kb), 'Lead edits nothing, so a rule over its folder takes nothing from it');
+  assert.match(runs[0].system, /Team knowledge/);
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  await (await chat.runStep(chat.snapshot().runs[0].id)).finished;
+  assert.ok(runs[1].cwd.startsWith(join(kb, 'app')));
+  assert.ok(!(runs[1].readDirs ?? []).includes(kb), 'Implement would lose its own edits to that rule, so it does not get the folder');
+  assert.ok(!runs[1].system.includes('Team knowledge'), 'and is told nothing about it');
+  assert.equal(asked.length, 2, 'the folder is looked at for Lead only');
+  assert.equal(chat.snapshot().entries.filter(entry => entry.author === 'Squad'
+    && entry.text === 'The knowledge repository was not given to this worker: it holds the worker\'s working directory, so the read-only rule would stop the worker\'s own edits.').length, 1);
 });
 
 test('a repository that left the workspace stops the approval before any worktree', async t => {

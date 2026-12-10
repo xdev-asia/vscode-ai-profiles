@@ -5,7 +5,7 @@ const { tmpdir } = require('node:os');
 const { dirname, join } = require('node:path');
 const { test } = require('node:test');
 const {
-  canUpdateKnowledge, globPattern, knowledgeContext, knowledgeHash, knowledgeIndex, knowledgeLimits, knowledgeNotice, knowledgeRoot, knowledgeState,
+  canUpdateKnowledge, globPattern, knowledgeContext, knowledgeFingerprint, knowledgeHash, knowledgeIndex, knowledgeLimits, knowledgeNotice, knowledgeRoot, knowledgeState,
   publicRemote, readKnowledgeSetting, updateKnowledge
 } = require('../dist/knowledge.js');
 
@@ -436,4 +436,49 @@ test('a clone that is behind and clean is fast-forwarded on request; one with lo
   assert.deepEqual({ behind: split.behind, ahead: split.ahead }, { behind: 1, ahead: 1 });
   assert.match(knowledgeNotice(split), /1 ahead: update it by hand/);
   await assert.rejects(updateKnowledge(repo.clone, git), /commits of its own/);
+});
+
+test('the fingerprint of a folder differs after any change git sees there, and is unknown where git cannot say', async t => {
+  const repo = repository(t, { 'README.md': '# Start\n', 'handbook/a.md': '# A\n' });
+  const calls = [];
+  const start = await knowledgeFingerprint(repo.clone, async (args, cwd) => { calls.push(args); return git(args, cwd); });
+  assert.match(start, /^[0-9a-f]{64}$/, 'one size, however many files changed');
+  assert.ok(calls.length && calls.every(args => args[0] === '--no-optional-locks'), 'looking takes no lock that a git at work would wait for');
+  const now = () => knowledgeFingerprint(repo.clone, git);
+  assert.equal(await now(), start, 'looking changes nothing');
+
+  writeFileSync(join(repo.clone, 'handbook', 'new.md'), '# New\n');
+  assert.notEqual(await now(), start, 'a new file');
+  unlinkSync(join(repo.clone, 'handbook', 'new.md'));
+  assert.equal(await now(), start);
+
+  writeFileSync(join(repo.clone, 'README.md'), '# Edited\n');
+  assert.notEqual(await now(), start, 'an edited file');
+  run(repo.clone, 'checkout', '--quiet', '--', 'README.md');
+  unlinkSync(join(repo.clone, 'handbook', 'a.md'));
+  assert.notEqual(await now(), start, 'a deleted file');
+  run(repo.clone, 'checkout', '--quiet', '--', 'handbook/a.md');
+  assert.equal(await now(), start);
+
+  // A folder of a repository: what changes beside it is not its change.
+  const handbook = () => knowledgeFingerprint(join(repo.clone, 'handbook'), git);
+  const inside = await handbook();
+  writeFileSync(join(repo.clone, 'README.md'), '# Edited\n');
+  assert.equal(await handbook(), inside);
+  writeFileSync(join(repo.clone, 'handbook', 'b.md'), '# B\n');
+  assert.notEqual(await handbook(), inside);
+  unlinkSync(join(repo.clone, 'handbook', 'b.md'));
+  run(repo.clone, 'checkout', '--quiet', '--', 'README.md');
+
+  run(repo.clone, 'commit', '--quiet', '--allow-empty', '-m', 'Nothing');
+  assert.notEqual(await now(), start, 'a commit, even one that changes no file');
+
+  // No repository, and no git: nothing can be compared.
+  const plain = join(repo.root, 'plain');
+  mkdirSync(plain);
+  const fenced = async (args, cwd) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, GIT_CEILING_DIRECTORIES: repo.root } });
+  assert.equal(await knowledgeFingerprint(plain, fenced), undefined);
+  assert.equal(await knowledgeFingerprint(repo.clone, async () => { throw new Error('git was not found on PATH.'); }), undefined);
+  assert.equal(await knowledgeFingerprint(repo.clone, async args => { if (args.includes('status')) throw new Error('timeout'); return git(args, repo.clone); }), undefined,
+    'half an answer is no answer');
 });

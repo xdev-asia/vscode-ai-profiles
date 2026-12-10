@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { TeamBoard, TeamMemberSummary } from './team-board';
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import type { Memento } from 'vscode';
 import { Accounts, type Account } from './accounts';
 import { chat } from './core';
@@ -15,7 +15,7 @@ import { readCodexTranscript, readTranscript, type TranscriptItem } from './squa
 import { suggestRepository } from './squad-codegraph';
 import { codexGitReadOnly } from './squad-codex';
 import {
-  limitReached, parseGateOutput, parsePlanOutput, parseWorkerOutput, shellProblem, shellStuck, summaryLimit, withTrailers, workerEffort, workerEfforts, workerModel, type ActivityKind, type WorkerEffort, type WorkerActivity, type WorkerMode, type WorkerRequest,
+  cannotClose, editsFiles, limitReached, parseGateOutput, parsePlanOutput, parseWorkerOutput, sameFolder, shellProblem, shellStuck, summaryLimit, withTrailers, workerEffort, workerEfforts, workerModel, type ActivityKind, type WorkerEffort, type WorkerActivity, type WorkerMode, type WorkerRequest,
   type WorkerResult, type WorkerSettings, type DroppedCommand
 } from './squad-worker';
 import type { FileChange, PushResult, RunWorktree, Worktrees } from './squad-worktree';
@@ -419,6 +419,11 @@ export interface WorkerHost {
   otherFolders?(): readonly string[];
   /** The team's knowledge repository, when one is chosen: its folder, which Lead and every worker may read, and the section that tells them so. */
   knowledge?(): Promise<{ root: string; context: string } | undefined>;
+  /**
+   * What git sees of a folder now, as a short text: Squad compares the knowledge repository before and after each
+   * worker. Undefined when the folder is no git repository or git did not answer.
+   */
+  fingerprint?(folder: string): Promise<string | undefined>;
   /** A CodeGraph excerpt relevant to the request, or undefined when unavailable. */
   codeContext?(request: string, signal: AbortSignal): Promise<string | undefined>;
   /** The folder holding a CodeGraph index workers may query, if enabled. */
@@ -533,6 +538,21 @@ export function formatTokens(tokens: number): string {
   if (!(tokens > 0)) return '';
   if (tokens < 1_000) return `${Math.round(tokens)} tokens`;
   return tokens < 999_500 ? `${(tokens / 1_000).toFixed(tokens < 99_950 ? 1 : 0)}k tokens` : `${(tokens / 1_000_000).toFixed(1)}M tokens`;
+}
+
+/** What the user reads when the knowledge repository did not look the same after a worker ran as before. */
+const knowledgeChanged = (root: string) => `The knowledge repository changed while this step ran. Workers must not change it: check ${basename(root) || root} with git status.`;
+
+/** What the person reads, once, when a worker runs without the knowledge repository because no rule could keep it unchanged. */
+const knowledgeWithheld = {
+  path: 'The knowledge repository was not given to this worker: its path holds a character the read-only rule cannot express.',
+  'holds-work': 'The knowledge repository was not given to this worker: it holds the worker\'s working directory, so the read-only rule would stop the worker\'s own edits.'
+};
+
+/** A worker's summary, then what Squad itself saw while the worker ran. The summary gives way when both do not fit. */
+function withNotices(summary: string, notices: readonly string[]): string {
+  const seen = [...new Set(notices)].join('\n');
+  return seen ? [summary.slice(0, Math.max(0, summaryLimit - seen.length - 1)), seen].filter(Boolean).join('\n') : summary;
 }
 
 function workerText(result: WorkerResult): string {
@@ -800,6 +820,8 @@ export class SquadChat {
   private stops = 0;
   /** When each account last reached its usage limit in this window, by account id. */
   private readonly limited = new Map<string, number>();
+  /** The knowledge folders this window already said it kept from a worker, with the reason, so it is said once. */
+  private readonly withheld = new Set<string>();
   readonly customizations: SquadCustomizations;
   readonly memory: SquadMemory;
   /** Set by the Squad view in a window that can merge, push, and deploy. */
@@ -1858,6 +1880,8 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     /** The step's account as planned. A step that fails after another account took it over goes back to it. */
     const planned = { profile: step.profile, accountId: step.accountId, revision: step.revision, pooled: step.pooled, model: step.model, resume: step.resume };
     let moved = false;
+    /** What Squad saw while the step's workers ran, such as a change in the knowledge repository. It goes on the step, after the summary. */
+    const notices: string[] = [];
     /** The merge this step has open in its worktree, until it is committed or undone. */
     let merging: { tree: RunTree; change: string; branch: string; conflicts: string[] } | undefined;
     /** Undoes the open merge. Returns what to tell the user when that fails; the next run of the step, or finishing the run, tries again. */
@@ -1965,7 +1989,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
                     allowed_commands: commands, environment_variables: environment,
                     changed_files: changed.length ? changed : undefined
                   })
-                }, [tree.repo]);
+                }, [tree.repo], notices);
               } catch (error) {
                 run.signal.throwIfAborted();
                 // The shell was probed until the step was refused; a start without the session would only probe again.
@@ -1973,7 +1997,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
                 request.onActivity = this.track(run, step.role, worker.name);
               }
             }
-            stdout ??= await this.work(request, [tree.repo]);
+            stdout ??= await this.work(request, [tree.repo], notices);
             run.signal.throwIfAborted();
             problems += run.live?.denied ?? 0;
             ranCommands += run.live?.commands ?? 0;
@@ -2033,6 +2057,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
             } : { ...result, summary: shorten(`${result.summary}${trouble || ' The merge was undone until the step continues.'}`, summaryLimit) };
           }
         }
+        if (notices.length) result = { ...result, summary: withNotices(result.summary, notices) };
         await this.memory.add(result.memory, step.role);
         // Saved under the account that wrote them, so every other account can read them later.
         const documents = result.artifacts.length ? await this.artifacts?.saveAll(result.artifacts, worker.name, id).catch(() => []) ?? [] : [];
@@ -2095,7 +2120,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       const trouble = await undoMerge();
       // The account that took the step over did not finish it, so the next run starts with the planned account again.
       const back = moved ? ` The step is back with ${planned.profile}.` : '';
-      const detail = `${run.signal.aborted ? 'Step stopped.' : error instanceof Error ? error.message : 'The step failed.'}${trouble}${back}`;
+      const detail = `${run.signal.aborted ? 'Step stopped.' : error instanceof Error ? error.message : 'The step failed.'}${trouble}${back}${[...new Set(notices)].map(notice => ` ${notice}`).join('')}`;
       // The reason replaces the summary of an earlier attempt, which no longer describes the step.
       await this.updateRun(id, saved => {
         Object.assign(saved.steps[index], { status: 'failed', summary: shorten(detail, 600), ms: elapsed(saved.steps[index]) }, moved ? { ...planned, tookOver: undefined } : {});
@@ -3000,18 +3025,50 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
   /**
    * Starts a Claude Code worker. It reads its working directory, `readDirs` and the shared artifacts, and it
    * gets the folder of every account so its rules can deny them: a worker must not reach another account's sign-in.
+   *
+   * The knowledge repository is the folder a person was told workers change nothing in. A Claude Code worker gets
+   * it only when rules can keep the worker from changing it (`cannotClose`); otherwise the worker does not get the
+   * folder under any name, is told nothing about it, and the person reads why, once. The other folders are passed
+   * on as they always were, with the same rules wherever a rule can express them.
+   *
+   * Rules do not bind a program that an allowed command starts, so the knowledge repository is also looked at
+   * before and after the run, also when the run fails. When the two looks differ, one notice goes to `notices`, or
+   * to the chat when the caller keeps none. Nothing is failed and nothing is put back. The notice names the run
+   * during which the change was seen, not who made it: steps of other runs work at the same time, and so does the user.
    */
-  private async work(request: WorkerRequest, readDirs: readonly string[] = []): Promise<string> {
+  private async work(request: WorkerRequest, readDirs: readonly string[] = [], notices?: string[]): Promise<string> {
     const listed = await this.host!.profiles().catch(() => undefined);
+    const codex = request.profile.provider === 'codex';
     // Claude Code reads only its working directory. For Codex the list is what keeps it out of the other accounts.
-    if (!listed && request.profile.provider === 'codex') throw new Error('The accounts could not be listed, so a Codex worker cannot be kept out of their folders. Try again.');
+    if (!listed && codex) throw new Error('The accounts could not be listed, so a Codex worker cannot be kept out of their folders. Try again.');
     const accounts = (listed ?? []).map(profile => profile.configDir).filter(Boolean);
     // The team's documents: every worker may read them, and is told where they are and where to start.
-    const knowledge = await this.host!.knowledge?.().catch(() => undefined);
-    const dirs = [...new Set([...readDirs, ...(knowledge ? [knowledge.root] : []), ...(this.artifacts ? [this.artifacts.dir] : [])])]
-      .filter(dir => dir && dir !== request.cwd && existsSync(dir));
-    const system = knowledge && existsSync(knowledge.root) ? `${request.system}\n\n${knowledge.context}` : request.system;
-    return this.host!.run({ ...request, system, ...(dirs.length ? { readDirs: dirs } : {}), ...(accounts.length ? { accounts } : {}) });
+    const found = await this.host!.knowledge?.().catch(() => undefined);
+    const knowledge = found && existsSync(found.root) ? found : undefined;
+    const editsIn = editsFiles(request.role, request.mode) ? request.cwd : undefined;
+    // Codex takes no rules: its sandbox decides where its commands write. A worker that only reads and works in the
+    // folder itself gets no rule for it either, and has no tool that edits.
+    const open = !knowledge || codex || (!editsIn && sameFolder(knowledge.root, request.cwd)) ? undefined : cannotClose(knowledge.root, editsIn);
+    const told = open ? undefined : knowledge;
+    if (knowledge && open && !this.withheld.has(`${open}:${knowledge.root}`)) {
+      this.withheld.add(`${open}:${knowledge.root}`);
+      await this.write(state => { state.entries.push({ author: 'Squad', text: knowledgeWithheld[open] }); }).catch(() => undefined);
+    }
+    const dirs = [...new Set([...readDirs, ...(told ? [told.root] : []), ...(this.artifacts ? [this.artifacts.dir] : [])])]
+      .filter(dir => dir && dir !== request.cwd && existsSync(dir) && !(open && knowledge && sameFolder(dir, knowledge.root)));
+    const system = told ? `${request.system}\n\n${told.context}` : request.system;
+    const look = async () => told && this.host!.fingerprint ? this.host!.fingerprint(told.root) : undefined;
+    const before = await look().catch(() => undefined);
+    try {
+      return await this.host!.run({ ...request, system, ...(dirs.length ? { readDirs: dirs } : {}), ...(accounts.length ? { accounts } : {}) });
+    } finally {
+      const after = before === undefined ? undefined : await look().catch(() => undefined);
+      if (told && before !== undefined && after !== undefined && after !== before) {
+        const notice = knowledgeChanged(told.root);
+        if (notices) notices.push(notice);
+        else await this.write(state => { state.entries.push({ author: 'Squad', text: notice }); }).catch(() => undefined);
+      }
+    }
   }
 
   private track(run: ActiveRun, role: Role, profile: string): (activity: WorkerActivity) => void {
