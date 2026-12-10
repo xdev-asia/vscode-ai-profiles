@@ -1460,3 +1460,32 @@ test('the audit entry of a confirmed services setting keeps the names of the var
   assert.deepEqual(confirmed.details.value, { api: { start: 'make db', env: { DATABASE_URL: '<DATABASE_URL>' } } });
   assert.doesNotMatch(JSON.stringify(audited), /hunter2/);
 });
+
+test('xdev_workflow_metrics reads the measured figures of each change from the runs this window keeps, and no baseline', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t);
+  const { changeFigures } = require('../dist/value.js');
+  const { chat, accounts, profiles } = await squadWith();
+  const now = Date.now(), hour = 3_600_000, minute = 60_000;
+  const tree = extra => ({ target: '.', branch: 'xdev/squad/x', commit: 'c0ffee', ...extra });
+  const passed = ended => ({ started: ended + minute, time: ended + 2 * minute, checks: [{ repo: '.', command: 'npm test', ok: true, code: 0, ms: 1, output: '' }] });
+  const step = (minutes, attempts, costUsd, ended) => ({ role: 'Implement', brief: 'b', profile: 'a', status: 'done', tests: '3 passed', attempts, costUsd, tokens: 100, ms: minutes * minute, ended });
+  const runs = [
+    { id: 'alone', request: 'r', prompt: 'Not pushed yet', time: now - 2 * hour, finished: now - hour, status: 'done', sessions: [], costUsd: 0.4, steps: [step(20, 1, 0.4, now - hour)], trees: [tree()] },
+    { id: 'a1', request: 'r', prompt: 'First', time: now - 8 * hour, finished: now - 6 * hour, status: 'done', sessions: [], costUsd: 1.75,
+      steps: [step(30, 2, 1.5, now - 6 * hour)], trees: [tree({ pushed: { time: now - 5 * hour, url: 'https://git.example.com/mr/1' } })], verify: passed(now - 6 * hour) }
+  ];
+  const workflow = { id: 'wf-1', brief: 'Readiness probe', approved: [], version: 2, time: now - 10 * hour, runs: ['a1'] };
+  await chat.storage.update('squadChat.v1', { entries: [], runs, workflow });
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, { level: () => 'off', audit: () => assert.fail('reading is not a change') }));
+
+  const result = await call('workflow_metrics');
+  assert.deepEqual(Object.keys(result), ['changes', 'note']);
+  assert.equal(result.note, 'The baseline and the saving are kept on the operations web, on the page Giá trị.');
+  assert.deepEqual(result.changes, JSON.parse(JSON.stringify(changeFigures(runs, workflow))), 'the figures the operations web is held equal to');
+  // Five hours from the start to the push, for 30 minutes of work; the cost of the run is larger than its steps'.
+  assert.deepEqual(result.changes.map(row => [row.kind, row.id, row.leadMs, row.workerMs, row.waitMs, row.costUsd, row.tries, row.check, row.counted, row.reason]), [
+    ['run', 'alone', null, 20 * minute, null, 0.4, 1, 'unchecked', false, 'notDelivered'],
+    ['workflow', 'wf-1', 5 * hour, 30 * minute, 5 * hour - 30 * minute, 1.75, 2, 'passed', true, null]
+  ]);
+  assert.doesNotMatch(JSON.stringify(result.changes), /baseline|saved|faster|rate/i, 'no baseline and no saving');
+});
