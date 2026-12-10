@@ -48,12 +48,15 @@ test('a full entry gets the defaults, ${runId} in every command and value, and t
 });
 
 test('names that would hand a worker another identity or path are refused, and the whole service is left unused', () => {
-  for (const name of ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CONFIG_DIR', 'PATH', 'Path', 'HOME', 'USERPROFILE', 'NODE_OPTIONS']) {
+  for (const name of ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CONFIG_DIR', 'PATH', 'HOME', 'USERPROFILE', 'NODE_OPTIONS']) {
     assert.ok(envNameProblem(name), `${name} is refused`);
     const read = readService({ api: { start: 'make db', env: { OK: '1', [name]: 'x' } } }, 'api', runId);
     assert.equal(read.service, undefined);
     assert.match(read.problem, new RegExp(`xdevAi\\.squad\\.services\\["api"\\] is not used: .*${name}`, 'i'));
   }
+  // Another case of a name is the same variable on Windows only.
+  assert.ok(envNameProblem('Path', 'win32'), 'Path is refused on Windows');
+  assert.equal(envNameProblem('Path', 'linux'), undefined);
   assert.equal(envNameProblem('DATABASE_URL'), undefined);
   assert.match(envNameProblem('1ABC'), /not a variable name/);
   assert.match(envNameProblem('A-B'), /not a variable name/);
