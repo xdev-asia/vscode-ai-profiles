@@ -32,6 +32,7 @@ import { skillDescriptionLimit, skillInstructionsLimit, skillNameLimit } from '.
 import { defaultSkills, taskSkillPrefix } from './default-skills';
 import type { TranscriptItem } from './squad-transcript';
 import { highestUse } from './usage-status';
+import { changeFigures } from './value';
 import { stagesOf, workflowStage, workflowBriefLimit, workflowMaxStages, workflowOutputLimit } from './workflow';
 
 const providerId = 'xdevAi.mcp';
@@ -439,6 +440,11 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
     }, ['workflowId', 'step']),
     workflowTool('workflow_report', 'Read a Markdown report of the SDLC workflow: stages, requirement traceability, runs, branches, checks, and release commits.', true,
       {}, () => ({ report: squad.workflowReport() })),
+    workflowTool('workflow_metrics', 'Read the measured figures of each change of this window, the newest first: a change is a workflow with its runs, the tasks of one parallel plan, or a run alone, from the runs this machine keeps (at most 10) and the current workflow. Each has requestedAt (the workflow start, else the plan approval: requestedFrom), deliveredAt (the last merge or push after the last commit, null until every run that needs it is merged or pushed), leadMs, workerMs (the longest run’s step time), waitMs (lead time minus worker time: the most it waited for a person, nights included), costUsd (costMissing when a step reports tokens and no cost), tries, steps, check, counted (delivered and its checks passed), and reason (why not counted). It returns no baseline and no saving: those are kept on the operations web.', true,
+      {}, () => {
+        const { runs, workflow } = squad.snapshot();
+        return { changes: changeFigures(runs, workflow), note: 'The baseline and the saving are kept on the operations web, on the page Giá trị.' };
+      }),
     workflowTool('workflow_request_approval', 'Ask a human to approve the saved draft in VS Code. Call only when expressly requested by the user. If declined or cancelled, do not retry.', false,
       stageArgs, async ({ workflowId, step }, signal) => {
         const { workflow, busy } = squad.snapshot();

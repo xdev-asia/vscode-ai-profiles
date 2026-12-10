@@ -8,6 +8,7 @@ import type { AuditEntry } from './audit';
 import type { Overview } from './overview';
 import { shownCheck } from './run-check';
 import type { RunRecord } from './squad-chat';
+import { deliveryTime } from './value';
 import { stagesOf, type Workflow } from './workflow';
 
 export const observeTokenPattern = /^xdo_[A-Za-z0-9_-]{43}$/;
@@ -47,6 +48,15 @@ export interface ObservePayload {
      * sent for an active run or a run without a worktree.
      */
     check?: { state: string; reasons: string[]; actions?: ('merge' | 'push')[] };
+    /**
+     * For the value page: when the run was delivered (`deliveryTime()`: every worktree merged or pushed after its last
+     * commit), the parallel plan it is a task of, the run it was merged into, and its cost with the reviews of an AI
+     * approver. Each is left out when the run has none.
+     */
+    deliveredAt?: string;
+    batch?: string;
+    combinedInto?: string;
+    costUsd?: number;
     /** `account` is the AI account the step ran on, with an email address in its name shortened. */
     steps: { role: string; model: string; effort: string; status: string; attempts: number; costUsd: number; tokens: number; ms: number; account?: string }[];
   }[];
@@ -157,6 +167,17 @@ export function observeDocuments(workflow: Workflow | undefined, report?: string
   return documents;
 }
 
+/** The four fields of a run that the value page reads: two ids, one time and one number, each only when the run has it. */
+function valueFields(run: RunRecord): Pick<ObservePayload['runs'][number], 'deliveredAt' | 'batch' | 'combinedInto' | 'costUsd'> {
+  const delivered = deliveryTime(run);
+  return {
+    ...(delivered !== undefined ? { deliveredAt: new Date(delivered).toISOString() } : {}),
+    ...(run.batch ? { batch: run.batch } : {}),
+    ...(run.combinedInto ? { combinedInto: run.combinedInto } : {}),
+    ...(typeof run.costUsd === 'number' && Number.isFinite(run.costUsd) ? { costUsd: Number(run.costUsd.toFixed(4)) } : {})
+  };
+}
+
 /** What this window sends: the runs with each step's role, model, effort, state and use, the workflow's stage, quotas, and audit entries. */
 export function observePayload(source: ObserveSource): ObservePayload {
   const now = source.now ?? Date.now();
@@ -184,6 +205,7 @@ export function observePayload(source: ObserveSource): ObservePayload {
       startedAt: new Date(run.time).toISOString(), finishedAt: iso(run.finished), branch: run.trees?.[0]?.branch,
       note: note ? clip(redactSecrets(note), 200) : undefined,
       mergeRequest: run.trees?.map(tree => tree.pushed?.url).find(Boolean), verify, ...(check ? { check } : {}),
+      ...valueFields(run),
       steps: run.steps.map(item => {
         const ran = Boolean(item.attempts || item.costUsd || item.tokens || item.ms);
         return {
@@ -297,6 +319,7 @@ export function observeConsent(options: { activity: boolean; documents: boolean;
   return [
     'Sent for this project: run titles; each step’s role, model, effort, state, tokens, cost, time and the name of the account it ran on; the question of a blocked step and the summary of a failed one; '
       + 'branch names and merge request links; the workflow’s title and stage; account names with their quota percentages; and the audit log’s actions without their details.',
+    'For each run also when it was merged or pushed after its last commit, the id of its parallel plan and of the run it was merged into, and its whole cost, so the web can show what each change took.',
     options.activity ? 'Also the live log of working steps: the files a worker reads and edits, its searches, and the commands it runs, with common secret shapes hidden.' : '',
     options.documents ? 'Also the approved result of each workflow stage and the SDLC report.' : '',
     options.library ? 'Also this project’s skills, Squad memory, and shared artifacts. Teammates’ skills, notes, and artifacts come down to this machine, and your agents receive those skills and notes as instructions. '

@@ -45,6 +45,8 @@ const ROLES = ['Implement', 'Review', 'Tests'], SERIES = { Implement: '--s1', Re
 const STAGES = ['Requirements', 'Design', 'Plan', 'Build', 'Verify', 'Release'];
 const EMPTY = { now: Date.now(), today: '', me: {}, projects: [], members: [], runs: [], workflows: [], accounts: [], audit: [], daily: [], machines: [], storage: { keep: {}, library: {} } };
 let S = EMPTY, fetchedAt = 0, stateText = '', lastOk = 0, lastPoll = 0, LIB = null, libAt = 0, ADMIN = null;
+/* Trang Giá trị: số liệu của bộ lọc đang chọn, do máy chủ tính (GET /api/value). `query` nói số liệu thuộc bộ lọc nào. */
+let VALUE = null, valueAt = 0, valueWant = '', valueSeq = 0;
 let NAMES = new Map(), PROJECT = new Map();
 const nowMs = () => S.now + (performance.now() - fetchedAt);
 const mins = time => time ? Math.max(0, Math.round((nowMs() - time) / 60000)) : Infinity;
@@ -374,6 +376,55 @@ const VIEWS = {
         accounts.length > 0 && now.tokens - counted.tokens > 0.5 && el('p', { class: 'sub', style: 'font-size:12px', text: `${compact(now.tokens - counted.tokens)} token còn lại thuộc các bước không ghi tài khoản, hoặc tài khoản của người bạn không được xem.` })),
       card('c6', 'Theo thành viên', null, rank(per('m', nameOf))), card('c6', 'Theo dự án', null, rank(per('p', projectOf))),
       card('', 'Theo role, model và effort', null, table([['Role · model · effort'], [top.unit === usd ? 'Chi phí' : 'Token', true], ['Tỉ lệ', true]], top.rows.map(row => ({ cells: [row.label, top.unit(row.value), Math.round(row.value / top.whole * 100) + '%'] }))))
+    ];
+  }],
+  value: ['Giá trị', () => {
+    // Mọi con số do máy chủ tính (valueRows trong server/value.cjs), trang chỉ hiển thị. Đổi bộ lọc là tải số liệu của bộ lọc mới.
+    const query = valueQuery();
+    if (VALUE?.query !== query) void loadValue();
+    if (VALUE?.query !== query || !VALUE.rows) return [card('', 'Giá trị', null, VALUE?.query === query && VALUE.error ? el('p', { class: 'note bad', text: VALUE.error }) : nothing('Đang tải…'))];
+    const { rows, totals, baseline } = VALUE, one = VALUE.project !== 'all', priced = one && Boolean(baseline), can = VALUE.canSet && one;
+    const dur = ms => ms == null ? '–' : ms < 60000 ? (ms > 0 ? 'dưới 1 phút' : '0 phút') : span(Math.round(ms / 60000));
+    const hrs = value => value == null ? '–' : `${value.toFixed(1)} giờ`;
+    const num = value => value.toLocaleString('en-US', { maximumFractionDigits: 4 });
+    const cash = value => value == null ? '–' : `${value.toLocaleString('en-US', { maximumFractionDigits: 2 })} ${baseline.currency}`;
+    const stamp = text => { const at = new Date(text); return `${pad(at.getDate())}/${pad(at.getMonth() + 1)} ${pad(at.getHours())}:${pad(at.getMinutes())}`; };
+    // Ô tiết kiệm nói vì sao trống: chưa có baseline, hay thay đổi không được tính.
+    const savings = row => !baseline ? Array(3).fill('Chưa có baseline') : !row.counted ? Array(3).fill(VALUE_WHY[row.reason] ?? '')
+      : [row.fasterHours == null ? '' : hrs(row.fasterHours), hrs(row.savedHours), row.costMissing ? 'Thiếu chi phí' : cash(row.savedMoney)];
+    const columns = [['Thay đổi'], ['Yêu cầu → MR', true], ['Worker chạy', true], ['Chờ người (tối đa)', true], ['Chi phí AI', true], ['Lần thử', true], ['Kiểm tra'],
+      ...(one ? [['Nhanh hơn baseline', true], ['Giờ tiết kiệm', true], ['Tiền tiết kiệm', true]] : [])];
+    return [
+      el('div', { class: 'tiles' },
+        stat('Thay đổi được tính', String(totals.counted), `Đã giao và kiểm tra Đạt · trên ${totals.changes} thay đổi`),
+        stat('Yêu cầu → MR (trung vị)', totals.leadMedianMs == null ? 'Chưa có' : dur(totals.leadMedianMs), 'Của các thay đổi được tính'),
+        stat('Chi phí AI', usd(totals.costUsd), `Của các thay đổi được tính · mọi thay đổi: ${usd(totals.costAllUsd)}`),
+        stat('Chờ người (tối đa)', dur(totals.waitMs), 'Cộng trên các thay đổi được tính'),
+        stat('Giao khi chưa kiểm', String(totals.overridden), 'Đã merge hoặc push khi chưa kiểm; không được tính'),
+        priced && [
+          stat('Nhanh hơn baseline (trung vị)', baseline.leadHours ? hrs(totals.fasterMedianHours) : '–', baseline.leadHours ? 'Giờ trên đồng hồ của baseline − Yêu cầu → MR' : 'Baseline chưa có giờ trên đồng hồ'),
+          stat('Giờ tiết kiệm (tối thiểu, theo số đo)', hrs(totals.savedHours), 'Giờ người của baseline − Chờ người'),
+          stat('Tiền tiết kiệm (theo số đo)', cash(totals.savedMoney), `Chưa gồm chi phí các lượt của Lead.${totals.moneyLeftOut ? ` ${totals.moneyLeftOut} thay đổi thiếu chi phí không được cộng.` : ''}`)
+        ]),
+      card('', `Thay đổi trong ${VALUE.days} ngày · ${rows.length}`, el('a', { class: 'btn', id: 'value-csv', href: `/api/value.csv?${query}`, download: '', text: 'Tải CSV' }),
+        table(columns, rows.map(row => ({ cells: [
+          two(row.title, `${row.kind === 'workflow' ? 'Workflow' : 'Run'} · ${projectOf(row.p)} · ${nameOf(row.m)} · yêu cầu ${stamp(row.requestedAt)}${row.requestedFrom === 'plan' ? ' (từ lúc duyệt plan)' : ''}`
+            + ` · ${row.deliveredAt ? `giao ${stamp(row.deliveredAt)}` : VALUE_WHY[row.reason] ?? 'Chưa giao'}`),
+          dur(row.leadMs), dur(row.workerMs), dur(row.waitMs), row.costMissing ? two('Thiếu chi phí', `đã biết ${usd(row.costUsd)}`) : usd(row.costUsd),
+          `${row.tries} lần · ${row.steps} bước`, checkWords({ state: row.check, actions: row.actions }), ...(one ? savings(row) : [])
+        ] })), 'Chưa có thay đổi nào trong phạm vi lọc này.')),
+      card('c5', 'Baseline của dự án', can ? el('span', { class: 'acts' }, el('button', { class: 'btn', type: 'button', id: 'value-baseline', text: 'Đặt baseline', onclick: () => baselineForm() }),
+        baseline && el('button', { class: 'btn danger', type: 'button', id: 'value-clear', text: 'Bỏ', title: 'Bỏ baseline của dự án', onclick: () => void clearBaseline() })) : null,
+        !one ? el('p', { class: 'note', text: 'Chọn một dự án để xem tiết kiệm so với baseline.' })
+          : baseline ? [el('dl', { class: 'kv' },
+            el('dt', { text: 'Giờ người' }), el('dd', { text: `${num(baseline.hours)} giờ mỗi thay đổi` }),
+            el('dt', { text: 'Giờ trên đồng hồ' }), el('dd', { text: baseline.leadHours ? `${num(baseline.leadHours)} giờ từ yêu cầu đến MR` : 'Chưa nhập' }),
+            el('dt', { text: 'Giá một giờ' }), el('dd', { text: `${num(baseline.rate)} ${baseline.currency}` }),
+            el('dt', { text: '1 USD bằng' }), el('dd', { text: `${num(baseline.usdRate)} ${baseline.currency}` }),
+            el('dt', { text: 'Người đặt' }), el('dd', { text: `${baseline.by} · ${ago(mins(baseline.at))}` })),
+          el('p', { class: 'sub', style: 'font-size:12px;margin:8px 0 0', text: 'Một baseline cho mọi thay đổi của dự án.' })]
+            : el('p', { class: 'note', text: `Chưa có baseline. ${can ? 'Bấm Đặt baseline' : 'Admin hoặc Lead của dự án đặt baseline'}: số giờ người và số giờ trên đồng hồ một thay đổi mất trước khi có công cụ, giá một giờ người và tỷ giá. Một baseline cho mọi thay đổi của dự án.` })),
+      card('c7', 'Cách tính', null, el('ul', { class: 'how' }, VALUE_HOW.map(text => el('li', { text }))))
     ];
   }],
   library: ['Thư viện', () => {
@@ -755,6 +806,8 @@ function go(next) {
   view = next; closeDrawer(); render(); scrollTo(0, 0);
   if (next === 'library') void loadLibrary(true);
   if (next === 'admin') void reloadAdmin().catch(() => undefined);
+  // Trang đã có số liệu của bộ lọc này thì hỏi lại; chưa có thì lúc vẽ đã hỏi.
+  if (next === 'value' && VALUE?.query === valueQuery()) void loadValue(true);
 }
 function options(select, first, list) {
   const signature = JSON.stringify([first, list]);
@@ -810,6 +863,70 @@ async function loadLibrary(force) {
     if (view === 'library') render();
   } catch { /* Shown as still loading; the next round tries again. */ }
 }
+/* Trang Giá trị: vì sao ô tiết kiệm trống, và cách tính từng con số. */
+const VALUE_WHY = { active: 'Chưa xong', notDelivered: 'Chưa giao', unknownDelivery: 'Không rõ lúc giao', failed: 'Kiểm tra hỏng', unchecked: 'Chưa kiểm', overridden: 'Giao khi chưa kiểm' };
+const VALUE_HOW = [
+  'Một thay đổi là các run của một dự án và một người cùng thuộc một yêu cầu: cùng một workflow, cùng một plan chạy song song, hoặc đã gộp vào nhau. Run không thuộc gì là một thay đổi riêng. Thay đổi vào kỳ theo lúc giao; chưa giao thì theo lúc xong, rồi lúc bắt đầu.',
+  'Lúc yêu cầu: lúc workflow bắt đầu; thay đổi không có workflow thì từ lúc duyệt plan. Lúc giao: lần merge hoặc push cuối cùng của các run cần giao, khi mọi worktree đã merge hoặc push sau lần commit cuối của run. Run đã gộp vào một run khác của thay đổi thì giao cùng run đó.',
+  'Yêu cầu → MR = lúc giao − lúc yêu cầu, theo giờ và phút.',
+  'Worker chạy = thời gian các bước của một run cộng lại, lấy run dài nhất.',
+  'Chờ người (tối đa) = Yêu cầu → MR − Worker chạy, không dưới 0: mọi lúc giữa yêu cầu và lúc giao mà không worker nào của thay đổi làm việc. Các bước của một run chạy lần lượt, nên phép trừ đúng cho một run; nhiều run thì chỉ trừ run dài nhất, nên run chạy chồng nhau không làm thời gian chờ nhỏ đi.',
+  'Mọi cửa duyệt nằm trong thời gian chờ: plan, bản nháp từng giai đoạn, lúc bắt đầu từng bước, câu hỏi của bước bị chặn, cảnh báo khi merge. Vì vậy đó là mức trên của thời gian thay đổi chờ một người, và thời gian ấy là mức trên của sự chú ý của người đó, không phải sự chú ý. Nó gồm cả các lượt của Lead, lệnh verify, dựng worktree, ban đêm, cuối tuần và lúc máy tắt. Thay đổi không có workflow tính từ lúc duyệt plan: viết yêu cầu và đọc plan không nằm trong đó. Việc một người làm trên thay đổi trong lúc worker chạy thì không đo được.',
+  'Chi phí AI = tổng của các run, mỗi run lấy số lớn hơn giữa chi phí của run (gồm các lượt review của AI) và tổng chi phí các bước, theo USD. “Thiếu chi phí” khi một bước có token mà chi phí bằng 0.',
+  'Lần thử = tổng số lần chạy các bước, kèm số bước đã chạy.',
+  'Kiểm tra = trạng thái xấu nhất của các run cần giao, từ xấu đến tốt: Hỏng, Chưa kiểm, Giao khi chưa kiểm, Đạt. Run không có trạng thái kiểm tra tính là Chưa kiểm.',
+  'Được tính: thay đổi đã giao và kiểm tra Đạt. Không tính: còn run đang chạy, chưa merge hoặc push, kiểm tra Hỏng hoặc Chưa kiểm, và Giao khi chưa kiểm: đã merge hoặc push khi chưa có gì kiểm tra.',
+  'Nhanh hơn baseline = giờ trên đồng hồ của baseline − Yêu cầu → MR theo giờ. Cả hai là giờ trên đồng hồ, một bên nhập, một bên đo. Nên nêu con số này trước.',
+  'Giờ tiết kiệm (tối thiểu, theo số đo) = giờ người của baseline − Chờ người (tối đa) theo giờ. Chờ người là mức trên của thời gian của người, nên đây là mức ít nhất thay đổi tiết kiệm được; thay đổi chờ qua đêm có thể dưới 0.',
+  'Tiền tiết kiệm (theo số đo) = Giờ tiết kiệm × giá một giờ người − Chi phí AI × số tiền của 1 USD. Không tính cho thay đổi thiếu chi phí. Chưa gồm chi phí các lượt của Lead.',
+  'Một baseline cho mọi thay đổi của dự án. Tổng là phép cộng thẳng trên các thay đổi được tính; số âm giữ nguyên.'
+];
+const valueQuery = () => `w=${SPACE}&days=${F.range}&project=${encodeURIComponent(F.project)}&member=${encodeURIComponent(F.member)}`;
+/* Tải số liệu của bộ lọc đang chọn. Không ép thì không hỏi lại khi đang hỏi, hoặc khi số liệu chưa quá 30 giây. Chỉ câu trả lời mới nhất được dùng. */
+async function loadValue(force) {
+  const query = valueQuery();
+  if (!force && (valueWant === query || (VALUE?.query === query && Date.now() - valueAt < 30000))) return;
+  const ticket = ++valueSeq;
+  valueWant = query; valueAt = Date.now();
+  let next;
+  try {
+    const { data, text } = await api(`/api/value?${query}`);
+    next = VALUE?.query === query && VALUE.text === text ? VALUE : { ...data, text, query };
+  } catch (error) {
+    if (error instanceof Unauthorized) return;
+    // Một lần hỏi lỗi không xoá số liệu đang hiện của cùng bộ lọc.
+    next = VALUE?.query === query && VALUE.rows ? VALUE : { query, error: error.message };
+  } finally {
+    if (ticket === valueSeq) valueWant = '';
+  }
+  if (ticket !== valueSeq || next === VALUE) return;
+  VALUE = next;
+  if (view === 'value') render();
+}
+/* Baseline của dự án: Admin hoặc Lead nhập. Máy chủ kiểm từng số và giữ người đặt, lúc đặt. */
+function baselineForm() {
+  const project = VALUE.project, now = VALUE.baseline;
+  const number = (label, name, attrs) => field(label, { name, type: 'number', step: 'any', min: 0, autocomplete: 'off', value: now?.[name] ?? '', ...attrs });
+  form(`Baseline của ${projectOf(project)}`, 'Một baseline cho mọi thay đổi của dự án. Lấy số từ hồ sơ công việc trước khi có công cụ, và nêu nguồn khi báo cáo.', [
+    number('Giờ người một thay đổi mất trước khi có công cụ, từ yêu cầu đến merge request mở', 'hours', { required: true, max: 10000 }),
+    number('Giờ trên đồng hồ từ yêu cầu đến merge request, kể cả đêm và cuối tuần (không bắt buộc)', 'leadHours', { max: 100000 }),
+    number('Giá một giờ người', 'rate', { required: true, max: 1e9 }),
+    field('Tiền tệ (ba chữ in hoa)', { name: 'currency', required: true, maxlength: 3, autocomplete: 'off', value: now?.currency ?? 'VND' }),
+    number('1 USD bằng bao nhiêu đơn vị tiền này (USD là 1)', 'usdRate', { required: true, max: 1e6 }),
+    el('p', { class: 'note', text: 'Mọi vai trò xem được các số này: con số mà đầu vào bị giấu thì không kiểm lại được. Baseline mới đổi tiết kiệm của mọi thay đổi; baseline cũ không được giữ.' })
+  ], 'Lưu baseline', async data => {
+    const read = name => String(data.get(name) ?? '').trim(), lead = read('leadHours');
+    await api('/api/value/baseline', {
+      project, hours: Number(read('hours')), ...(lead ? { leadHours: Number(lead) } : {}), rate: Number(read('rate')), currency: read('currency').toUpperCase(), usdRate: Number(read('usdRate'))
+    }, 'PUT');
+    closeDrawer();
+    await loadValue(true);
+  });
+}
+async function clearBaseline() {
+  if (!confirm(`Bỏ baseline của ${projectOf(VALUE.project)}? Trang thôi tính tiết kiệm cho dự án này đến khi đặt lại.`)) return;
+  try { await api('/api/value/baseline', { project: VALUE.project, clear: true }, 'PUT'); await loadValue(true); } catch (error) { alert(error.message); }
+}
 /* Máy chủ báo ngay khi có thay đổi (server-sent events). Không có đường báo này thì trang tự hỏi lại theo chu kỳ như trước. */
 let stream = null, streamTried = 0, wake = 0;
 const linked = () => stream?.readyState === 1;
@@ -822,6 +939,7 @@ function soon() {
     refresh().catch(() => undefined);
     void shown?.load?.();
     if (view === 'library') void loadLibrary(true);
+    if (view === 'value') void loadValue(true);
   }, Math.max(0, 400 - (Date.now() - lastPoll)));
 }
 function listen() {
@@ -837,6 +955,7 @@ function unlisten() { stream?.close(); stream = null; clearTimeout(wake); wake =
 function signedOut() {
   unlisten();
   user = undefined; S = EMPTY; stateText = ''; LIB = ADMIN = null; SPACES = []; SPACE = '';
+  VALUE = null;
   closeDrawer();
   $('#app').hidden = true;
   void showLogin();
@@ -864,6 +983,7 @@ async function switchSpace(id) {
   unlisten(); closeDrawer();
   openSpace(id);
   S = EMPTY; stateText = ''; LIB = ADMIN = null;
+  VALUE = null;
   $('#f-project').value = 'all'; $('#f-member').value = 'all';
   await refresh(true);
   listen();
@@ -927,6 +1047,7 @@ setInterval(() => {
   // Khi máy chủ đang báo thay đổi, hỏi theo chu kỳ chỉ còn để phòng một tin bị lỡ.
   if (Date.now() - lastPoll >= (linked() ? 30000 : view === 'monitor' || shown ? 3000 : 10000)) refresh().catch(() => undefined);
   if (view === 'library') void loadLibrary();
+  if (view === 'value') void loadValue();
 }, 1000);
 const query = new URLSearchParams(location.search);
 let savedTheme = 0;

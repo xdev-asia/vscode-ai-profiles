@@ -12,7 +12,7 @@ It is one Node.js program without dependencies. It is not part of the extension 
 node server/demo.cjs
 ```
 
-Open `http://127.0.0.1:8788` and sign in as `admin`, `linh`, `khoa` or `guest` with the password it prints. The data lives in a temporary folder that is removed when you stop it. One sample step keeps working, so **Giám sát** shows a log that moves.
+Open `http://127.0.0.1:8788` and sign in as `admin`, `linh`, `khoa` or `guest` with the password it prints. The data lives in a temporary folder that is removed when you stop it. One sample step keeps working, so **Giám sát** shows a log that moves. In **Giá trị**, choose `shop-api` to see its changes against a sample baseline.
 
 ## Run it
 
@@ -74,7 +74,7 @@ In **Quản trị**, with the workspace open:
 | Admin | Everything in the workspace, and manages its users, machines, and projects. |
 | Lead | Every figure of the projects it is given (all by default). Keeps the library the workspace shares. |
 | Member | The projects its own machines send, and projects an admin adds. Teammates' runs in those projects, but only its own accounts and audit entries. |
-| Viewer | Overview and cost. No logs, stage documents, artifact content, or skill instructions. |
+| Viewer | Overview, cost, and value with the baseline. No logs, stage documents, artifact content, or skill instructions. |
 
 ### Connect a machine
 
@@ -102,12 +102,26 @@ Each project is agreed to by itself. Settings in `.vscode/settings.json` alone s
 
 MCP clients can read these settings but not change them. Over MCP: `xdev_observe_status`, `xdev_observe_push`, `xdev_observe_sync_library`.
 
+## The value page
+
+**Giá trị** shows what each change took, as the machines measured it, and what it saved against a baseline the team entered. Every role sees it for the projects it may see, the money and the rate included: a figure whose inputs are hidden cannot be checked.
+
+- A change is the runs of one request: a workflow with its runs, the tasks of one parallel plan, or a run alone, each with the runs that were merged into one of its own. A plan of three tasks meets the baseline once.
+- For each change: **Yêu cầu → MR**, from the start of the workflow (without one, from the approval of the plan) to the last merge or push after the last commit; **Worker chạy**, the step time of its longest run; **Chờ người (tối đa)**, the lead time without the worker time, nights and weekends included, so the most it waited for a person; **Chi phí AI**; **Lần thử**; and **Kiểm tra**, the worst check of its runs. A change is in the period by when it was delivered.
+- A change is counted when every run that needs it was merged or pushed after its last commit and its check passed. One that was merged or pushed while unchecked is listed with its figures and not counted. Each change that is not counted says why: still working, not delivered, delivered by a version that kept no time, failed, or unchecked.
+- An Admin, or a Lead of the project, sets one baseline per project with **Đặt baseline**: the person-hours a change took before the tool, optionally its hours on the clock from the request to the merge request, the cost of a person-hour, its currency, and how much of it one US dollar is. The page shows who set it and when. Removing the project removes it.
+- With one project chosen: **Nhanh hơn baseline** is the hours on the clock less the lead time; **Giờ tiết kiệm** is the person-hours less the wait, the least the change saved; **Tiền tiết kiệm** is the hours saved times the rate, less the AI cost times the dollar rate. A value below zero is shown as it is, and the totals are plain sums. Lead's own turns are on no run, so the AI cost is too low by them.
+- **Tải CSV** downloads the same rows, for up to two years, with times in UTC. A cell that starts like a formula gets a leading `'`.
+
+Over MCP, `xdev_workflow_metrics` returns the measured figures of the changes the window keeps, without a baseline or a saving.
+
 ## What is sent
 
 Always, for a connected project:
 
 - Run titles; each step's role, model, effort, state, tries, tokens, cost and time; the question of a blocked step and the summary of a failed one; branch names and merge request links.
 - The check state of a finished run that has a worktree and up to five reasons for it (that no verify command ran, or which step reported no tests). Failed verify commands are sent as a count, never as the text of a command. For a run that was merged or pushed anyway: which of the two, or both.
+- For each run, when it was merged or pushed after its last commit, the id of its parallel plan and of the run it was merged into, and its whole cost with the reviews of an AI approver: two ids, one time and one number, for **Giá trị**. An older version of the extension sends none of them, and its changes show no lead time.
 - The workflow's title, stages and current stage.
 - Account names with their quota percentages. An email address in a name is shortened to its first letter and domain.
 - The audit log's actions, with who did them and whether they worked. Not their details.
@@ -174,7 +188,7 @@ Everything is in the data folder. Back it up as files; stop the server or copy `
 | Library | Until a member deletes the item in VS Code, or an Admin or a Lead takes a shared item back |
 | Users, machines, and workspaces (`users.json`) | Passwords as scrypt hashes, tokens as SHA-256 hashes |
 
-Removing a user from a workspace ends the tokens of the machines that person connected to it; what they sent stays. An account that is in no workspace any more is removed. **Xoá** on a project in **Quản trị** removes its runs, logs, workflows, stage documents, daily figures, and library; a machine that still sends the project brings it back with the runs that machine still has.
+Removing a user from a workspace ends the tokens of the machines that person connected to it; what they sent stays. An account that is in no workspace any more is removed. **Xoá** on a project in **Quản trị** removes its runs, logs, workflows, stage documents, daily figures, baseline, and library; a machine that still sends the project brings it back with the runs that machine still has.
 
 ## Security
 

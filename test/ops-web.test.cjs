@@ -127,7 +127,7 @@ test('the page shows every view, and text a machine sent is never read as markup
   assert.equal(page.document.getElementById('title').textContent, 'Điều hành');
   assert.match(page.document.getElementById('who-name').textContent, /^Admin <img/, 'the name is shown as it was typed');
   const labels = [...page.document.querySelectorAll('#nav button')].map(item => item.firstChild.textContent);
-  assert.deepEqual(labels, ['Điều hành', 'Giám sát', 'Run', 'Chi phí', 'Thư viện', 'Lưu trữ', 'Audit', 'Quản trị']);
+  assert.deepEqual(labels, ['Điều hành', 'Giám sát', 'Run', 'Chi phí', 'Giá trị', 'Thư viện', 'Lưu trữ', 'Audit', 'Quản trị']);
   assert.match(page.text(), /2 run đang mở/);
   assert.match(page.text(), /Which\? <img/);
 
@@ -135,6 +135,7 @@ test('the page shows every view, and text a machine sent is never read as markup
   for (const label of labels) {
     await page.go(label);
     if (label === 'Thư viện') await page.until(() => /Skill <img/.test(page.text()), 'the library');
+    if (label === 'Giá trị') await page.until(() => /Cách tính/.test(page.text()), 'the value page');
     if (label === 'Quản trị') await page.until(() => /PC <i>1<\/i>/.test(page.text()), 'the admin lists');
     seen[label] = page.text();
     assert.ok(seen[label].length > 40, `${label} is empty`);
@@ -149,6 +150,7 @@ test('the page shows every view, and text a machine sent is never read as markup
   assert.match(seen['Điều hành'], /Acc <img[^·]*· max · Admin <img[^·]*· 1\.0K token/, 'the quota of an account names its tokens');
   assert.match(seen['Thư viện'], /Note <img/);
   assert.match(seen['Thư viện'], /Design doc/);
+  assert.match(seen['Giá trị'], /Flow <img/, 'a change is named by its workflow, as text');
   assert.match(seen['Lưu trữ'], /Flow <img/);
   assert.match(seen.Audit, /squad_run_step/);
   assert.match(seen['Quản trị'], /guest/);
@@ -504,4 +506,70 @@ test('a run shows its check state in words with its reasons as text, and a run w
   assert.match((await show('Passed one')).textContent, /^Đạt/);
   assert.equal(await show('Old extension'), undefined, 'a run without a check has no row');
   assert.deepEqual(page.problems, []);
+});
+
+test('the value page shows what each change took as text, a saving once a project has a baseline, and only an admin or a lead sets it', { timeout: 60_000 }, async t => {
+  const { open, send } = await site(t);
+  const now = Date.now(), hour = 3_600_000, ago = hours => new Date(now - hours * hour).toISOString();
+  const run = (id, title, extra) => ({
+    id, title, status: 'done', state: 'done', step: 0, startedAt: ago(5), finishedAt: ago(4), branch: `xdev/squad/${id}`,
+    steps: [{ role: 'Implement', model: 'opus', effort: 'high', status: 'done', attempts: 1, costUsd: 1, tokens: 100, ms: hour }], ...extra
+  });
+  assert.equal((await send('/api/ingest', {
+    v: 1, extension: '0.41.0', project, planTasks: 0,
+    runs: [run('val-ok', `Delivered ${hostile}`, { deliveredAt: ago(3), costUsd: 1, check: { state: 'passed', reasons: [] } }), run('val-open', 'Not pushed yet', { check: { state: 'passed', reasons: [] } })]
+  })).status, 200);
+  const page = await open();
+  page.window.confirm = () => true;
+  await page.signIn('admin');
+  const { document } = page, drawer = document.getElementById('drawer'), projects = document.getElementById('f-project');
+  await page.go('Giá trị');
+  await page.until(() => /Delivered <img/.test(page.text()), 'the value page');
+  const tiles = () => [...document.querySelectorAll('#main .tile .label')].map(item => item.textContent);
+  assert.deepEqual(tiles(), ['Thay đổi được tính', 'Yêu cầu → MR (trung vị)', 'Chi phí AI', 'Chờ người (tối đa)', 'Giao khi chưa kiểm']);
+  assert.match(page.text(), /Not pushed yet/);
+  assert.match(page.text(), /Cách tính/);
+  assert.match(page.text(), /Chọn một dự án để xem tiết kiệm so với baseline\./, 'every project at once: no saving');
+  assert.equal(document.getElementById('value-baseline'), null);
+  const csv = document.getElementById('value-csv');
+  assert.equal(csv.textContent, 'Tải CSV');
+  assert.match(csv.getAttribute('href'), /^\/api\/value\.csv\?w=[^&]+&days=7&project=all&member=all$/);
+
+  // One project: an admin enters its baseline, and the saving of the delivered change shows.
+  projects.value = project.id;
+  projects.dispatchEvent(new page.window.Event('change', { bubbles: true }));
+  await page.until(() => /Chưa có baseline/.test(page.text()) && document.getElementById('value-baseline'), 'the project without a baseline');
+  document.getElementById('value-baseline').click();
+  await page.until(() => !drawer.hidden && drawer.querySelector('[name="hours"]'), 'the baseline form');
+  for (const [name, value] of Object.entries({ hours: '8', leadHours: '24', rate: '500000', currency: 'vnd', usdRate: '25000' })) drawer.querySelector(`[name="${name}"]`).value = value;
+  drawer.querySelector('form').dispatchEvent(new page.window.Event('submit', { bubbles: true, cancelable: true }));
+  await page.until(() => drawer.hidden && tiles().includes('Giờ tiết kiệm (tối thiểu, theo số đo)'), 'the saving');
+  assert.deepEqual(tiles().slice(5), ['Nhanh hơn baseline (trung vị)', 'Giờ tiết kiệm (tối thiểu, theo số đo)', 'Tiền tiết kiệm (theo số đo)']);
+  const text = page.text();
+  // Two hours from the plan to the push for one hour of work: 22 hours faster, 7 hours and 7 × 500,000 − 25,000 saved.
+  assert.match(text, /22\.0 giờ/);
+  assert.match(text, /7\.0 giờ/);
+  assert.match(text, /3,475,000 VND/);
+  assert.match(text, /Chưa gồm chi phí các lượt của Lead\./);
+  assert.match(text, /Chưa giao/, 'the change not pushed says why it has no saving');
+  assert.match(text, /Một baseline cho mọi thay đổi của dự án\./);
+  assert.match(text, /Người đặtAdmin <img/, 'who set it is shown as text');
+  assert.ok(document.getElementById('value-clear'));
+
+  // A viewer sees every figure, the rate included, and no button to change the baseline.
+  const guest = await open();
+  await guest.signIn('guest');
+  await guest.go('Giá trị');
+  const choose = guest.document.getElementById('f-project');
+  choose.value = project.id;
+  choose.dispatchEvent(new guest.window.Event('change', { bubbles: true }));
+  await guest.until(() => /3,475,000 VND/.test(guest.text()), 'the saving for a viewer');
+  assert.match(guest.text(), /500,000 VND/);
+  assert.equal(guest.document.getElementById('value-baseline'), null);
+  assert.equal(guest.document.getElementById('value-clear'), null);
+
+  for (const selector of ['img', 'script:not([src])', 'i']) assert.deepEqual([...document.querySelectorAll(`#main ${selector}, #drawer ${selector}`)].map(node => node.outerHTML), [], selector);
+  assert.equal(page.window.pwned, undefined);
+  assert.equal(guest.window.pwned, undefined);
+  assert.deepEqual([...page.problems, ...guest.problems], []);
 });

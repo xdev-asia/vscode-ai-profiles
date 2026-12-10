@@ -86,7 +86,12 @@ function readPayload(body, now = Date.now()) {
           // What an overridden run went ahead with; anything that is not such a list is dropped, and the check is kept.
           ...(raw.state === 'overridden' && checkActions(raw.actions) ? { actions: checkActions(raw.actions) } : {})
         } : undefined;
+      // For the value page: when the run was delivered, its parallel plan, the run it was merged into, and its whole cost.
+      // An older extension sends none; a value that is not of its kind is left out, and the run is kept.
+      const delivered = moment(run.deliveredAt), runCost = typeof run.costUsd === 'number' && Number.isFinite(run.costUsd) && run.costUsd >= 0 ? amount(run.costUsd, 1e6) : undefined;
       return {
+        ...(delivered && delivered <= now + dayMs ? { delivered } : {}), ...(isId(run.batch) ? { batch: run.batch } : {}),
+        ...(isId(run.combinedInto) ? { combinedInto: run.combinedInto } : {}), ...(runCost !== undefined ? { runCost } : {}),
         id: run.id, title: line(run.title, 160) || 'Run', status,
         state: status === 'active' ? oneOf(run.state, RUN_STATES.slice(0, 5), 'waiting') : status,
         at: Math.min(Math.max(0, steps.length - 1), count(run.step, 99)), time: moment(run.startedAt) ?? now, finished: moment(run.finishedAt),
@@ -327,6 +332,8 @@ class Store {
       const old = this.workflows.get(current), next = payload.workflow;
       const moved = !old || old.stage !== next.stage || old.draft !== next.draft || old.planWaiting !== next.planWaiting || old.title !== next.title;
       this.workflows.set(current, {
+        // The start the machine sent, apart from `time`, which falls back to when the server first saw the workflow.
+        ...(next.time ?? old?.started ? { started: next.time ?? old.started } : {}),
         ...next, p, m, machine: machine.id, time: next.time ?? old?.time ?? now, updated: moved ? now : old.updated, docs: old?.docs ?? [],
         planTasks: next.planWaiting ? payload.planTasks : 0
       });
@@ -408,6 +415,19 @@ class Store {
       this.workflows.delete(key);
     }
     for (const [key, row] of this.daily) if (row.p === p) this.daily.delete(key);
+    this.save();
+    return true;
+  }
+
+  /**
+   * Sets the baseline of a project, checked by `readBaseline()`, with who set it and when; without one it clears it.
+   * It lives on the project record, so removing the project removes it. Earlier baselines are not kept.
+   */
+  setBaseline(p, baseline, user) {
+    const project = this.projects.get(p);
+    if (!project) return false;
+    if (baseline) project.baseline = { ...baseline, by: user.name, at: this.now() };
+    else delete project.baseline;
     this.save();
     return true;
   }

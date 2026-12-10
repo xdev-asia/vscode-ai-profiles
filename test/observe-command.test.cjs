@@ -547,3 +547,47 @@ test('a server that does not take the knowledge list, or fails on it, does not f
   assert.deepEqual([now.knowledge.head, now.knowledge.error, now.knowledge.state], [head, undefined, 'The web shows this list.']);
   assert.deepEqual((await page('/api/library')).knowledge.entries.map(item => item.title), ['Rules']);
 });
+
+test('the operations web works out the same figures of each change from what a machine sends as xdev_workflow_metrics does from its runs', { timeout: 60_000 }, async t => {
+  const { changeFigures } = require('../dist/value.js');
+  const { page, machine } = await site(t);
+  const a = await machine('linh');
+  const now = Date.now(), hour = 3_600_000, minute = 60_000;
+  const step = (minutes, attempts, costUsd, extra = {}) => ({
+    role: 'Implement', profile: 'a', brief: 'private brief', status: 'done', tests: '12 passed', model: 'opus', effort: 'high', ms: minutes * minute, attempts, costUsd, tokens: 100, ...extra
+  });
+  const tree = (extra = {}) => ({ target: '.', branch: 'xdev/squad/x', commit: 'c0ffee', ...extra });
+  const passed = ended => ({ started: ended + minute, time: ended + 2 * minute, checks: [{ repo: '.', command: 'npm test', ok: true, code: 0, ms: 1, output: '' }] });
+  const done = (id, started, finished, steps, extra = {}) => ({
+    id, request: 'r', prompt: `Prompt of ${id}`, time: now - started * hour, finished: now - finished * hour, status: 'done', sessions: [],
+    costUsd: steps.reduce((sum, item) => sum + item.costUsd, 0), steps: steps.map(item => ({ ...item, ended: now - finished * hour })), ...extra
+  });
+  // A workflow with two runs, three tasks of one plan, a run pushed unchecked, a run pushed before its last commit,
+  // a run that still works, and a run that only wrote text.
+  const runs = [
+    done('a1', 8, 6, [step(30, 2, 1.2), step(10, 1, 0.3, { role: 'Review' })], { costUsd: 1.75, trees: [tree({ pushed: { time: now - 5 * hour, url: 'https://git.example.com/mr/1' } })], verify: passed(now - 6 * hour) }),
+    done('a2', 7, 4, [step(50, 1, 2)], { costUsd: 1.5, trees: [tree({ merged: now - 3 * hour })], verify: passed(now - 4 * hour) }),
+    done('b1', 30, 28, [step(20, 1, 0.4)], { title: 'Task one', batch: 'plan-9', trees: [tree({ pushed: { time: now - 27 * hour } })], verify: passed(now - 28 * hour) }),
+    done('b2', 30, 29, [step(45, 3, 0.9)], { title: 'Task two', batch: 'plan-9', trees: [tree({ pushed: { time: now - 26 * hour } })] }),
+    done('b3', 30, 29, [step(5, 1, 0.1)], { title: 'Task three', batch: 'plan-9', combinedInto: 'b1', trees: [tree()] }),
+    done('c1', 2, 1, [step(15, 1, 0, { tokens: 5000 })], {
+      trees: [tree({ pushed: { time: now - 30 * minute } })], override: { time: now - 31 * minute, action: 'push', state: 'unchecked', reasons: ['No verify command ran on this run.'] }
+    }),
+    done('l1', 4, 2, [step(10, 1, 0.2)], { trees: [tree({ pushed: { time: now - 3 * hour, url: 'https://git.example.com/mr/2' } })], verify: passed(now - 2 * hour) }),
+    { id: 'd1', request: 'r', prompt: 'Still working', time: now - 20 * minute, status: 'active', sessions: [], costUsd: 0, steps: [step(0, 1, 0, { status: 'running', tokens: 0 })], trees: [tree()] },
+    done('e1', 50, 49, [step(3, 1, 0.05)])
+  ];
+  const workflow = { id: 'wf-1', brief: 'Readiness probe', approved: [], version: 2, time: now - 10 * hour, runs: ['a1', 'a2', 'gone'] };
+  a.squad.runs = runs;
+  a.squad.snapshot = () => ({ runs, busyRuns: [], workflow, plan: undefined });
+  await a.connect([]);
+
+  const fields = ['kind', 'id', 'runs', 'requestedAt', 'requestedFrom', 'deliveredAt', 'leadMs', 'workerMs', 'waitMs', 'costUsd', 'costMissing', 'tries', 'steps', 'check', 'counted', 'reason'];
+  const measured = rows => Object.fromEntries(rows.map(row => [row.id, Object.fromEntries(fields.map(field => [field, row[field]]))]));
+  const here = changeFigures(runs, workflow), web = (await page('/api/value?days=30')).rows;
+  assert.deepEqual(here.map(row => [row.id, row.reason]), [['d1', 'active'], ['c1', 'overridden'], ['l1', 'unknownDelivery'], ['wf-1', null], ['b1', 'unchecked'], ['e1', 'notDelivered']]);
+  assert.deepEqual(measured(web), measured(here));
+  assert.deepEqual(web.map(row => row.id), here.map(row => row.id), 'in the same order');
+  const flow = web.find(row => row.id === 'wf-1');
+  assert.deepEqual([flow.leadMs, flow.workerMs, flow.waitMs, flow.costUsd, flow.tries], [7 * hour, 50 * minute, 7 * hour - 50 * minute, 3.75, 4]);
+});
