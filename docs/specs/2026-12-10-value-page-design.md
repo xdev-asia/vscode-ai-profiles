@@ -1,8 +1,8 @@
 # Value page design (V1)
 
-Status: proposed on 2026-12-10, not approved. No code is written before the reviewer approves this spec and answers the open questions at its end.
+Status: approved by the reviewer on 2026-12-10 ("do all of it"), with the recommended answer to each open question at its end.
 
-Roadmap line V1, approved by the reviewer on 2026-12-10: "a value page on the operations web. For each change: the time from the request to the merge request, the cost of the AI, the minutes a person spent at the gates, the tries, and the check state. Against a baseline the team enters, it shows the hours and the money saved. This brings forward the per-workflow figures of Phase 5." The line is not in `docs/sdlc-roadmap.md` yet; the change that builds this spec adds it. Read from: `origin/main` (479eeab). A statement marked **[Not verified]** was not read in this repository.
+Roadmap line V1, approved by the reviewer on 2026-12-10: "a value page on the operations web. For each change: the time from the request to the merge request, the cost of the AI, the minutes a person spent at the gates, the tries, and the check state. Against a baseline the team enters, it shows the hours and the money saved. This brings forward the per-workflow figures of Phase 5." The line is added to `docs/sdlc-roadmap.md` by #47. Read from: `origin/main` (479eeab). A statement marked **[Not verified]** was not read in this repository.
 
 ## Goal
 
@@ -75,14 +75,16 @@ What the wait is, in the words the page uses under "Cách tính":
 
 ### 4. The baseline and the saving
 
-- One baseline per project, on the project record in `store.json`: `baseline: { hours, rate, currency, usdRate, by, at }`. `forgetProject()` removes it with the project.
+- One baseline per project, on the project record in `store.json`: `baseline: { hours, leadHours, rate, currency, usdRate, by, at }`. `forgetProject()` removes it with the project.
+- `leadHours`, optional: the hours on the clock that passed before the tool between a request and its open merge request, nights and weekends included; above 0, at most 100,000. It is the same kind of figure as the measured lead time, so the two can be set side by side without any assumption.
 - `hours`: the person-hours one change took before the tool, from the request to an open merge request; above 0, at most 10,000. `rate`: the cost of one person-hour; 0 to 1e9. `currency`: three capital letters. `usdRate`: how much of that currency one US dollar is; above 0, at most 1e6, and 1 for USD. Anything else is refused with 400.
 - An Admin, or a Lead who may see the project, sets or clears it: `PUT /api/value/baseline` with `{ project, hours, rate, currency, usdRate }` or `{ project, clear: true }`. The request passes `ownPage()`. The server keeps who set it and when, and the page shows both.
 - There is one number, so every counted change of the project is set against the same `hours`, whatever its size. The page says so: "Một baseline cho mọi thay đổi của dự án."
 - A new baseline changes the saving of every row. Earlier baselines are not kept in the first cut.
 - A row is counted when it is delivered and its check is `passed`. Never counted: a row with an active run, a row that was not merged or pushed, and a row whose check is `failed` or `unchecked`. Each says why in the saving cells.
 - An `overridden` row was delivered while nothing had checked it. It is listed with its measured figures and "Giao khi chưa kiểm", and it is not counted. A tile gives the number of such rows.
-- Hours saved = `hours` − wait in hours. Label: "Giờ tiết kiệm (theo số đo)". The wait is an upper bound, so this is a low figure.
+- Faster = `leadHours` − lead time in hours, for a counted row when `leadHours` is set. Label: "Nhanh hơn baseline". Both sides are time on the clock, one entered and one measured. This is the figure to quote first.
+- Hours saved = `hours` − wait in hours. Label: "Giờ tiết kiệm (tối thiểu, theo số đo)". The wait is an upper bound of the person's time, so this is the least the change saved, and a change that waited a night can show less than 0.
 - Money saved = hours saved × `rate` − AI cost × `usdRate`, in `currency`. Label: "Tiền tiết kiệm (theo số đo)". It is not shown for a row with "Thiếu chi phí". The page says: "Chưa gồm chi phí các lượt của Lead."
 - A negative value is shown as it is. The totals are plain sums over the counted rows; nothing is raised to 0.
 - Without a baseline the page shows the measured figures and "Chưa có baseline" in the saving cells. With "Mọi dự án" in the filter it shows the measured figures and "Chọn một dự án để xem tiết kiệm so với baseline."
@@ -91,10 +93,10 @@ What the wait is, in the words the page uses under "Cách tính":
 
 - A new view `value` with the label "Giá trị", after `cost` in `VIEWS`. It is not in `SCOPE`, so it has the three filters.
 - The rows come from `GET /api/value?days=&project=&member=`, loaded when the view opens and on each refresh, as the library is. One function, `valueRows()` in the new `server/value.cjs`, computes rows and totals; the page computes nothing. A row is in the period by its delivery time, else by its newest `finished`, else by its start.
-- Tiles: "Thay đổi được tính", "Yêu cầu → MR (trung vị)", "Chi phí AI", "Chờ người (tối đa)", "Giao khi chưa kiểm", and with a baseline "Giờ tiết kiệm (theo số đo)" and "Tiền tiết kiệm (theo số đo)".
-- The table has the columns "Thay đổi", then the labels of part 3, then "Giờ tiết kiệm" and "Tiền tiết kiệm". The card "Baseline của dự án" shows the four values, who set them and when, and for an Admin or a Lead the button "Đặt baseline". The card "Cách tính" holds the formulas and the list of part 3.
+- Tiles: "Thay đổi được tính", "Yêu cầu → MR (trung vị)", "Chi phí AI", "Chờ người (tối đa)", "Giao khi chưa kiểm", and with a baseline "Nhanh hơn baseline (trung vị)", "Giờ tiết kiệm (tối thiểu, theo số đo)" and "Tiền tiết kiệm (theo số đo)".
+- The table has the columns "Thay đổi", then the labels of part 3, then "Nhanh hơn baseline", "Giờ tiết kiệm" and "Tiền tiết kiệm". The card "Baseline của dự án" shows the four values, who set them and when, and for an Admin or a Lead the button "Đặt baseline". The card "Cách tính" holds the formulas and the list of part 3.
 - All four roles see the page, for the projects `Store.scope()` lets them see. All of them see the money and the `rate`: a figure whose inputs are hidden cannot be checked. Only an Admin or a Lead changes the baseline.
-- "Tải CSV" is a link to `GET /api/value.csv` with the same filters; `days` may be up to 730. One line per row: `project, member, kind, id, title, requested_at, delivered_at, lead_minutes, worker_minutes, wait_minutes_max, cost_usd, tries, steps, check, counted, reason, baseline_hours, rate, currency, usd_rate, saved_hours, saved_money`. Times are ISO 8601 in UTC. A title comes from a machine: a cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, so a spreadsheet does not run it as a formula.
+- "Tải CSV" is a link to `GET /api/value.csv` with the same filters; `days` may be up to 730. One line per row: `project, member, kind, id, title, requested_at, delivered_at, lead_minutes, worker_minutes, wait_minutes_max, cost_usd, tries, steps, check, counted, reason, baseline_lead_hours, faster_hours, baseline_hours, rate, currency, usd_rate, saved_hours, saved_money`. Times are ISO 8601 in UTC. A title comes from a machine: a cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, so a spreadsheet does not run it as a formula.
 
 ### 6. MCP
 
@@ -135,7 +137,7 @@ What the wait is, in the words the page uses under "Cách tính":
 | `server/ops-server.cjs`, `server/kustomization.yaml` | In `api()`: `GET /api/value`, `GET /api/value.csv`, `PUT /api/value/baseline`. `value.cjs` in the files of `xdev-ops-server`. |
 | `server/public/app.js`, `server/public/app.css` | `VIEWS.value`, its loader, the baseline form with `form()`. |
 | `server/demo.cjs` | Sample runs with `deliveredAt` and one baseline, so the page has rows. |
-| `server/README.md`, `README.md`, `CHANGELOG.md`, `docs/sdlc-roadmap.md` | The page, the fields, the tool, a line under Unreleased, and the roadmap line V1. |
+| `server/README.md`, `README.md`, `CHANGELOG.md` | The page, the fields, the tool, and a line under Unreleased. |
 
 ## Acceptance checks
 
@@ -144,7 +146,7 @@ What the wait is, in the words the page uses under "Cách tính":
 1. `test/observe.test.cjs`: a finished run whose worktree was pushed after it finished carries `deliveredAt`, `batch`, `combinedInto` and `costUsd`. An active run, a run without a worktree, and a run that finished again after its push carry no `deliveredAt`.
 2. `test/ops-server.test.cjs`: `readPayload()` keeps a good value of each field, drops a wrong one, and the payload still stands. A payload without the fields is kept as today.
 3. `test/ops-server.test.cjs`: `GET /api/value` gives one row for a workflow with two runs, one row for three runs of one `batch`, and one row for a run alone. The lead time, the worker time, the wait, the cost and the tries equal values worked out by hand in the test.
-4. `test/ops-server.test.cjs`: no saving without a baseline. With one, only the delivered row with check `passed` is counted. The rows that are active, not delivered, `failed`, `unchecked` and `overridden` have no saving and the right reason. A wait above the baseline gives a negative saving, and the total holds it.
+4. `test/ops-server.test.cjs`: no saving without a baseline. With one, only the delivered row with check `passed` is counted. The rows that are active, not delivered, `failed`, `unchecked` and `overridden` have no saving and the right reason. A wait above the baseline gives a negative saving, and the total holds it. With `leadHours`, a counted row has "faster" as `leadHours` minus its lead time; without it the cell is empty.
 5. `test/ops-server.test.cjs`: a Member and a Viewer get 403 on `PUT /api/value/baseline`; a Lead gets 404 for a project it may not see; a wrong number or currency gets 400. A Viewer reads `GET /api/value`. A user of another workspace gets no row. `GET /api/value.csv` has the header of part 5 and the same numbers, and a title `=1+1` starts with `'`.
 6. `test/ops-web.test.cjs`: the view "Giá trị" shows the tiles, the rows, "Cách tính" and the link "Tải CSV". A Viewer sees no "Đặt baseline". A title a machine sent is text, not markup. With "Mọi dự án" there is no saving tile.
 7. `test/observe-command.test.cjs` and `test/mcp-squad.test.cjs`: the same runs give the same `leadMs`, `workerMs`, `waitMs`, `costUsd` and `tries` from `GET /api/value` on a real server and from `xdev_workflow_metrics`, which returns no baseline. The count of tools in `test/mcp.test.cjs` (16 today) follows. **[Not verified]** that this count includes the workflow tools.
