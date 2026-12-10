@@ -508,11 +508,13 @@ test('a run shows its check state in words with its reasons as text, and a run w
   assert.deepEqual(page.problems, []);
 });
 
-test('a deployed run shows where to open it, and its QR code only after a 2xx answer from after the deploy', { timeout: 60_000 }, async t => {
+test('a deployed run shows where to open it and what GitLab says of the deploy, and its QR code only once this run\'s version is live and answers 2xx', { timeout: 60_000 }, async t => {
   const { open, send } = await site(t);
   const now = Date.now(), iso = time => new Date(time).toISOString();
   const deployed = now - 600_000, address = 'https://shop.dev.example.com/orders?tab=open';
-  const request = 'https://gitlab.example.com/shop/api/-/merge_requests/4';
+  const request = 'https://gitlab.example.com/shop/api/-/merge_requests/4', pipeline = 'https://gitlab.example.com/shop/api/-/pipelines/9';
+  const live = { mergedAt: iso(now - 420_000), liveAt: iso(now - 300_000), pipeline: { status: 'success', url: pipeline } };
+  const answered = status => ({ health: { status, time: iso(now - 120_000) } });
   const deploy = extra => ({ repo: 'services/api', from: 'dev', to: 'build-dev', mergeRequest: request, open: address, time: iso(deployed), ...extra });
   const run = (id, title, deploys) => ({
     id, title, status: 'done', state: 'done', step: 0, startedAt: iso(now - 900_000), finishedAt: iso(now - 800_000), mergeRequest: 'https://gitlab.example.com/shop/api/-/merge_requests/3',
@@ -522,14 +524,23 @@ test('a deployed run shows where to open it, and its QR code only after a 2xx an
   assert.equal((await send('/api/ingest', {
     v: 1, extension: '0.40.0', project, planTasks: 0,
     runs: [
-      run('dep-wait', 'Waits for its merge', [deploy()]),
-      run('dep-before', 'Answered before the deploy', [deploy({ health: { status: 200, time: iso(deployed - 60_000) } })]),
-      run('dep-up', 'Answers', [deploy({ health: { status: 200, time: iso(now - 120_000) } })]),
-      run('dep-down', 'Does not answer', [deploy({ health: { status: 503, time: iso(now - 120_000) } })]),
-      run('dep-long', 'Too long for a code', [deploy({ open: long, health: { status: 204, time: iso(now - 120_000) } })]),
+      run('dep-wait', 'Waits for its merge', [deploy({ state: 'waiting' })]),
+      // What this guards against: while the pipeline runs, the environment still runs the version before, and it answers 200.
+      run('dep-before', 'Still the version before', [deploy({ state: 'deploying', mergedAt: live.mergedAt, pipeline: { status: 'running', url: pipeline }, ...answered(200) })]),
+      run('dep-up', 'Answers', [deploy({ state: 'up', ...live, ...answered(200) })]),
+      run('dep-down', 'Does not answer', [deploy({ state: 'down', ...live, ...answered(503) })]),
+      run('dep-long', 'Too long for a code', [deploy({ open: long, state: 'up', ...live, ...answered(204) })]),
+      run('dep-merge', 'Deployed by its merge', [deploy({ state: 'up', mergedAt: live.mergedAt, liveAt: live.mergedAt, ...answered(200) })]),
+      run('dep-failed', 'Pipeline failed', [deploy({ state: 'pipelineFailed', mergedAt: live.mergedAt, pipeline: { status: 'failed', url: pipeline } })]),
+      run('dep-closed', 'Closed request', [deploy({ state: 'closed' })]),
+      run('dep-deployed', 'No health address', [deploy({ state: 'deployed', ...live })]),
+      run('dep-unknown', 'Not known', [deploy({ state: 'unknown', ...answered(200) })]),
+      // An older extension sends no state: its 2xx can come from the version before.
+      run('dep-old', 'Older extension', [deploy(answered(200))]),
+      run('dep-forged', 'Up without live', [deploy({ state: 'up', mergedAt: live.mergedAt, ...answered(200) })]),
       run('dep-two', 'Two repositories', [
-        deploy({ repo: `api ${hostile}`, from: `dev${hostile}`, to: undefined, mergeRequest: 'javascript:window.pwned=4', health: { status: 0, time: iso(now - 60_000) } }),
-        deploy({ repo: 'web', open: 'https://deploy:hunter2@web.dev.example.com', health: { status: 200, time: iso(now - 60_000) } })
+        deploy({ repo: `api ${hostile}`, from: `dev${hostile}`, to: undefined, mergeRequest: 'javascript:window.pwned=4', state: 'down', ...live, health: { status: 0, time: iso(now - 60_000) } }),
+        deploy({ repo: 'web', open: 'https://deploy:hunter2@web.dev.example.com', state: 'up', ...live, health: { status: 200, time: iso(now - 60_000) } })
       ]),
       run('dep-none', 'Never deployed')
     ]
@@ -560,18 +571,40 @@ test('a deployed run shows where to open it, and its QR code only after a 2xx an
     assert.deepEqual(links(first), [[address, address, '_blank', 'noopener noreferrer'], ['yêu cầu deploy', request, '_blank', 'noopener noreferrer']]);
     assert.equal(first.querySelector('.deploy-state').textContent, 'Chờ merge yêu cầu deploy');
     assert.ok(first.textContent.includes(sentence));
-    assert.equal(first.querySelector('svg'), null, 'no code before the deploy answers');
+    assert.equal(first.querySelector('svg'), null, 'no code before the request is merged');
 
-    const before = (await show('Answered before the deploy')).entries[0];
-    assert.equal(before.querySelector('.deploy-state').textContent, 'Chờ merge yêu cầu deploy', 'an answer from before the deploy is about the version before it');
+    const before = (await show('Still the version before')).entries[0];
+    assert.equal(before.querySelector('.deploy-state').textContent, 'Đang deploy · pipeline running', 'a 2xx while the pipeline runs is the version before');
+    assert.deepEqual(links(before), [[address, address, '_blank', 'noopener noreferrer'], ['pipeline running', pipeline, '_blank', 'noopener noreferrer']]);
     assert.equal(before.querySelector('svg'), null);
 
+    const states = {
+      'Pipeline failed': ['Pipeline lỗi · failed', [['Pipeline lỗi', pipeline]]],
+      'Closed request': ['Yêu cầu deploy đã đóng, không merge', [['Yêu cầu deploy', request]]],
+      'No health address': ['Đã deploy · 5 phút trước', []],
+      'Not known': ['Chưa biết bản nào đang chạy trên môi trường', []],
+      'Older extension': ['Chưa biết bản nào đang chạy trên môi trường', []],
+      'Up without live': ['Chưa biết bản nào đang chạy trên môi trường', []]
+    };
+    for (const [title, [words, more]] of Object.entries(states)) {
+      const entry = (await show(title)).entries[0];
+      assert.equal(entry.querySelector('.deploy-state').textContent, words, title);
+      assert.deepEqual(links(entry).map(([text, href]) => [text, href]), [[address, address], ...more], `${title}: the address to open, without a code`);
+      assert.equal(entry.querySelector('svg'), null, title);
+    }
+
+    const merge = (await show('Deployed by its merge')).entries[0];
+    assert.equal(merge.querySelector('.deploy-state').textContent, 'Đang chạy · 200 · 2 phút trước');
+    assert.ok(merge.textContent.includes('Không thấy pipeline: tính từ lúc merge'));
+    assert.ok(merge.querySelector('svg.qr'));
+
     const up = (await show('Answers')).entries[0];
+    assert.ok(!up.textContent.includes('Không thấy pipeline'));
     assert.equal(up.querySelector('.deploy-state').textContent, 'Đang chạy · 200 · 2 phút trước');
     assert.deepEqual(links(up), [[address, address, '_blank', 'noopener noreferrer']]);
     assert.ok(up.textContent.includes(sentence));
     const code = up.querySelector('svg.qr');
-    assert.ok(code, 'the code after a 2xx answer from after the deploy');
+    assert.ok(code, 'the code once the version is live and answers 2xx');
     assert.equal(code.getAttribute('aria-label'), `Mã QR của ${address}`);
     // The code drawn is the code of the address, module by module, inside the light border of four modules a reader needs.
     const expected = page.window.QR.matrix(address);

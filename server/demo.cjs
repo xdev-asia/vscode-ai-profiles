@@ -146,7 +146,10 @@ async function main() {
       {
         ago: 180, verify: { at: new Date(now() - 20 * 60_000).toISOString(), passed: 4, failed: 0 }, mergeRequest: 'https://git.example.com/shop/shop-api/-/merge_requests/141',
         // Deployed to dev, and it answers: the page shows the address with its QR code.
-        deploys: [{ repo: 'shop-api', from: 'dev', to: 'build-dev', mergeRequest: 'https://git.example.com/shop/shop-api/-/merge_requests/142', open: 'https://shop.dev.example.com', time: at(12), health: { status: 200, time: at(9) } }]
+        deploys: [{
+          repo: 'shop-api', from: 'dev', to: 'build-dev', mergeRequest: 'https://git.example.com/shop/shop-api/-/merge_requests/142', open: 'https://shop.dev.example.com', time: at(12),
+          state: 'up', mergedAt: at(11), liveAt: at(10), pipeline: { status: 'success', url: 'https://git.example.com/shop/shop-api/-/pipelines/981' }, health: { status: 200, time: at(9) }
+        }]
       })
   ], { accounts: [{ name: 'Codex Team', provider: 'Codex', plan: 'team', state: 'signIn', windows: [] }] }));
 

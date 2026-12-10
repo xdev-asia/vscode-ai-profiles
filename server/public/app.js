@@ -518,22 +518,38 @@ const checkWords = check => {
   if (done.includes('push')) return done.includes('merge') ? 'Đã merge và push khi chưa kiểm' : 'Đã push khi chưa kiểm';
   return CHECK_WORDS[check.state] ?? check.state;
 };
-/* Bản đã deploy của một kho: địa chỉ để mở, nó có trả lời không, và mã QR. Mã chỉ hiện khi lần kiểm tra health sau lần deploy
-   trả lời 2xx, để không ai quét một mã dẫn tới bản trước run này. Địa chỉ là của môi trường, có cả những gì khác đã merge vào đó. */
+/* Bản đã deploy của một kho: địa chỉ để mở, GitLab nói gì về lần deploy, và mã QR. Máy theo dõi yêu cầu merge, pipeline của nó,
+   rồi mới gọi health: mã chỉ hiện ở trạng thái "up", tức là bản của run này đã lên môi trường (liveAt) và trả lời 2xx, để không ai
+   quét một mã dẫn tới bản trước run này. Không có trạng thái (extension cũ) thì không biết bản nào đang chạy. Địa chỉ là của môi
+   trường, có cả những gì khác đã merge vào đó. */
 const web = value => typeof value === 'string' && /^https?:\/\//.test(value) ? value : '';
 const outLink = (href, text) => el('a', { href, target: '_blank', rel: 'noopener noreferrer', text });
+function deployState(deploy) {
+  const request = web(deploy.mr), pipeline = deploy.pipeline ?? {}, health = deploy.health, live = Boolean(deploy.liveAt);
+  // Chạy hay không chỉ có nghĩa sau khi bản này đã lên môi trường.
+  const state = ['deployed', 'up', 'down'].includes(deploy.state) && !live ? 'unknown' : deploy.state;
+  const words = (kind, ...kids) => el('div', { class: `deploy-state${kind ? ` ${kind}` : ''}` }, ...kids);
+  const run = web(pipeline.url) && pipeline.status ? outLink(pipeline.url, `pipeline ${pipeline.status}`) : pipeline.status ? `pipeline ${pipeline.status}` : '';
+  if (state === 'waiting') return words('', 'Chờ merge ', request ? outLink(request, 'yêu cầu deploy') : 'yêu cầu deploy');
+  if (state === 'closed') return words('down', request ? outLink(request, 'Yêu cầu deploy') : 'Yêu cầu deploy', ' đã đóng, không merge');
+  if (state === 'deploying') return words('', 'Đang deploy', run ? ' · ' : '', run);
+  if (state === 'pipelineFailed') return words('down', web(pipeline.url) ? outLink(pipeline.url, 'Pipeline lỗi') : 'Pipeline lỗi', pipeline.status ? ` · ${pipeline.status}` : '');
+  if (state === 'deployed') return words('', `Đã deploy · ${ago(mins(deploy.liveAt))}`);
+  if ((state === 'up' || state === 'down') && health) {
+    return words(state, `${state === 'up' ? 'Đang chạy' : 'Không trả lời'}${health.status ? ` · ${health.status}` : ''} · ${ago(mins(health.time))}`);
+  }
+  if (state === 'up' || state === 'down') return words(state, state === 'up' ? 'Đang chạy' : 'Không trả lời');
+  return words('', 'Chưa biết bản nào đang chạy trên môi trường');
+}
 function deployFacts(deploy) {
-  const page = web(deploy.open), request = web(deploy.mr), health = deploy.health;
-  const answered = health && deploy.time && health.time >= deploy.time, up = answered && health.status >= 200 && health.status < 300;
-  const state = answered
-    ? el('div', { class: `deploy-state ${up ? 'up' : 'down'}`, text: `${up ? 'Đang chạy' : 'Không trả lời'}${health.status ? ` · ${health.status}` : ''} · ${ago(mins(health.time))}` })
-    : request ? el('div', { class: 'deploy-state' }, 'Chờ merge ', outLink(request, 'yêu cầu deploy')) : null;
+  const page = web(deploy.open), live = Boolean(deploy.liveAt);
   // Một địa chỉ dài hơn mức một mã chứa được chỉ có link.
-  const code = up && page ? globalThis.QR?.svg(page) : null;
+  const code = deploy.state === 'up' && live && page ? globalThis.QR?.svg(page) : null;
   code?.setAttribute('aria-label', `Mã QR của ${page}`);
   return el('div', { class: 'deploy' },
     el('div', { class: 'sub', text: `${deploy.repo} · ${deploy.to ? `${deploy.from} → ${deploy.to}` : deploy.from}` }),
-    page ? outLink(page, page) : null, state, code,
+    page ? outLink(page, page) : null, deployState(deploy),
+    live && !deploy.pipeline && ['deployed', 'up', 'down'].includes(deploy.state) ? el('div', { class: 'sub', text: 'Không thấy pipeline: tính từ lúc merge' }) : null, code,
     page ? el('div', { class: 'sub' }, 'Địa chỉ của môi trường ', el('code', { text: deploy.to || deploy.from }), ': có cả các thay đổi khác đã merge vào đó.') : null);
 }
 function runFacts(run) {

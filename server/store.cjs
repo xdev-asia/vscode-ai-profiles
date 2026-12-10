@@ -61,6 +61,10 @@ function address(value) {
     return undefined;
   }
 }
+/** Where a deploy stands, as the extension learns it from GitLab and the health address. */
+const DEPLOY_STATES = ['waiting', 'closed', 'deploying', 'pipelineFailed', 'deployed', 'up', 'down', 'unknown'];
+/** The statuses GitLab gives a pipeline. */
+const PIPELINE_STATES = ['created', 'waiting_for_resource', 'preparing', 'pending', 'running', 'success', 'failed', 'canceled', 'skipped', 'manual', 'scheduled'];
 /**
  * What a run deployed, one entry per repository. The entry is kept without a field that is not what it should be, and
  * dropped when it names no repository or no branch. The address of the health check is never read.
@@ -68,9 +72,12 @@ function address(value) {
 function readDeploys(raw) {
   const deploys = list(raw, limits.deploys).map(item => {
     const health = item.health && typeof item.health === 'object' && moment(item.health.time) ? { status: count(item.health.status, 999), time: moment(item.health.time) } : undefined;
+    const sent = item.pipeline && typeof item.pipeline === 'object' && !Array.isArray(item.pipeline) ? item.pipeline : {};
+    const pipeline = { status: oneOf(sent.status, PIPELINE_STATES, undefined), url: link(sent.url) };
     return {
       repo: line(item.repo, 120), from: line(item.from, 120), to: line(item.to, 120) || undefined, mr: link(item.mergeRequest), open: address(item.open),
-      time: moment(item.time), health
+      time: moment(item.time), health, state: oneOf(item.state, DEPLOY_STATES, undefined), mergedAt: moment(item.mergedAt), liveAt: moment(item.liveAt),
+      pipeline: pipeline.status || pipeline.url ? pipeline : undefined
     };
   }).filter(item => item.repo && item.from);
   return deploys.length ? deploys : undefined;

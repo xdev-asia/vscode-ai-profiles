@@ -1058,6 +1058,36 @@ test('the deploys of a run are read field by field: an address to open that is n
   assert.equal((await admin('/api/state')).data.runs[0].deploys, undefined, 'a newer picture without them removes them');
 });
 
+test('what GitLab says of a deploy is read from a fixed list of states, times, and a pipeline link, and anything else is left out', async t => {
+  const now = Date.parse('2026-12-10T08:00:00Z'), iso = time => new Date(time).toISOString();
+  const pipeline = 'https://gitlab.example.com/shop/api/-/pipelines/9';
+  const deploy = {
+    repo: 'services/api', from: 'dev', to: 'build-dev', time: iso(now - 600_000), state: 'up', mergedAt: iso(now - 420_000), liveAt: iso(now - 300_000),
+    pipeline: { status: 'success', url: pipeline, ref: 'never kept' }, reason: 'never kept', health: { status: 200, time: iso(now - 60_000) }
+  };
+  const read = deploys => JSON.parse(JSON.stringify(readPayload({ ...picture(now, projectA), runs: [{ ...picture(now, projectA).runs[0], deploys }] }, now).runs[0].deploys));
+  assert.deepEqual(read([deploy]), [{
+    repo: 'services/api', from: 'dev', to: 'build-dev', time: now - 600_000, state: 'up', mergedAt: now - 420_000, liveAt: now - 300_000,
+    pipeline: { status: 'success', url: pipeline }, health: { status: 200, time: now - 60_000 }
+  }]);
+  for (const state of ['waiting', 'closed', 'deploying', 'pipelineFailed', 'deployed', 'up', 'down', 'unknown']) assert.equal(read([{ ...deploy, state }])[0].state, state);
+  for (const state of ['Up', 'live', '<b>up</b>', 7, null, ['up'], { up: true }]) assert.equal(read([{ ...deploy, state }])[0].state, undefined, JSON.stringify(state));
+  for (const time of ['yesterday', 7, '', `${iso(now)}${' '.repeat(40)}`]) {
+    const [kept] = read([{ ...deploy, mergedAt: time, liveAt: time }]);
+    assert.deepEqual([kept.mergedAt, kept.liveAt, kept.repo], [undefined, undefined, 'services/api'], JSON.stringify(time));
+  }
+  // A pipeline keeps a GitLab status and an http link; with neither it is none.
+  for (const status of ['created', 'waiting_for_resource', 'preparing', 'pending', 'running', 'success', 'failed', 'canceled', 'skipped', 'manual', 'scheduled']) {
+    assert.deepEqual(read([{ ...deploy, pipeline: { status } }])[0].pipeline, { status });
+  }
+  assert.deepEqual(read([{ ...deploy, pipeline: { status: `running${'<img src=x onerror=alert(1)>'}`, url: 'javascript:alert(1)' } }])[0].pipeline, undefined);
+  assert.deepEqual(read([{ ...deploy, pipeline: { status: 'nope', url: pipeline } }])[0].pipeline, { url: pipeline });
+  for (const odd of [null, 'success', [pipeline], 7]) assert.equal(read([{ ...deploy, pipeline: odd }])[0].pipeline, undefined, JSON.stringify(odd));
+  // From an older extension: no state, and the rest as before.
+  const { state: _state, mergedAt: _merged, liveAt: _live, pipeline: _pipeline, ...older } = deploy;
+  assert.deepEqual(Object.keys(read([older])[0]).sort(), ['from', 'health', 'repo', 'time', 'to']);
+});
+
 test('the page gets its QR encoder from the server, under the same rule for scripts', async t => {
   const { base } = await serve(t);
   const script = await fetch(`${base}/qr.js`);
