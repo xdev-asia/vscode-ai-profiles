@@ -703,6 +703,23 @@ test('in a workflow whose every gate names a person, the Gates table names each 
   ]);
 });
 
+test('gates of the same millisecond keep the order of the log, with the gates of the runs before the first stage Squad completed', () => {
+  const { workflow, runs } = evidenceInput();
+  const at = day + 5_000, later = day + 6_000;
+  workflow.log = [
+    { stage: 'Requirements', time: day + 1_000, by: 'human', person: 'Duy Tran', from: 'vscode' },
+    { stage: 'Design', time: at, by: 'human', person: 'Duy Tran', from: 'vscode' },
+    { stage: 'Plan', time: at, by: 'auto' },
+    { stage: 'Build', time: later, by: 'auto' },
+    { stage: 'Verify', time: later, by: 'human', person: 'Duy Tran', from: 'vscode' }
+  ];
+  runs[0].gates = [{ kind: 'plan', time: at, by: 'Duy Tran', from: 'vscode' }, { kind: 'push', time: later, by: 'Duy Tran', from: 'vscode' }];
+  const { json } = evidenceFile(workflow, runs);
+  assert.deepEqual(JSON.parse(json).gates.map(gate => gate.what === 'stage' ? gate.stage : gate.what), [
+    'Requirements', 'Design', 'plan', 'Plan', 'push', 'Build', 'Verify'
+  ], 'a stage Squad completed never goes after a stage approved after it');
+});
+
 test('the evidence file shows a stage approved through MCP or by a teammate with who and where, and one from before with "not recorded"', () => {
   const { workflow, runs } = evidenceInput();
   workflow.log = [

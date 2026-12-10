@@ -414,11 +414,21 @@ export function evidenceFile(workflow: Workflow, runs: readonly TraceRun[]): Evi
       } });
     }
   }
-  // Gates of the same millisecond keep the order they were read in (the stages, then the runs), except that a stage
-  // Squad completed goes last: approving a plan completes the Plan stage, not the other way round.
-  const rank = (gate: EvidenceGate) => gate.what === 'stage' && !gate.from && gate.by === 'auto' ? 1 : 0;
-  const gates = timed.map((item, index) => ({ ...item, index }))
-    .sort((a, b) => a.time - b.time || rank(a.gate) - rank(b.gate) || a.index - b.index).map(item => item.gate);
+  // Gates of the same millisecond keep the order they were read in: the stages in the order of the log, then the runs.
+  // The gates of the runs go before the first stage of that millisecond that Squad completed, because approving a plan
+  // completes the Plan stage, not the other way round. Two stages are never swapped.
+  const auto = (gate: EvidenceGate) => gate.what === 'stage' && !gate.from && gate.by === 'auto';
+  const ordered = timed.map((item, index) => ({ ...item, index })).sort((a, b) => a.time - b.time || a.index - b.index);
+  const gates: EvidenceGate[] = [];
+  for (let start = 0; start < ordered.length;) {
+    let end = start;
+    while (end < ordered.length && ordered[end].time === ordered[start].time) end++;
+    const group = ordered.slice(start, end).map(item => item.gate);
+    const stages = group.filter(gate => gate.what === 'stage'), others = group.filter(gate => gate.what !== 'stage');
+    const at = stages.findIndex(auto);
+    gates.push(...(at < 0 ? [...stages, ...others] : [...stages.slice(0, at), ...others, ...stages.slice(at)]));
+    start = end;
+  }
 
   const data: Evidence = {
     v: 1,
