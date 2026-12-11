@@ -1,4 +1,5 @@
 import type { HolderState } from './git-bash-holder';
+import { agreementFindingText, type AgreementPart } from './command-agreement';
 import { readService } from './squad-services';
 import { allowedFor, listFor, repositoryLists, verifyPlanFor } from './squad-verify';
 import { readCommands, splitCommand, type DroppedCommand } from './squad-worker';
@@ -47,6 +48,10 @@ export interface PreflightRepo {
   allowed?: readonly string[];
   /** Why the repository's entry of xdevAi.squad.services is not used. */
   service?: string;
+  /** The entry comes from a workspace file and is not agreed to on this computer (command-agreement.ts). A refused entry has none. */
+  serviceAgreement?: 'needed' | 'changed';
+  /** What changed since the agreement, for `changed`. */
+  serviceChanged?: readonly AgreementPart[];
 }
 
 export interface PreflightInput {
@@ -229,6 +234,8 @@ export function preflight(input: PreflightInput): PreflightFinding[] {
       });
     }
     if (facts.service) found.push({ level: 'warn', code: 'service', repo, text: facts.service });
+    // A step there fails before its worker starts, so the plan is not approved: the dialog is where the commands are read.
+    if (facts.serviceAgreement) found.push({ level: 'stop', code: 'service', repo, text: agreementFindingText(repo, facts.serviceAgreement, facts.serviceChanged) });
   }
   const accounts = new Set(tasks.filter(task => task.role === 'Implement' && task.account).map(task => task.account));
   if ((input.accountsAvailable ?? 2) > 1) {

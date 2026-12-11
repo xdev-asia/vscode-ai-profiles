@@ -260,6 +260,50 @@ test('a terminal step keeps its task off a cmd.exe command line', () => {
   assert.doesNotThrow(() => launch('C:/npm/claude.cmd', script.args, 'win32', 'cmd.exe'));
 });
 
+test('a terminal step may read the folders it is given and change nothing there, with the rules of a headless worker', () => {
+  const step = { system: 'You are Review', prompt: 'Task for Review: look', cwd: '/trees/run1', readDirs: ['/team/kb'] };
+  // What a headless worker that edits in the same worktree is given for the same folder: its --add-dir, and the rules
+  // its --disallowedTools has only because of that folder.
+  const headless = readDirs => {
+    const args = workerArguments({ role: 'Implement', mode: 'work', prompt: 'p', system: 's', settings, readDirs, cwd: step.cwd }, { system: '/tmp/x/system.md' });
+    return { dirs: args.filter((_, at) => args[at - 1] === '--add-dir'), denied: args[args.indexOf('--disallowedTools') + 1].split(',') };
+  };
+  const given = headless(step.readDirs), none = headless([]);
+  const rules = given.denied.filter(rule => !none.denied.includes(rule));
+  assert.deepEqual(given.dirs, ['/team/kb']);
+  assert.ok(rules.length >= 2 && rules[0].startsWith('Edit('), 'the folder is closed to edits');
+  // Git writes to no file, as for every headless worker.
+  const git = none.denied.filter(rule => rule.startsWith('Bash(git '));
+  assert.deepEqual(git, ['Bash(git *--output*)']);
+  // A person approves commands in the terminal, and may have allowed some for good: no command may name the folder at
+  // all, in each way the headless rules write it, so the session reads it with its read tools.
+  const named = rules.filter(rule => rule.startsWith('Bash(cd *')).map(rule => rule.replace('Bash(cd *', 'Bash(*'));
+  assert.ok(named.length >= 1);
+  // The mode is fixed, whatever the person's settings choose: no mode approves commands or edits there without asking.
+  // It takes one value; --add-dir and --disallowedTools take several, so the task comes after an option that takes one.
+  const closed = ['--permission-mode', 'default', '--add-dir', '/team/kb', '--disallowedTools', [...rules, ...named, ...git].join(',')];
+  assert.deepEqual(terminalArguments(step, '/tmp/x/system.md', false).args, [...closed, '--append-system-prompt-file', '/tmp/x/system.md', step.prompt]);
+  const script = terminalArguments(step, 'C:/Temp/x/system.md', true);
+  assert.deepEqual(script.args, [...closed, '--append-system-prompt-file', 'C:/Temp/x/system.md', 'Start the task described in your instructions.']);
+  assert.doesNotThrow(() => launch('C:/npm/claude.cmd', script.args, 'win32', 'cmd.exe'));
+  // The forms of a Windows path: either slash, either case of the drive letter, and the way Git Bash names a drive.
+  if (process.platform === 'win32') {
+    const windows = terminalArguments({ ...step, readDirs: ['C:\\Team\\kb'] }, 'C:/Temp/x/system.md', true).args;
+    const denied = windows[windows.indexOf('--disallowedTools') + 1].split(',');
+    for (const form of ['Bash(*C:/Team/kb*)', 'Bash(*c:/Team/kb*)', 'Bash(*C:\\Team\\kb*)', 'Bash(*c:\\Team\\kb*)', 'Bash(*/c/Team/kb*)']) assert.ok(denied.includes(form), form);
+    assert.doesNotThrow(() => launch('C:/npm/claude.cmd', windows, 'win32', 'cmd.exe'));
+  }
+  // The rules leave the working directory open: a person can have any role edit there. A folder that holds it, which
+  // no rule can close then, is not given at all; neither is one whose path no rule can express.
+  for (const readDirs of [['/trees'], ['/trees/run1'], ['/team/kb (old)']]) {
+    assert.deepEqual(terminalArguments({ ...step, readDirs }, '/tmp/x/system.md', false).args, ['--append-system-prompt-file', '/tmp/x/system.md', step.prompt], readDirs[0]);
+  }
+  // Without a folder the arguments are what they were.
+  for (const readDirs of [undefined, []]) {
+    assert.deepEqual(terminalArguments({ ...step, readDirs }, '/tmp/x/system.md', false).args, ['--append-system-prompt-file', '/tmp/x/system.md', step.prompt]);
+  }
+});
+
 test('arguments reach a .cmd install unchanged, also from a folder with a space in its name', { skip: process.platform !== 'win32' }, t => {
   const { spawnSync } = require('node:child_process');
   const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = require('node:fs');

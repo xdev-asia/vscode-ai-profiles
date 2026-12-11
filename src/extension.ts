@@ -7,6 +7,7 @@ import { ChatPanel } from './panel';
 import { registerChatModels } from './chat-model-provider';
 import { registerSquad } from './squad-view';
 import { registerKnowledge, workspaceKnowledge } from './knowledge-command';
+import { registerCommandAgreement } from './command-agreement-command';
 import { registerRemoteReview } from './remote-review-command';
 import { registerSpecKit } from './spec-kit-command';
 import { registerNotion } from './notion-command';
@@ -259,7 +260,9 @@ export function activate(context: vscode.ExtensionContext): XDevAI {
   );
 
   const overview = registerOverview(context, squad, accounts, profiles, terminals, audit, gitBash);
-  registerKnowledge(context, squad, audit);
+  // The Squad view shows the line of a knowledge repository that is behind or not used any more: it is drawn again when that changes.
+  registerKnowledge(context, squad, audit, () => void squad.delivery?.refresh?.());
+  registerCommandAgreement(context, squad, audit);
   registerObserve(context, squad, audit, () => overview.data(), workspaceKnowledge);
   registerXdevMcp(context, squad, accounts, profiles, {
     audit,

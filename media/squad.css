@@ -47,6 +47,8 @@ h2 { font-size: 14px; font-weight: 600; }
 #chat-messages small { color: var(--muted); margin-inline-start: 6px; }
 #chat-status, .chat-hint { color: var(--muted); }
 #chat-error { color: var(--vscode-errorForeground); }
+.knowledge-line { margin: 0; padding: 4px 8px; border-inline-start: 3px solid var(--warning); background: var(--vscode-textBlockQuote-background, rgba(128, 128, 128, .12)); overflow-wrap: anywhere; }
+.knowledge-line button.link { margin-inline-start: 6px; }
 #chat-status:empty, #chat-error:empty, #chat-panel > .actions:not(:has(> :not([hidden]))) { display: none; }
 #chat-jobs { display: grid; gap: 4px; padding-inline-start: 18px; margin-block: 8px; }
 #plan-setup { list-style: none; padding: 0; margin: 4px 0 8px; display: grid; gap: 2px; font-size: 0.9em; }

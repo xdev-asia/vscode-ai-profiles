@@ -3,8 +3,8 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { gitProgram } from './git-program';
 import {
-  canUpdateKnowledge, defaultKnowledgeInclude, knowledgeContext, knowledgeEntryFiles, knowledgeFingerprint, knowledgeIndex, knowledgeRoot, knowledgeState, readKnowledgeSetting,
-  updateKnowledge,
+  canUpdateKnowledge, defaultKnowledgeInclude, knowledgeContext, knowledgeEntryFiles, knowledgeFingerprint, knowledgeIndex, knowledgeNotice, knowledgeRoot, knowledgeState,
+  readKnowledgeSetting, updateKnowledge,
   type KnowledgeGit, type KnowledgeIndex, type KnowledgeSetting, type KnowledgeState
 } from './knowledge';
 
@@ -111,6 +111,30 @@ export const folderFingerprint = (folder: string): Promise<string | undefined> =
 /** How the clone stood against its remote at the last check; undefined before the first one or without a repository. */
 export const knowledgeBehind = (): KnowledgeState | undefined => chosenRoot() ? behind : undefined;
 
+/** What a person reads when the folder they chose is not used any more, because the setting no longer says what was agreed. */
+const notUsed = {
+  changed: 'The knowledge repository is not used: its include patterns or entry file differ from what was chosen.',
+  unusable: 'The knowledge repository is not used: the include patterns of its setting are not usable.',
+  'not-chosen': 'The knowledge repository is not used: its setting names another folder than the one chosen in this workspace.',
+  'no-folder': 'The knowledge repository is not used: the folder its setting names is not in this workspace.',
+  unset: 'The knowledge repository is not used: its setting was removed after a folder was chosen in this workspace.'
+};
+
+/**
+ * The line the Squad view shows about the knowledge repository, and what its button does; undefined when nothing waits
+ * for the user. A clone that is behind gets the Overview's line, with **Update** only when nothing of the user's would be
+ * touched. A chosen folder that is not used any more gets the warning's words, with **Choose Knowledge Repository**:
+ * also when the setting names another folder, or one that is gone, or was removed, after a person chose here. Nothing
+ * is shown when nobody chose a folder here.
+ */
+export function knowledgeLine(): { text: string; action?: 'update' | 'choose' } | undefined {
+  const now = choice().state;
+  if (now === 'changed' || now === 'unusable' || ((now === 'not-chosen' || now === 'no-folder' || now === 'unset') && agreed())) return { text: notUsed[now], action: 'choose' };
+  const state = knowledgeBehind();
+  const text = knowledgeNotice(state);
+  return text ? { text, ...(state && canUpdateKnowledge(state) ? { action: 'update' as const } : {}) } : undefined;
+}
+
 /** What `xdev_knowledge_status` and the status command say. */
 export async function knowledgeStatus(fetch = false): Promise<Record<string, unknown>> {
   const setting = readKnowledgeSetting(settings().get('repository'));
@@ -162,9 +186,7 @@ export function registerKnowledge(
     if (warned === now) return;
     warned = now;
     const action = 'Choose Knowledge Repository';
-    void Promise.resolve(vscode.window.showWarningMessage(now === 'changed'
-      ? 'The knowledge repository is not used: its include patterns or entry file differ from what was chosen.'
-      : 'The knowledge repository is not used: the include patterns of its setting are not usable.', action))
+    void Promise.resolve(vscode.window.showWarningMessage(notUsed[now], action))
       .then(picked => picked === action ? vscode.commands.executeCommand('xdevAi.knowledge.choose') : undefined)
       .then(undefined, () => undefined);
   }
@@ -246,7 +268,14 @@ export function registerKnowledge(
     const found = chosenRoot();
     if (!found) throw new Error('No knowledge repository is chosen. Run “xDev AI: Choose Knowledge Repository”.');
     const before = (await run(['rev-parse', 'HEAD'], found.root)).trim();
-    behind = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Updating the knowledge repository…' }, () => updateKnowledge(found.root, run));
+    try {
+      behind = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Updating the knowledge repository…' }, () => updateKnowledge(found.root, run));
+    } catch (error) {
+      // Refused or failed: the line says what the clone is now, and offers Update only when it still may.
+      behind = await knowledgeState(found.root, run, false).catch(() => behind);
+      changed();
+      throw error;
+    }
     cached = undefined;
     const moved = behind.head !== before;
     void audit.record('user', 'knowledge_update', true, { from: before.slice(0, 12), to: behind.head.slice(0, 12), askedRemote: behind.fetched });
@@ -267,10 +296,12 @@ export function registerKnowledge(
     const found = chosenRoot();
     if (!found) return;
     const now = await knowledgeState(found.root, run, true).catch(() => undefined);
-    if (!now) return;
-    const was = behind?.behind;
+    // Another folder may have been chosen while the remote was asked.
+    if (!now || chosenRoot()?.root !== found.root) return;
+    const line = JSON.stringify(knowledgeLine());
     behind = now;
-    if (was !== now.behind) changed();
+    // The line of the Squad view follows the state: also local changes that came or went at the same count.
+    if (JSON.stringify(knowledgeLine()) !== line) changed();
     if (!notify || !canUpdateKnowledge(now) || told === now.head) return;
     told = now.head;
     const action = 'Update';
@@ -288,6 +319,8 @@ export function registerKnowledge(
       if (!event.affectsConfiguration('xdevAi.knowledge')) return;
       cached = behind = undefined;
       changed();
+      // The state is asked again now, so the line does not wait for the next check; Choose asks once it has saved.
+      if (!choosing) void check(false);
       if (!choosing && event.affectsConfiguration('xdevAi.knowledge.repository')) warn();
     }),
     { dispose: () => { clearTimeout(first); clearInterval(timer); } }

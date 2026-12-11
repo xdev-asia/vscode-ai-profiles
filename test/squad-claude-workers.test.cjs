@@ -572,6 +572,7 @@ test('with a knowledge repository, Lead and each worker may read it and are told
 });
 
 const changedNotice = folder => `The knowledge repository changed while this step ran. Workers must not change it: check ${basename(folder)} with git status.`;
+const uncheckedNotice = folder => `The knowledge repository could not be checked after this step: it may have been changed or removed. Check ${basename(folder)} with git status.`;
 
 /** A knowledge folder, and a host that says what the folder looks like: `look()` is asked before and after each worker. */
 async function knowledgeSetup(t, respond, look, prefix = 'xdev-knowledge-folder-', extraHost = () => ({})) {
@@ -739,6 +740,192 @@ test('a knowledge repository that holds the working directory goes to a worker t
   assert.equal(asked.length, 2, 'the folder is looked at for Lead only');
   assert.equal(chat.snapshot().entries.filter(entry => entry.author === 'Squad'
     && entry.text === 'The knowledge repository was not given to this worker: it holds the worker\'s working directory, so the read-only rule would stop the worker\'s own edits.').length, 1);
+});
+
+test('a step continued in a terminal may read the knowledge repository, and Mark step done says when it changed meanwhile', async t => {
+  const answers = request => request.mode === 'plan'
+    ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Follow the commit convention' }, { role: 'Review', brief: 'Review it' }, { role: 'Tests', brief: 'Test it' }] })
+    : report({ status: 'done', summary: 'ok', files_changed: [], tests: '', memory: [] });
+  let seen = 'first';
+  const { open, runs, kb, asked } = await knowledgeSetup(t, answers, () => seen);
+  const chat = open();
+  await chat.send('Do it');
+  await settle(chat);
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  const runId = chat.snapshot().runs[0].id;
+  asked.length = 0;
+
+  const step = await chat.startTerminalStep(runId);
+  assert.deepEqual(step.knowledge, { given: true, folder: kb });
+  assert.deepEqual(step.readDirs, [kb], 'the session may read the folder');
+  assert.match(step.system, /^Make the code changes for your task in this git worktree\./, 'the instructions of the role');
+  assert.ok(step.system.endsWith(`\n\nTeam knowledge (read-only): ${kb}\nIt holds 3 documents.\nRead what the task needs. Change nothing there.`), 'then the section a headless worker gets');
+  assert.ok(!step.prompt.includes('Team knowledge'), 'the section is in the instructions, not the task');
+  assert.equal(runs.length, 1, 'no headless worker ran');
+  assert.deepEqual(asked, [kb], 'what git sees of the folder is kept when the terminal starts');
+  assert.deepEqual(chat.snapshot().runs[0].steps[0].knowledge, { root: kb, look: 'first' });
+
+  // Something changes the folder while the terminal is open; another window, or this one after a reload, marks the step done.
+  seen = 'second';
+  await open().completeStep(runId, 'Implemented by hand');
+  let [run] = chat.snapshot().runs;
+  assert.equal(run.steps[0].status, 'done', 'the step is not failed, and nothing is put back');
+  assert.equal(run.steps[0].summary, `Implemented by hand\n${changedNotice(kb)}`);
+  assert.equal(run.steps[0].knowledge, undefined, 'nothing is kept once the step is done');
+  assert.ok(chat.snapshot().entries.some(entry => entry.author === 'Implement' && entry.text === `Implemented by hand\n${changedNotice(kb)}`), 'the reply in the chat says it too');
+  assert.deepEqual(asked, [kb, kb]);
+  await assert.rejects(chat.completeStep(runId), /only after continuing it in a terminal/);
+
+  // Nothing changed while the next terminal was open: nothing is said.
+  await chat.startTerminalStep(runId);
+  await chat.completeStep(runId);
+  [run] = chat.snapshot().runs;
+  assert.equal(run.steps[1].summary, 'Done in the terminal.');
+
+  // Git could not describe the folder when the terminal started: a change to it could not be seen, so it is not given.
+  const unchecked = 'The knowledge repository was not given to this worker: it could not be checked before the step, so a change to it during the step could not be seen.';
+  seen = undefined;
+  const blind = await chat.startTerminalStep(runId);
+  assert.deepEqual(blind.knowledge, { given: false, reason: unchecked });
+  assert.deepEqual(blind.readDirs, []);
+  assert.ok(!blind.system.includes('Team knowledge'), 'the session is told nothing about it');
+  assert.equal(chat.snapshot().runs[0].steps[2].knowledge, undefined);
+  assert.equal(chat.snapshot().entries.filter(entry => entry.author === 'Squad' && entry.text === unchecked).length, 1, 'the person reads why');
+  seen = 'third';
+  await chat.completeStep(runId);
+  [run] = chat.snapshot().runs;
+  assert.equal(run.steps[2].summary, 'Done in the terminal.', 'a folder the terminal did not get is not compared');
+
+  // Git cannot describe the folder at Mark step done: it was removed, or is no repository any more. The step says so.
+  let now = 'before';
+  const gone = await knowledgeSetup(t, answers, () => now);
+  const other = gone.open();
+  await other.send('Do it');
+  await settle(other);
+  await (await other.approve(other.snapshot().plan.id)).finished;
+  const otherRun = other.snapshot().runs[0].id;
+  await other.startTerminalStep(otherRun);
+  assert.deepEqual(other.snapshot().runs[0].steps[0].knowledge, { root: gone.kb, look: 'before' });
+  now = undefined;
+  await other.completeStep(otherRun, 'Fixed by hand');
+  [run] = other.snapshot().runs;
+  assert.equal(run.steps[0].status, 'done', 'the step is not failed');
+  assert.equal(run.steps[0].summary, `Fixed by hand\n${uncheckedNotice(gone.kb)}`);
+  assert.ok(other.snapshot().entries.some(entry => entry.author === 'Implement' && entry.text === `Fixed by hand\n${uncheckedNotice(gone.kb)}`), 'the reply in the chat says it too');
+});
+
+test('one terminal takes a step, and none takes a step that started headless while the terminal was being prepared', async t => {
+  const answers = request => request.mode === 'plan'
+    ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do it' }, { role: 'Review', brief: 'Review it' }] })
+    : report({ status: 'done', summary: 'ok', files_changed: [], tests: '', memory: [] });
+  // The knowledge repository answers when the test lets it.
+  let gate = Promise.resolve();
+  const { open } = await knowledgeSetup(t, answers, () => 'same', undefined, kb => ({
+    knowledge: async () => { await gate; return { root: kb, context: `Team knowledge (read-only): ${kb}` }; }
+  }));
+  const chat = open();
+  await chat.send('Do it');
+  await settle(chat);
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  const runId = chat.snapshot().runs[0].id;
+  const said = role => chat.snapshot().entries.filter(entry => entry.text.startsWith(`${role} continues in a terminal`)).length;
+
+  // A click in the view and an MCP client at the same time: one terminal opens, the other is refused.
+  const both = await Promise.allSettled([chat.startTerminalStep(runId), chat.startTerminalStep(runId)]);
+  assert.deepEqual(both.map(result => result.status).sort(), ['fulfilled', 'rejected']);
+  assert.match(both.find(result => result.status === 'rejected').reason.message, /Implement is open in a terminal/);
+  assert.equal(said('Implement'), 1);
+  await chat.completeStep(runId);
+
+  // Review starts headless while its terminal waits for the knowledge repository: the terminal is refused.
+  let release;
+  gate = new Promise(resolve => { release = resolve; });
+  const opening = chat.startTerminalStep(runId);
+  const started = await chat.runStep(runId);
+  release();
+  await assert.rejects(opening, /Wait for the current run|changed while its terminal was being prepared/);
+  await started.finished;
+  const [run] = chat.snapshot().runs;
+  assert.equal(run.steps[1].status, 'done', 'the headless step is not taken over');
+  assert.equal(run.steps[1].summary, 'ok');
+  assert.equal(run.steps[1].knowledge, undefined);
+  assert.equal(said('Review'), 0);
+});
+
+test('a step continued in a terminal does not get a knowledge repository no rule can close, and the person reads why once', async t => {
+  const answers = request => request.mode === 'plan'
+    ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do it' }, { role: 'Review', brief: 'Review it' }] })
+    : report({ status: 'done', summary: 'ok', files_changed: [], tests: '', memory: [] });
+  const withheld = {
+    path: 'The knowledge repository was not given to this worker: its path holds a character the read-only rule cannot express.',
+    holds: 'The knowledge repository was not given to this worker: it holds the worker\'s working directory, so the read-only rule would stop the worker\'s own edits.'
+  };
+  const plain = step => {
+    assert.deepEqual(step.readDirs, []);
+    assert.ok(!step.system.includes('Team knowledge'), 'the session is told nothing about it');
+  };
+
+  // A path no rule can express: the headless worker and the terminal after it both go without, and it is said once.
+  const odd = await knowledgeSetup(t, answers, () => 'same', 'xdev-knowledge (odd) ');
+  let chat = odd.open();
+  await chat.send('Do it');
+  await settle(chat);
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  await (await chat.runStep(chat.snapshot().runs[0].id)).finished;
+  let step = await chat.startTerminalStep(chat.snapshot().runs[0].id);
+  assert.deepEqual(step.knowledge, { given: false, reason: withheld.path });
+  plain(step);
+  assert.equal(chat.snapshot().entries.filter(entry => entry.author === 'Squad' && entry.text === withheld.path).length, 1);
+  assert.equal(chat.snapshot().runs[0].steps[1].knowledge, undefined);
+  assert.deepEqual(odd.asked, [], 'a folder nobody got is not looked at');
+
+  // The repository holds the worktree. A headless Review only reads and gets it; in a terminal the person can have Review
+  // edit, so the rule would close its own worktree, and the terminal goes without.
+  const holder = await knowledgeSetup(t, answers, () => 'same', undefined, folder => ({ folder: () => join(folder, 'app') }));
+  chat = holder.open();
+  await chat.send('Do it');
+  await settle(chat);
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  const runId = chat.snapshot().runs[0].id;
+  await chat.skipStep(runId);
+  holder.asked.length = 0;
+  step = await chat.startTerminalStep(runId);
+  assert.equal(step.role, 'Review');
+  assert.deepEqual(step.knowledge, { given: false, reason: withheld.holds });
+  plain(step);
+  assert.deepEqual(holder.asked, []);
+  await chat.completeStep(runId);
+  assert.equal(chat.snapshot().runs[0].steps[1].summary, 'Done in the terminal.');
+  assert.equal(chat.snapshot().entries.filter(entry => entry.text === withheld.holds).length, 1);
+
+  // Claude Code is a .cmd install, which cmd.exe starts: a path with & cannot reach it, so the terminal goes without
+  // the folder and still opens. Without cmd.exe the same folder is given.
+  const amp = await knowledgeSetup(t, answers, () => 'same', 'xdev-knowledge R&D ');
+  chat = amp.open();
+  await chat.send('Do it');
+  await settle(chat);
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  const ampRun = chat.snapshot().runs[0].id;
+  amp.asked.length = 0;
+  step = await chat.startTerminalStep(ampRun, undefined, true);
+  assert.deepEqual(step.knowledge, { given: false, reason: withheld.path });
+  plain(step);
+  assert.deepEqual(amp.asked, [], 'a folder the terminal does not get is not looked at');
+  await chat.completeStep(ampRun);
+  step = await chat.startTerminalStep(ampRun);
+  assert.deepEqual(step.knowledge, { given: true, folder: amp.kb });
+  assert.equal(chat.snapshot().entries.filter(entry => entry.text === withheld.path).length, 1);
+
+  // No knowledge repository: the terminal opens as before, and the reason says none is in use.
+  const none = await setup(t, answers);
+  chat = none.open();
+  await chat.send('Do it');
+  await settle(chat);
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  step = await chat.startTerminalStep(chat.snapshot().runs[0].id);
+  assert.deepEqual(step.knowledge, { given: false, reason: 'No knowledge repository is in use in this window.' });
+  plain(step);
+  assert.match(step.system, /^Make the code changes for your task in this git worktree\.[^\n]*$/, 'the instructions of the role alone');
 });
 
 test('a repository that left the workspace stops the approval before any worktree', async t => {
@@ -1537,4 +1724,189 @@ test('Clean up and the automatic clean-up leave a run alone while its checks run
   assert.equal(during.there, true);
   assert.equal(during.stops, 0, 'nothing was stopped under the checks');
   assert.ok(run());
+});
+
+// The agreement to service commands that come from a workspace file (command-agreement.ts): the host gives each
+// entry's state with the setting, from one read. `now.state` is that state, `now.setting` the setting when it changed.
+const agreedTo = now => async () => {
+  now.reads = (now.reads ?? 0) + 1;
+  return { trusted: true, setting: now.setting ?? database, agreement: () => now.state === 'changed' ? { state: 'changed', changed: ['start'] } : { state: now.state } };
+};
+const notAgreed = 'The service commands of workspace are not agreed to on this computer. Read them with “xDev AI: Review Service Commands”, then run the step again.';
+
+test('an entry that is not agreed to runs no command: the step fails before its worker with the sentence, and no variable reaches a worker', async t => {
+  const now = { state: 'needed' };
+  const { chat, runs, calls, runId, run } = await serviceRun(t, { setting: database, hostExtra: { services: agreedTo(now) } });
+  const short = runId.slice(0, 8).toLowerCase();
+  const before = runs.length;
+  await (await chat.runStep(runId)).finished;
+  assert.deepEqual(calls, [], 'no start, ready or stop');
+  assert.equal(runs.length, before, 'no worker started');
+  assert.equal(run().steps[0].status, 'failed');
+  assert.ok(run().steps[0].summary.includes(notAgreed), run().steps[0].summary);
+  assert.equal(run().services[0].problem, notAgreed);
+  assert.equal(run().services[0].started, undefined);
+  // Agreed: the same step starts the service, and its worker gets the variable.
+  now.state = 'agreed';
+  await (await chat.runStep(runId)).finished;
+  assert.equal(ups(calls), 1);
+  assert.equal(runs.length, before + 1);
+  assert.equal(runs.at(-1).settings.env.DATABASE_URL, `postgres://db/app_${short}`);
+  assert.equal(run().services[0].stop, `docker compose rm -sf db-${short}`, 'the stop it was started with is kept, with the run id in it');
+});
+
+test('an own entry runs as before, and a host with the agreement that has no state for an entry runs none of it', async t => {
+  const own = await serviceRun(t, { setting: database, steps: 1, hostExtra: { services: agreedTo({ state: 'own' }) } });
+  await (await own.chat.runStep(own.runId)).finished;
+  assert.deepEqual([ups(own.calls), stops(own.calls)], [1, 1]);
+  const none = await serviceRun(t, { setting: database, steps: 1, hostExtra: { services: async () => ({ trusted: true, setting: database, agreement: () => undefined }) } });
+  await (await none.chat.runStep(none.runId)).finished;
+  assert.deepEqual(none.calls, []);
+  assert.equal(none.run().steps[0].status, 'failed');
+});
+
+test('a service recorded as running whose entry changed gets no ready check at the next step, which fails; Finish runs the kept stop without the variables', async t => {
+  const now = { state: 'agreed' };
+  const { chat, runs, calls, runId, run, entries } = await serviceRun(t, { setting: database, hostExtra: { services: agreedTo(now) } });
+  await (await chat.runStep(runId)).finished;
+  const before = calls.length;
+  const workers = runs.length;
+  now.state = 'changed';
+  await (await chat.runStep(runId)).finished;
+  assert.deepEqual(calls.slice(before), [], 'not even its ready check');
+  assert.equal(runs.length, workers, 'no worker started');
+  assert.equal(run().steps[1].status, 'failed');
+  assert.ok(run().steps[1].summary.includes(notAgreed));
+  assert.ok(run().services[0].started && !run().services[0].stopped, 'still recorded as running');
+  await chat.finish(runId);
+  assert.equal(stops(calls), 1);
+  assert.equal(calls.at(-1).env, undefined, 'its variables only while the entry is as agreed');
+  assert.ok(entries().some(text => text.startsWith('Stopped the service of workspace. It ran without the service\'s variables')), entries().join('\n'));
+});
+
+test('the checks of a repository whose entry is not agreed to run no command and give one failed check named after the entry', async t => {
+  const now = { state: 'agreed' };
+  const { chat, calls, runId, run, entries } = await serviceRun(t, { setting: database, steps: 1, hostExtra: { services: agreedTo(now) } });
+  await (await chat.runStep(runId)).finished;
+  now.state = 'needed';
+  const before = calls.length;
+  const checks = await chat.verifyRun(runId);
+  assert.deepEqual(calls.slice(before), [], 'neither the service nor npm test');
+  assert.deepEqual(checks.map(check => ({ ...check })), [{ repo: '.', command: 'xdevAi.squad.services["."]', ok: false, code: null, ms: 0, output: notAgreed }]);
+  assert.equal(run().verify.checks[0].ok, false);
+  const { runCheckState } = require('../dist/run-check.js');
+  assert.notEqual(runCheckState(run()).state, 'passed');
+  assert.ok(entries().some(text => text === `${notAgreed} The checks of workspace did not run.`));
+});
+
+test('Finish runs the stop the service was started with, once, and never the stop the setting has now', async t => {
+  for (const state of ['changed', 'own']) {
+    const now = { state: 'agreed' };
+    const { chat, calls, runId, run } = await serviceRun(t, { setting: database, hostExtra: { services: agreedTo(now) } });
+    const short = runId.slice(0, 8).toLowerCase();
+    await (await chat.runStep(runId)).finished;
+    now.setting = { '.': { ...database['.'], stop: 'docker compose down -v' } };
+    now.state = state;
+    await chat.finish(runId);
+    assert.deepEqual(calls.filter(call => /rm -sf|down -v/.test(call.command)).map(call => call.command), [`docker compose rm -sf db-${short}`], state);
+    assert.ok(run().services[0].stopped);
+    // The person's own entry is as they want it: the variables go with the kept stop.
+    assert.equal(calls.at(-1).env?.DATABASE_URL, state === 'own' ? `postgres://db/app_${short}` : undefined, state);
+  }
+});
+
+test('a kept stop gets the variables of the entry agreed to now only while they are the ones its service was started with', async t => {
+  for (const [later, expected] of [['v1', true], ['v2', false]]) {
+    const now = { state: 'agreed', variables: 'v1' };
+    // The host gives a fingerprint of each entry's variables, as command-agreement-command.ts does.
+    const services = async () => ({ ...(await agreedTo(now)()), variables: () => now.variables });
+    const { chat, calls, runId, run, entries } = await serviceRun(t, { setting: database, hostExtra: { services } });
+    const short = runId.slice(0, 8).toLowerCase();
+    await (await chat.runStep(runId)).finished;
+    assert.equal(run().services[0].variables, 'v1', 'kept with the stop');
+    // Another text of the entry, agreed to as well: a new stop, and the variables as before (v1) or changed (v2).
+    now.setting = { '.': { ...database['.'], stop: 'docker compose down -v', ...(later === 'v2' ? { env: { DATABASE_URL: 'postgres://other/app_${runId}' } } : {}) } };
+    now.variables = later;
+    await chat.finish(runId);
+    assert.equal(calls.at(-1).command, `docker compose rm -sf db-${short}`, 'the kept stop');
+    assert.equal(calls.at(-1).env?.DATABASE_URL, expected ? `postgres://db/app_${short}` : undefined, later);
+    assert.equal(entries().includes('Stopped the service of workspace. It ran without the service\'s variables: they changed since the service was started.'), !expected, entries().join('\n'));
+  }
+});
+
+test('a service started before stops were kept, whose entry is not agreed to: Finish leaves it running, Remove and Clean up are refused, and after the agreement Remove stops it once', async t => {
+  const now = { state: 'agreed' };
+  const { chat, calls, runId, run, entries } = await serviceRun(t, { setting: database, hostExtra: { services: agreedTo(now) } });
+  await (await chat.runStep(runId)).finished;
+  // As an older xDev AI left it: no stop on the record.
+  await chat.write(state => { delete state.runs[0].services[0].stop; });
+  now.state = 'needed';
+  await chat.finish(runId);
+  assert.equal(stops(calls), 0);
+  assert.notEqual(run().status, 'active', 'the run is finished');
+  assert.ok(run().services[0].started && !run().services[0].stopped, 'and its service stays recorded as running');
+  assert.match(run().services[0].problem, /^The service of workspace was left running: it was started before xDev AI kept the stop command/);
+  assert.ok(entries().some(text => text === run().services[0].problem));
+  assert.deepEqual(await chat.servicesThatCannotStop(runId), ['.']);
+  const refused = /: The service of workspace is still running and its commands are not agreed to on this computer, so xDev AI cannot stop it\. Agree with “xDev AI: Review Service Commands” and remove the run again, or choose “Remove and leave the service running”\.$/;
+  await assert.rejects(chat.removeRun(runId), refused);
+  assert.ok(run(), 'the run stays');
+  // Clean up at the person's request is refused too; the automatic clean-up leaves the run in place.
+  await chat.write(state => { state.runs[0].trees[0].merged = Date.now(); });
+  await assert.rejects(chat.cleanRun(runId), refused);
+  await chat.pruneRuns(1, Date.now() + 10 * 86_400_000);
+  assert.ok(run(), 'pruneRuns did not choose for the person');
+  assert.equal(stops(calls), 0);
+
+  now.state = 'agreed';
+  assert.deepEqual(await chat.servicesThatCannotStop(runId), []);
+  await chat.removeRun(runId);
+  assert.equal(stops(calls), 1, 'the entry\'s stop, once');
+  assert.equal(chat.snapshot().runs.length, 0);
+});
+
+test('Remove and leave the service running removes the run, runs no stop, and is said in the chat and the audit log; only the services the question named are left', async t => {
+  const now = { state: 'agreed' };
+  const audited = [];
+  const { chat, calls, runId, entries } = await serviceRun(t, { setting: database, hostExtra: { services: agreedTo(now), audit: (...entry) => audited.push(entry) } });
+  await (await chat.runStep(runId)).finished;
+  await chat.write(state => { delete state.runs[0].services[0].stop; });
+  now.state = 'changed';
+  await assert.rejects(chat.removeRun(runId), /cannot stop it/);
+  await assert.rejects(chat.removeRun(runId, { leaveServices: [] }), /cannot stop it/);
+  // The question named another repository: by the yes this one cannot be stopped either, so the removal is refused.
+  await assert.rejects(chat.removeRun(runId, { leaveServices: ['api'] }), /: The service of workspace is still running and its commands are not agreed to on this computer/);
+  assert.equal(chat.snapshot().runs.length, 1);
+  await chat.removeRun(runId, { leaveServices: ['.'] });
+  assert.equal(chat.snapshot().runs.length, 0);
+  assert.equal(stops(calls), 0);
+  assert.ok(entries().some(text => /^As you chose, the service of workspace was left running/.test(text)), entries().join('\n'));
+  assert.equal(entries().filter(text => /was left running/.test(text)).length, 1, 'said once');
+  assert.deepEqual(audited.filter(([action]) => action === 'services_left_running'), [['services_left_running', true, { runId, repos: ['.'] }]]);
+});
+
+test('one read of the setting for each action: what runs is the entry whose state was worked out', async t => {
+  let reads = 0;
+  const other = { '.': { ...database['.'], start: 'docker compose up -d other-${runId}', ready: 'pg_isready -h other' } };
+  // Every second answer is another text, which nobody agreed to: a second read would run it, or fail the step.
+  const services = async () => reads++ % 2 === 0
+    ? { trusted: true, setting: database, agreement: () => ({ state: 'agreed' }) }
+    : { trusted: true, setting: other, agreement: () => ({ state: 'needed' }) };
+  const { chat, runs, calls, runId, run } = await serviceRun(t, { setting: database, hostExtra: { services } });
+  const short = runId.slice(0, 8).toLowerCase();
+  reads = 0;
+  await (await chat.runStep(runId)).finished;
+  assert.equal(reads, 1, 'one read for the step');
+  assert.deepEqual(calls.map(call => call.command), [`docker compose up -d db-${short}`, `pg_isready -h db-${short}`]);
+  assert.equal(run().steps[0].status, 'done');
+  assert.equal(runs.at(-1).settings.env.DATABASE_URL, `postgres://db/app_${short}`);
+  reads = 0;
+  const before = calls.length;
+  await chat.verifyRun(runId);
+  assert.equal(reads, 1, 'one read for the checks of the repository');
+  assert.deepEqual(calls.slice(before).map(call => call.command), [`pg_isready -h db-${short}`, 'npm test']);
+  reads = 0;
+  await chat.removeRun(runId);
+  assert.equal(reads, 1, 'one read for Remove');
+  assert.equal(calls.at(-1).command, `docker compose rm -sf db-${short}`);
 });

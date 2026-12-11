@@ -89,6 +89,7 @@ function mountSquadChat(vscode, roles) {
     renderRuns(snapshot.runs ?? []);
     renderBoard(state);
     renderLive(snapshot.working ?? (snapshot.live ? [{ live: snapshot.live }] : []), busy, snapshot.runs ?? []);
+    renderKnowledge(state.knowledge);
     const profileFor = role => state.accounts.find(profile => profile.id === state.seats[role]?.account);
     const lead = profileFor('Lead');
     const leadUsable = lead?.kind === 'api' || (['Claude Code', 'Codex'].includes(lead?.detail) && snapshot.workers);
@@ -722,6 +723,25 @@ function mountSquadChat(vscode, roles) {
     if (step.status !== 'running') add('Skip step', 'stepSkip', () => ({}));
     box.append(actions);
     return box;
+  }
+
+  // The team's knowledge repository is behind its remote, or not used any more: one line, with the command that helps when there is one.
+  const knowledgeButtons = { update: 'Update', choose: 'Choose Knowledge Repository' };
+  let knowledgeKey;
+  function renderKnowledge(line) {
+    const box = byId('chat-knowledge');
+    const key = line ? JSON.stringify(line) : '';
+    if (key === knowledgeKey) return;
+    knowledgeKey = key;
+    box.hidden = !line;
+    if (!line) { box.replaceChildren(); return; }
+    box.replaceChildren(element('span', line.text));
+    if (Object.hasOwn(knowledgeButtons, line.action ?? '')) {
+      const button = element('button', knowledgeButtons[line.action], 'link');
+      button.type = 'button';
+      button.addEventListener('click', () => send('knowledge', { command: line.action }));
+      box.append(button);
+    }
   }
 
   // First run: one click gives every role the same account instead of four trips to Roles.

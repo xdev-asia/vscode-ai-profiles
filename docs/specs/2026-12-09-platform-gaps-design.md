@@ -241,7 +241,7 @@ This spec is accepted when the reviewer has answered the open questions and `doc
 ## Open questions
 
 1. Who is the Admin of the team's server, and where does it run after the trial?
-2. S5: the order of the splits, and whether each waits for a quiet week on that file.
+2. S5: the order of the splits, and whether each waits for a quiet week on that file. [Answered 2026-12-11: the three splits are built side by side, one pull request each, without waiting.]
 
 ## Sources
 

@@ -480,6 +480,9 @@ export function workerArguments(
   return args;
 }
 
+/** The characters `launch` refuses to hand a `.cmd` install, because cmd.exe would read them. */
+export const cmdRefuses = /[%&|<>^\r\n]/;
+
 /**
  * How to start the CLI. On Windows a `.cmd` install only runs through cmd.exe, which reads the whole command line
  * again: `&`, `|`, `<`, `>` and `^` start or redirect commands, `%NAME%` expands, and a line break ends the command.
@@ -490,7 +493,7 @@ export function launch(
   product: { name: string; setting: string } = { name: 'Claude Code', setting: 'xdevAi.claudeExecutable' }
 ): { command: string; args: string[] } {
   if (platform !== 'win32' || !/\.cmd$/i.test(executable)) return { command: executable, args: [...args] };
-  const unsafe = [executable, ...args].find(value => /[%&|<>^\r\n]/.test(value));
+  const unsafe = [executable, ...args].find(value => cmdRefuses.test(value));
   if (unsafe !== undefined) {
     throw new Error(`${product.name} is installed as a .cmd script, and Windows cannot pass this value to it safely: ${unsafe.slice(0, 80)}. `
       + `Set ${product.setting} to the .exe instead.`);
@@ -504,11 +507,25 @@ export function launch(
  * Arguments for an interactive Claude Code terminal that works on one step. The system text is read from
  * `systemFile`. Through cmd.exe (`script`) the task cannot be an argument either, so it joins the file and a
  * fixed sentence starts the session. Returns the arguments and the text to write to `systemFile`.
+ *
+ * `readDirs` are folders the session may read and not change, with the rules a headless worker gets (`readOnlyRules`
+ * and `gitPrintsOnly`). The person can have any role edit, so the rules leave `cwd` open. A folder no rule can close
+ * (`cannotClose`) is left out: the session does not get it. In the terminal the person approves commands, and may have
+ * allowed some for good, so no command may name such a folder at all: the session reads it with its read tools. With
+ * such a folder the permission mode is `default`, whatever the person's settings choose, so that no mode approves
+ * commands or edits there without asking. `--add-dir` and `--disallowedTools` take several values each, so they come
+ * after the option that takes one and before the option that ends with the task.
  */
-export function terminalArguments(step: { system: string; prompt: string }, systemFile: string, script: boolean): { args: string[]; system: string } {
+export function terminalArguments(
+  step: { system: string; prompt: string; cwd?: string; readDirs?: readonly string[] }, systemFile: string, script: boolean
+): { args: string[]; system: string } {
+  const dirs = [...new Set(step.readDirs ?? [])].filter(dir => !cannotClose(dir, step.cwd));
+  const named = dirs.flatMap(dir => written(dir, process.platform).map(text => `Bash(*${text}*)`));
+  const rules = dirs.length ? [...readOnlyRules(dirs, step.cwd), ...named, gitPrintsOnly] : [];
+  const read = dirs.length ? ['--permission-mode', 'default', ...dirs.flatMap(dir => ['--add-dir', dir]), '--disallowedTools', rules.join(',')] : [];
   return script
-    ? { args: ['--append-system-prompt-file', systemFile, 'Start the task described in your instructions.'], system: `${step.system}\n\nYour task:\n${step.prompt}` }
-    : { args: ['--append-system-prompt-file', systemFile, step.prompt], system: step.system };
+    ? { args: [...read, '--append-system-prompt-file', systemFile, 'Start the task described in your instructions.'], system: `${step.system}\n\nYour task:\n${step.prompt}` }
+    : { args: [...read, '--append-system-prompt-file', systemFile, step.prompt], system: step.system };
 }
 
 export function workerEnvironment(profile: TerminalProfile, base: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {

@@ -172,6 +172,10 @@ test('the commands of a setting are listed, each on one line, quoted and cut, wi
   const block = commandBlock('xdevAi.squad.services', { api: { start: 'make db' } });
   assert.equal(block.text, '"api" start: "make db"\n\nxDev AI runs these commands on this computer when a run starts.\n\n');
   assert.equal(block.tooMany, false);
+  // Lines of its own, such as the folder of an entry, come after the commands and count with them.
+  assert.equal(commandBlock('xdevAi.squad.services', { api: { start: 'make db' } }, ['"api" folder: /work/api']).text,
+    '"api" start: "make db"\n"api" folder: /work/api\n\nxDev AI runs these commands on this computer when a run starts.\n\n');
+  assert.equal(commandBlock('xdevAi.squad.services', { api: { start: 'make db' } }, Array.from({ length: 60 }, () => 'x')).tooMany, true);
   assert.equal(commandBlock('xdevAi.sdlc.verifyCommands', Array.from({ length: 61 }, (_, at) => `c${at}`)).tooMany, true, 'more lines than are shown');
   assert.equal(commandBlock('xdevAi.sdlc.verifyCommands', Array.from({ length: 20 }, () => 'x'.repeat(190))).tooMany, true, 'more text than is shown');
   assert.equal(commandBlock('xdevAi.squad.approver', 'ai').text, '');

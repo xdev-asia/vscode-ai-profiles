@@ -60,6 +60,7 @@ export function squadPage({ cspSource, nonce, script, chatScript, workspaceScrip
       <ol id="run-list" class="run-list"></ol>
     </section>
     <section id="chat-live" class="live" aria-label="Worker activity" hidden></section>
+    <p id="chat-knowledge" class="knowledge-line" role="status" hidden></p>
     <p id="chat-status" role="status">Loading squad…</p>
     <p id="chat-error" role="alert"></p>
     <div class="actions">
