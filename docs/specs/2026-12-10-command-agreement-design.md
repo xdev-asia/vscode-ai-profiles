@@ -1,6 +1,6 @@
 # Command agreement design (S2 follow-up)
 
-Status: proposed on 2026-12-10 and revised the same day after a review, not approved. No code is written before the reviewer approves this spec and answers the open questions at its end.
+Status: proposed on 2026-12-10 and revised the same day after a review. Approved by the reviewer on 2026-12-11 with the recommended answer to each of the seven questions at its end (see **Decisions**). Built in two pull requests: the services first, then the worktree set-up, verify and repository verify commands.
 
 The decision already taken (reviewer, 2026-12-10): the commands of `xdevAi.squad.services` (`start`, `ready`, `stop`, per repository) are agreed to by the person once per computer before xDev AI runs them, as the knowledge repository is. It answers the open question at the end of S2 in `docs/specs/2026-12-09-platform-gaps-design.md`. This spec holds the design, the options turned down, and the questions only the reviewer can answer.
 
@@ -236,7 +236,9 @@ Nothing is rewritten and no state is converted. A person whose entries are in th
 18. Withdrawing puts every entry back to `needed`; the audit log holds `commands_agree` and `commands_withdraw`.
 19. `npm test` and the e2e suites pass.
 
-## Open questions
+## Decisions
+
+The reviewer answered every question on 2026-12-11 with the recommended answer: 1 (b), 2 (a), 3 (a), 4 (a), 5 (a), 6 (a), 7 (a). The design above is written for those answers. The questions stay below as they were asked.
 
 1. **Scope.** (a) `xdevAi.squad.services` only; (b) also worktree set-up, verify and repository verify commands, in a second pull request; (c) also the MCP servers of workers. Recommended: (b), with (c) as its own spec.
 2. **Without an agreement.** (a) The step fails before the worker starts and the preflight finding is `stop`; (b) the step runs without the service with the reason said once, as in an untrusted workspace, and the finding is `warn`. Recommended: (a). A worker without its service is paid to write tests it cannot run, and a change in the middle of a run is the case this agreement exists for. (b) is what the two existing agreements and the untrusted workspace do.
