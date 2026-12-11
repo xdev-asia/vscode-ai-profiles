@@ -26,6 +26,7 @@ const vscode = {
       };
     },
     onDidChangeConfiguration: listener => { current.listeners.push(listener); return { dispose() {} }; },
+    onDidChangeWorkspaceFolders: listener => { current.folderListeners.push(listener); return { dispose() {} }; },
     onDidGrantWorkspaceTrust: listener => { current.trustListeners.push(listener); return { dispose() {} }; }
   },
   window: {
@@ -73,7 +74,7 @@ function workspace(t) {
  */
 function open(t, base, before = {}) {
   const window = {
-    trusted: true, user: { ...before.user }, workspace: { ...before.workspace }, folder: {}, said: [], listeners: [], trustListeners: [],
+    trusted: true, user: { ...before.user }, workspace: { ...before.workspace }, folder: {}, said: [], listeners: [], trustListeners: [], folderListeners: [],
     commands: new Map(), audited: [], stored: new Map(Object.entries(before.stored ?? {})), secrets: before.secrets ?? new Map(), runs: before.runs ?? [], forgot: 0,
     folders: [{ name: 'app', uri: { scheme: 'file', fsPath: base } }],
     answer: () => undefined,
@@ -87,6 +88,17 @@ function open(t, base, before = {}) {
       if (value === undefined) delete window[where][key];
       else window[where][key] = value;
       for (const listener of window.listeners) listener({ affectsConfiguration: name => key.startsWith(name) });
+    },
+    /** A folder added to the workspace, or removed from it, as the .code-workspace file or Add Folder does it. */
+    addFolder(name, fsPath) {
+      const added = { name, uri: { scheme: 'file', fsPath } };
+      window.folders = [...window.folders, added];
+      for (const listener of window.folderListeners) listener({ added: [added], removed: [] });
+    },
+    removeFolder(fsPath) {
+      const removed = window.folders.filter(folder => folder.uri.fsPath === fsPath);
+      window.folders = window.folders.filter(folder => folder.uri.fsPath !== fsPath);
+      for (const listener of window.folderListeners) listener({ added: [], removed });
     },
     dialogs: () => window.said.filter(item => item.kind === 'warning' && item.modal),
     notes: () => window.said.filter(item => item.kind === 'warning' && !item.modal),
@@ -483,6 +495,49 @@ test('with no workspace value of a list setting, the start, a change and Review 
   await window.settled();
   assert.equal(scans, 2);
   assert.equal(window.notes().length, 1);
+});
+
+test('in an untrusted workspace, where no list runs, a list of every command looks for no repository for the lists', { timeout: 30_000 }, async t => {
+  const codegraph = require('../dist/squad-codegraph.js');
+  const original = codegraph.workspaceRepositories;
+  let scans = 0;
+  codegraph.workspaceRepositories = (...args) => { scans++; return original(...args); };
+  t.after(() => { codegraph.workspaceRepositories = original; });
+  const base = workspace(t);
+  const window = open(t, base, { workspace: { [verify]: ['npm test'], [setup]: ['npm ci'] } });
+  await window.settled();
+  assert.deepEqual((await window.agreement.list()).map(item => `${item.commands} ${item.repo}`), ['setup api', 'setup web', 'checks .', 'checks api', 'checks web'], 'trusted');
+  window.trusted = false;
+  const before = scans;
+  assert.deepEqual(await window.agreement.list(), []);
+  assert.equal(scans, before);
+});
+
+test('a folder added to the workspace is looked at: what waits there is said, and the kept findings of a plan are dropped', { timeout: 30_000 }, async t => {
+  const base = workspace(t);
+  // The settings of the .code-workspace file: the checks of every folder, and a service of the folder docs.
+  const window = open(t, base, { workspace: { [verify]: ['npm test'], [setting]: { docs: { start: 'make docs' } } } });
+  await window.settled();
+  window.answer = (_message, buttons) => buttons[0];
+  await window.review();
+  await window.settled();
+  assert.deepEqual((await window.agreement.list()).map(item => item.state), ['agreed', 'agreed', 'agreed']);
+  const notes = window.notes().length;
+  const forgot = window.forgot;
+
+  const docs = mkdtempSync(join(tmpdir(), 'xdev-command-agreement-docs-'));
+  t.after(() => { try { rmSync(docs, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { /* the system clears its temporary folder */ } });
+  sh(docs, 'init', '--quiet');
+  window.addFolder('docs', docs);
+  await window.settled();
+  assert.ok(window.forgot > forgot, 'the kept findings of a pending plan are dropped');
+  assert.equal(window.notes().length, notes + 1);
+  assert.equal(window.notes().at(-1).message, 'The service commands of “docs” come from the workspace settings and are not agreed to on this computer. '
+    + 'The check commands of “docs” come from the workspace settings and are not agreed to on this computer. Nothing of them runs until you read and agree to them.');
+  // The folder removed again: nothing waits, and nothing is said.
+  window.removeFolder(docs);
+  await window.settled();
+  assert.equal(window.notes().length, notes + 1);
 });
 
 test('an untrusted workspace says nothing and cannot be reviewed', { timeout: 30_000 }, async t => {

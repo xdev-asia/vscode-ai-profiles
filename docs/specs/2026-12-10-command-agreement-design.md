@@ -332,9 +332,10 @@ The second pull request (`feat/command-agreement-checks`) gives the same agreeme
   - Without `verifyCommands`, it falls back to its own `repositoryAllowedCommands` only, and that is what it agrees to.
 - **Which repositories.** The set-up is asked for every repository of the workspace, as the services are. The checks are asked for the same repositories and the workspace folder itself (`.`): the Verify stage checks it without a run, whether or not it is a repository.
 - **When the repositories are looked for.** Finding the repositories runs `git` in the folders of the workspace. `workerAllowedCommands` holds three commands by default, so a list setting always has a value.
-  - The warning at the start and at a change of a watched setting, **Review Workspace Commands**, and `xdev_squad_agree_commands` want only what waits. They look at the lists only when a workspace level holds a value of a list setting (`listsFromWorkspace()`). Without one, every list is the person's own and none waits.
+  - The warning is worked out at the start, when a watched setting changes, when the workspace is trusted, and when a folder is added to the workspace or removed from it. An added folder can bring repositories whose commands the workspace file already names. This was missing for the services on `main` too. A change of the folders also drops the kept findings of a pending plan (`after()`), as a change of the settings does.
+  - The warning, **Review Workspace Commands** and `xdev_squad_agree_commands` want only what waits. They look at the lists only when a workspace level holds a value of a list setting (`listsFromWorkspace()`). Without one, every list is the person's own and none waits.
   - `xdev_squad_service_commands` asks for the services alone (`list(['services'])`), so it looks for the repositories only when `xdevAi.squad.services` has an entry, as in the first pull request.
-  - `xdev_squad_workspace_commands` lists the person's own lists too, so it looks whenever a list setting has a value.
+  - `xdev_squad_workspace_commands` lists the person's own lists too, so it looks whenever a list setting has a value, but not in an untrusted workspace, where no list runs and none has a state.
 
 **Running the commands**
 
