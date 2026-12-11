@@ -248,6 +248,43 @@ The reviewer answered every question on 2026-12-11 with the recommended answer: 
 6. **Values of variables.** (a) Names and a keyed hash of each value: a changed value asks again and is not shown; (b) names only. Recommended: (a). A changed `DATABASE_URL` can point the tests at another database; the person is told which variable changed and reads the value in the settings.
 7. **Once per computer, or once per workspace on this computer?** (a) `workspaceState`, as the two existing agreements: the same folder opened in another workspace asks again. (b) `globalState`, keyed by the repository's folder path: once per computer and folder, in every workspace that holds it. Recommended: (a). It is the mechanism that exists, withdrawing clears one known place, and the cost is one more question for each other way the folder is opened. (b) is the literal reading of the decision and is as safe, because the folder is part of what is agreed; it needs the key never to be synced between computers **[Not verified]**.
 
+## As built
+
+The first pull request (`feat/command-agreement-services`) builds parts 1 to 11 for `xdevAi.squad.services`. Where the code differs from the text above, or the text was silent, this is what was done.
+
+**Differences**
+
+- `registerCommandAgreement(context, squad, audit, changed)` also takes the Squad chat, as `registerKnowledge` does. It sets `squad.commandAgreement`, which the MCP tools use; it lists the running services for the withdraw question; and it calls `squad.forgetSetup()`, the new way to drop the kept findings of the pending plan.
+- `WorkerHost.services()` may return a promise, because the key of the hashes is read from `context.secrets`. Its answer, `ServicesConfig`, holds `agreement(repo)` next to `trusted` and `setting`, from the same read. A host without `agreement` (the tests, an older host) has only the person's own entries. A host with it that gives no state for an entry that `readService()` accepts is treated as `needed`, so a gap between the two readers runs nothing.
+- `serviceEnv()` is gone. `startService()` returns the variables of the read whose commands it ran, and the step and the checks use those.
+- `PreflightRepo` has `serviceChanged` as well as `serviceAgreement`, so that the finding can name the parts. `preflightFacts()` fills both with `agreementFacts()` from one `serviceCommands()` read. The `services:` of the view's host is `serviceCommands`, in `src/command-agreement-command.ts`, where `inspect()` is used.
+- The store is keyed per setting and per repository: `xdevAi.commands.agreed` holds `{ "xdevAi.squad.services": { "<repository>": { root, start, ready?, stop?, env: { NAME: hash } } } }`. The second pull request can add its settings next to it without migrating. The commands are kept as written, with `${runId}`, trimmed. `readySeconds` is not part of the terms.
+- The dialog has a `folder:` line, because the folder is part of what is agreed (part 1).
+
+**Choices where the text is silent**
+
+- **The key.** The hash key is 32 random bytes in `context.secrets` under `xdevAi.commands.hashKey`. It is made only when the setting has an entry. It is read back after it is stored, so two windows that start together use one key. A key that cannot be read is replaced by one for the window only, so every value looks changed and the person is asked again.
+- **Asking.** There is one modal dialog per repository, with the button **Agree**. Closing one keeps nothing for it and goes on to the next.
+- **The warning.** It is a notice with the button **Review Service Commands**. It is said once per state of each entry: when the window starts, after a change of the setting, and when trust is granted. An untrusted workspace says nothing.
+- **A removed entry.** Its agreement is deleted from the store when the warning is worked out (part 9: "A removed entry is forgotten"). A change of the setting also drops the kept findings of the pending plan.
+- **Repositories.** `src/command-agreement-command.ts` finds the repositories of the workspace with `workspaceRepositories()` and git, as the Squad view does, without importing the view.
+- **The kept `stop`.** `RunService.stop` keeps the text with `${runId}` replaced, or `''` when the entry has none. When the entry is not as agreed, the kept `stop` runs without the variables, and the chat entry adds: "It ran without the service's variables: its commands changed since they were agreed to on this computer."
+- **A service with no `stop` that may run.**
+  - Finish keeps its record running, and `services[].problem` and the chat say: "The service of <repository> was left running: it was started before xDev AI kept the stop command of a service …".
+  - `SquadChat.servicesThatCannotStop(id)` is public. The view and `xdev_squad_remove_run` ask it before the confirmation.
+  - `removeRun(id, { leaveServices: true })` stops the other services of the run and not this one. It writes a chat entry ("As you chose, the service of … was left running …") and the audit entry `services_left_running` with the run and the repositories.
+  - `cleanRun()` is refused with the same sentence. `disposeRun()` leaves the run in place. A plan approved while the list of runs is full can then keep one run more than `runLimit`.
+- **MCP.**
+  - Following the rule that every feature can be controlled through MCP, there are two more tools. `xdev_squad_service_commands` (Squad level `read`) gives the state of each repository's entry, without command text. `xdev_squad_withdraw_commands` (`run`, through `afterYes()`) withdraws as the command does.
+  - `xdev_squad_agree_commands` takes an optional `repo`. Without it, it asks for the only repository that waits. It refuses a question longer than 4,000 characters only when the yes is given in the client; in VS Code the dialog shows it whole.
+  - With `leaveServices: true`, `xdev_squad_remove_run` uses the button **Remove and leave the service running**.
+- **`xdev_settings_set`.**
+  - "Shown whole" (`servicesShownWhole()`) uses the 200-character cut of `quoted()` for the key, each command and each variable name that is not a plain name. The 2,500-character block limit already refuses the call.
+  - After the yes, an entry is agreed to only when the entry in effect is exactly the one written: an own entry, an entry already agreed to and a refused entry are skipped.
+  - The result has `agreedTo` with the repositories.
+- **Names in sentences.** The chat, the step summary and the remove refusal call the first folder "workspace" (`repoName()`), as the existing service sentences do. The dialog, the warning and the preflight finding say "the workspace folder".
+- **Audit.** `commands_agree` holds the setting, the repository, the folder, the three commands and the names of the variables. `commands_withdraw` holds the setting and the repositories. Each has source `user` or `mcp`. The MCP tools are logged under their own names with `{ repo }` only.
+
 ## Not verified
 
 - How VS Code treats a setting without `scope`, and how it joins an object setting of the user and the workspace: not run here. The repository shows only that the code writes such settings to the workspace target (`host.setting` in `src/mcp.ts`, `choose()` in `src/knowledge-command.ts`). Part 3 does not depend on it.

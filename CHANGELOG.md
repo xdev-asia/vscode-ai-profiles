@@ -26,6 +26,8 @@
 
 ### Changed
 
+- **Service commands from a workspace file need your agreement.** An entry of `xdevAi.squad.services` from `.vscode/settings.json` or a workspace file runs nothing until you read its commands and agree on this computer, and again when they change. A plan for a repository whose commands are not agreed to is not approved; the setup check says so. A running service is stopped with the `stop` that was agreed when it started. Through MCP, `xdev_squad_agree_commands` asks for the same agreement.
+
 - **Several folders in one workspace: Set up for this folder asks which folder, and CodeGraph is used per folder.** **Set up MCP for This Folder** (and the button on the MCP tab, which then reads **Set up a folder…** and lists which folders are set up) asks which folder when the workspace has several; the command also takes a folder as an argument. The permissions you pick apply to every folder; only the `.mcp.json` is written in the chosen one. Squad explores a plan with CodeGraph in each repository that has an index, those the request names first, within the same time limit and the same size limit in total, and a worker gets CodeGraph only when its own repository has an index. After a timeout, only a folder that had at least half of the time to itself is paused for 10 minutes, not CodeGraph for all folders.
 
 ### Fixed
