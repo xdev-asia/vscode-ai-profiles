@@ -270,12 +270,30 @@ test('Resume in terminal gives a Claude Code session the knowledge repository, a
   const changed = `The knowledge repository changed while the Implement session resumed in a terminal was open. Workers must not change it: check kb with git status.`;
   await waitFor(() => chat.snapshot().entries.some(entry => entry.run === 'r1' && entry.text === changed), 'the comparison');
   assert.equal(closers.size, 0, 'compared once');
+  assert.deepEqual(chat.resumed, []);
+
+  // A terminal that cannot open keeps nothing for its end.
+  const create = api.window.createTerminal;
+  api.window.createTerminal = () => { throw new Error('No terminal here.'); };
+  await assert.rejects(chat.delivery.resumeSession('r1', 'impl-session'), /No terminal here/);
+  assert.deepEqual([chat.resumed, closers.size], [[], 0]);
+  api.window.createTerminal = create;
+
+  // Git cannot describe the folder: the session, kept by an earlier version, may have had it in its instructions, so
+  // the rules still close it, without the folder to read and with nothing to compare.
+  seen = undefined;
+  const unchecked = await chat.delivery.resumeSession('r1', 'impl-session');
+  assert.equal(unchecked.knowledge.given, false);
+  const args = opened[1].creationOptions.shellArgs;
+  assert.deepEqual(args, resumeArguments('impl-session', [], repo, [kb]));
+  assert.deepEqual([args.slice(0, 4), args.includes('--add-dir'), args[4]], [['--resume', 'impl-session', '--permission-mode', 'default'], false, '--disallowedTools']);
+  assert.equal(closers.size, 0);
 
   // Without a knowledge repository the session opens as it did before, and nothing waits for its end.
   chat.host.knowledge = async () => undefined;
   const plain = await chat.delivery.resumeSession('r1', 'impl-session');
   assert.deepEqual(plain.knowledge, { given: false, reason: 'No knowledge repository is in use in this window.' });
-  assert.deepEqual(opened[1].creationOptions.shellArgs, ['--resume', 'impl-session']);
+  assert.deepEqual(opened[2].creationOptions.shellArgs, ['--resume', 'impl-session']);
   assert.equal(closers.size, 0);
 });
 

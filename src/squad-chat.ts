@@ -27,8 +27,8 @@ import {
   approvers, archiveChat, chatPromptLimit, claudeAgent, defaultSquadOptions, disposableRun, formatCost, formatTokens, heartbeatMs, liveItems, normalizeRun, parallelLimit,
   poolModes, responseLimit, runName, runTitle, settledAt, shorten, sinceLead, squadMetrics, staleMs, stepLogLimit, storageKey, tokensUsed, workerCli, workerProviders,
   workerRoles, type ActiveRun, type Agent, type AgentKind, type CliAgent, type GateOrigin, type GateVerdict, type InFlight, type Job, type LeadSession, type LegacyRun,
-  type Plan, type RunRecord, type RunService, type RunSession, type RunStep, type RunTree, type SquadChatEntry, type SquadDelivery, type SquadNotion, type SquadObserve,
-  type SquadOptions, type SquadSpecKit, type SquadTeamRequests, type StartedRun, type StepActivity, type StepStatus, type Thread, type WorkerHost,
+  type Plan, type ResumedSession, type RunRecord, type RunService, type RunSession, type RunStep, type RunTree, type SquadChatEntry, type SquadDelivery, type SquadNotion,
+  type SquadObserve, type SquadOptions, type SquadSpecKit, type SquadTeamRequests, type StartedRun, type StepActivity, type StepStatus, type Thread, type WorkerHost,
   type ServicesConfig
 } from './squad-types';
 import { dataNote, knowledgeChanged, knowledgeUnchecked, knowledgeWithheld, readOnlyGitNote, roleInstructions, textOnly, workerText } from './squad-prompts';
@@ -89,6 +89,8 @@ export class SquadChat {
   readonly limited = new Map<string, number>();
   /** The knowledge folders this window already said it kept from a worker, with the reason, so it is said once. @internal */
   readonly withheld = new Set<string>();
+  /** The worker sessions resumed in a terminal of this window with the knowledge repository, until it closes. @internal */
+  readonly resumed: ResumedSession[] = [];
   readonly customizations: SquadCustomizations;
   readonly memory: SquadMemory;
   /** Set by the Squad view in a window that can merge, push, and deploy. */
@@ -102,7 +104,7 @@ export class SquadChat {
    * asked). It reads no document. `update` does what Update Knowledge Repository does and returns the state after it;
    * with `apply` false it asks the remote and refuses as the update would, and changes nothing.
    */
-  knowledge?: { status(): Promise<Record<string, unknown>>; update?(apply?: boolean): Promise<Record<string, unknown>> };
+  knowledge?: { status(): Promise<Record<string, unknown>>; update?(apply?: boolean, root?: string): Promise<Record<string, unknown>> };
   specKit?: SquadSpecKit;
   /** The agreement to the service commands of this workspace (command-agreement-command.ts); absent where none is kept. */
   commandAgreement?: SquadCommandAgreement;
@@ -634,10 +636,11 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
    * runs commands that can start programs, so it does not get a folder git cannot describe before the run, and the
    * person reads why, once. A worker that only reads (Lead, Review, a question, a gate, a stage) runs only read tools
    * and git's read commands, and a Codex worker runs in a sandbox that also holds what its commands start, so they still
-   * get the folder then, and nothing is compared.
+   * get the folder then, and nothing is compared. `given.folder` is set to the knowledge repository the worker was
+   * given, or to undefined, for a run step to keep with the session.
    * @internal
    */
-  async work(request: WorkerRequest, readDirs: readonly string[] = [], notices?: string[]): Promise<string> {
+  async work(request: WorkerRequest, readDirs: readonly string[] = [], notices?: string[], given?: { folder?: string }): Promise<string> {
     const listed = await this.host!.profiles().catch(() => undefined);
     const codex = request.profile.provider === 'codex';
     // Claude Code reads only its working directory. For Codex the list is what keeps it out of the other accounts.
@@ -654,6 +657,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     const before = knowledge && !closed ? await look(knowledge.root).catch(() => undefined) : undefined;
     const open = closed ?? (knowledge && editsIn && !codex && before === undefined ? 'unchecked' : undefined);
     const told = open ? undefined : knowledge;
+    if (given) given.folder = told?.root;
     if (knowledge && open && !this.withheld.has(`${open}:${knowledge.root}`)) {
       this.withheld.add(`${open}:${knowledge.root}`);
       await this.write(state => { state.entries.push({ author: 'Squad', text: knowledgeWithheld[open] }); }).catch(() => undefined);

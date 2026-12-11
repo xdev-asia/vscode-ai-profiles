@@ -430,9 +430,15 @@ test('MCP clients update the clone as Update does: asked first with nothing move
   assert.equal(window.knowledgeLine().action, undefined, 'the line offers nothing that would touch them');
   sh(repo.kb, 'checkout', '--', 'README.md');
 
-  // The update: the clone moves, MCP is named in the audit log, and the state after is returned.
+  // A yes given for another folder than the one chosen now updates nothing.
+  const elsewhere = join(repo.base, 'elsewhere');
+  await assert.rejects(knowledge.update(true, elsewhere), error => error.message === `Another knowledge repository, ${repo.kb}, was chosen after the yes to update ${elsewhere}. Nothing was updated.`);
+  assert.equal(sh(repo.kb, 'rev-parse', 'HEAD').trim(), head);
+  assert.ok(!window.audited.some(entry => entry[1] === 'knowledge_update'));
+
+  // The update of the folder the yes was for: the clone moves, MCP is named in the audit log, and the state after is returned.
   const said = window.said.length;
-  state = await knowledge.update();
+  state = await knowledge.update(true, repo.kb);
   assert.deepEqual([state.from, state.head, state.moved, state.behind, state.canUpdate, state.askedRemote, state.message],
     [head, newest, true, 0, false, true, `The knowledge repository is now at ${newest.slice(0, 8)}.`]);
   const [source, action, ok, details] = window.audited.at(-1);

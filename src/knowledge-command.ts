@@ -166,7 +166,7 @@ export async function knowledgeStatus(fetch = false): Promise<Record<string, unk
 
 export function registerKnowledge(
   context: vscode.ExtensionContext,
-  squad: { knowledge?: { status(): Promise<Record<string, unknown>>; update?(apply?: boolean): Promise<Record<string, unknown>> } },
+  squad: { knowledge?: { status(): Promise<Record<string, unknown>>; update?(apply?: boolean, root?: string): Promise<Record<string, unknown>> } },
   audit: Audit, changed: () => void = () => {}
 ): void {
   state = context.workspaceState;
@@ -178,8 +178,8 @@ export function registerKnowledge(
       if (JSON.stringify(knowledgeLine()) !== line) changed();
       return status;
     },
-    async update(apply = true) {
-      const { root, before, state: now, message } = await fastForward('mcp', apply);
+    async update(apply = true, asked?: string) {
+      const { root, before, state: now, message } = await fastForward('mcp', apply, asked);
       return {
         folder: root, ...(apply ? { from: before, moved: now.head !== before } : {}), head: now.head, ...(now.branch ? { branch: now.branch } : {}),
         behind: now.behind, ahead: now.ahead, localChanges: now.dirty, askedRemote: now.fetched, canUpdate: canUpdateKnowledge(now), message
@@ -286,11 +286,17 @@ export function registerKnowledge(
    * fast-forwards the clone only when nothing of the person's would be touched; otherwise it refuses with the reason.
    * The line of the Squad view follows what the clone is after, also when it was refused. Returns the clone's state, and
    * the message the command shows, with `warning` when the remote could not be asked. With `apply` false it changes
-   * nothing: it asks and refuses alike, and says how far behind the clone is.
+   * nothing: it asks and refuses alike, and says how far behind the clone is. `asked`, the folder a person said yes to
+   * updating: another folder chosen since is refused, not updated.
    */
-  async function fastForward(source: 'user' | 'mcp', apply = true): Promise<{ root: string; before: string; state: KnowledgeState; message: string; warning: boolean }> {
+  async function fastForward(source: 'user' | 'mcp', apply = true, asked?: string): Promise<{
+    root: string; before: string; state: KnowledgeState; message: string; warning: boolean;
+  }> {
     const found = chosenRoot();
     if (!found) throw new Error('No knowledge repository is chosen. Run “xDev AI: Choose Knowledge Repository”.');
+    if (asked !== undefined && found.root !== asked) {
+      throw new Error(`Another knowledge repository, ${found.root}, was chosen after the yes to update ${asked}. Nothing was updated.`);
+    }
     const before = (await run(['rev-parse', 'HEAD'], found.root)).trim();
     const line = JSON.stringify(knowledgeLine());
     try {
