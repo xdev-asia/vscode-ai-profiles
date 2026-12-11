@@ -13,7 +13,7 @@ import type { SquadChat } from './squad-chat';
 import { noRoomText } from './command-agreement';
 import { noRoomFrom } from './squad-plan';
 import {
-  addGate, claudeAgent, disposableRun, gitAnswer, inVsCode, runLimit, runName, shorten, type CombinedRun, type GateOrigin, type RunRecord, type RunStep, type RunTree,
+  addGate, claudeAgent, disposableRun, gitAnswer, inVsCode, keptRuns, runLimit, runName, shorten, type CombinedRun, type GateOrigin, type RunRecord, type RunStep, type RunTree,
   type StartedRun, type Thread, type WorkerHost
 } from './squad-types';
 
@@ -131,7 +131,7 @@ export async function combine(chat: SquadChat, input: unknown, signal?: AbortSig
       approver: sources[0].approver ?? 'human', costUsd: 0, sessions: [], steps, trees, combined: results
     };
     await chat.write(state => {
-      state.runs = [record, ...(state.runs ?? [])].slice(0, runLimit);
+      state.runs = keptRuns([record, ...(state.runs ?? [])]);
       for (const saved of state.runs) if (merged.some(result => result.run === saved.id)) saved.combinedInto = runId;
       state.entries.push({
         author: 'Squad', run: runId,

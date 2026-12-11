@@ -306,6 +306,11 @@ export interface RunService {
    * by a version before the agreement to service commands has none (command-agreement.ts).
    */
   stop?: string;
+  /**
+   * A fingerprint of the variables of that entry, with no value in it (command-agreement.ts): the kept stop gets the
+   * variables of the entry in effect only while they are these. Absent where the host keeps none.
+   */
+  variables?: string;
 }
 
 /** xdevAi.squad.services from one read, with the agreement to each repository's entry (command-agreement.ts). */
@@ -314,6 +319,8 @@ export interface ServicesConfig {
   setting: unknown;
   /** The state of a repository's entry; a host without it runs every entry as the person's own. */
   agreement?(repo: string): AgreementState | undefined;
+  /** A fingerprint of the variables of a repository's entry, with no value in it; a host without it keeps none. */
+  variables?(repo: string): string | undefined;
 }
 
 /** A finished run, kept after the run itself is removed so the panel can show trends. */
@@ -579,6 +586,16 @@ export function disposableRun(record: RunRecord): boolean {
   return (record.trees ?? []).every(tree => tree.merged || (tree.pushed && tree.pushed.time >= (record.finished ?? 0)));
 }
 
+/**
+ * The runs to keep after new ones were put in front: at most `runLimit`, except that a run is cut only when its work is
+ * merged or pushed and no service of it is running. Cutting a run removes no worktree and runs no stop, so any other
+ * run stays, and the list is longer than `runLimit` until the next approval makes room. The check of room before an
+ * action reads the runs before the action claims the work, so another window may have added runs meanwhile.
+ */
+export function keptRuns(runs: readonly RunRecord[]): RunRecord[] {
+  return runs.filter((record, index) => index < runLimit || !disposableRun(record) || (record.services ?? []).some(item => item.started && !item.stopped));
+}
+
 /** When a disposable run last changed: its last merge or push, else when it finished or started. */
 export function settledAt(record: RunRecord): number {
   return Math.max(record.finished ?? record.time, ...(record.trees ?? []).map(tree => Math.max(tree.merged ?? 0, tree.pushed?.time ?? 0)));
@@ -750,8 +767,11 @@ export interface SquadStorage {
   minimumFreeBytes: number;
   cleanupAfterDays: number;
   stateBytes: number;
-  /** `disposable`: the run's work is merged or pushed, so cleaning may remove its worktrees. */
-  runs: { id: string; title: string; bytes: number; disposable: boolean; settled: number }[];
+  /**
+   * `disposable`: the run's work is merged or pushed, so cleaning may remove its worktrees. `reason`: why a run whose
+   * work is merged or pushed is not, such as a service that nothing may stop.
+   */
+  runs: { id: string; title: string; bytes: number; disposable: boolean; reason?: string; settled: number }[];
   /** Folders under the project's worktree folder that no run uses, named from that folder. */
   folders: { name: string; bytes: number }[];
   /** Worker transcripts: `bytes` in `folders` of removed runs, `keptBytes` for current runs. */
@@ -780,6 +800,8 @@ export interface SquadDelivery {
   /** Deletes the picked parts of a fresh measurement: runs by id, unused worktree folders by name, and old transcripts. */
   cleanStorage?(pick: { runs: string[]; folders: string[]; transcripts: boolean }): Promise<{
     freedBytes: number; runs: string[]; folders: string[]; transcriptFolders: number; keptBranches: string[];
+    /** Runs that were refused when they were cleaned, and why; the rest was cleaned. */
+    skipped?: { runId: string; reason: string }[];
   }>;
   /** After skills changed: shares them with the Claude Code accounts when that is turned on. */
   skillsChanged?(): Promise<void>;

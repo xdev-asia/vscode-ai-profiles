@@ -9,7 +9,8 @@ import {
 } from './terminal-profiles';
 import { chat, providers } from './core';
 import { roles, SquadStore, type Role } from './squad';
-import { guardDelivery, type DeliveryGuard } from './run-check';
+import { guardDelivery, repoName, type DeliveryGuard } from './run-check';
+import { cannotStopText } from './command-agreement';
 import { disposableRun, runName, settledAt, SquadChat, webBy, type DeliveryPlan, type GateOrigin, type RunRecord, type RunTree, type SquadDelivery, type SquadStorage, type SkillSyncResult, type SquadMcpServers } from './squad-chat';
 import type { UsageStatus } from './usage-status';
 import { allEnvFiles } from './squad-env';
@@ -174,7 +175,8 @@ export function registerSquad(
 
 interface StorageReport {
   time: number;
-  runs: { id: string; title: string; bytes: number; disposable: boolean; settled: number }[];
+  /** `reason`: why a run whose work is merged or pushed is not offered, such as a service that nothing may stop. */
+  runs: { id: string; title: string; bytes: number; disposable: boolean; reason?: string; settled: number }[];
   /** Folders under the project's worktree root that no run uses, such as runs dropped by older versions. */
   leftovers: { path: string; bytes: number }[];
   /** Worker transcripts for worktrees that no run uses any more. */
@@ -443,7 +445,17 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
           bytes += size.bytes;
           partial ||= size.partial;
         }
-        sizes.push({ id: run.id, title: runName(run), bytes, disposable: Boolean(run.trees?.length) && disposableRun(run), settled: settledAt(run) });
+        let disposable = Boolean(run.trees?.length) && disposableRun(run);
+        let reason: string | undefined;
+        if (disposable) {
+          // Clean up refuses a run whose service nothing may stop (command-agreement.ts), so it is not offered.
+          const left = await this.teamChat.servicesThatCannotStop(run.id).catch(() => []);
+          if (left.length) {
+            disposable = false;
+            reason = cannotStopText(left.map(repoName));
+          }
+        }
+        sizes.push({ id: run.id, title: runName(run), bytes, disposable, ...(reason ? { reason } : {}), settled: settledAt(run) });
       }
       const leftovers: StorageReport['leftovers'] = [];
       for (const runFolder of this.subfolders(this.worktreeRoot)) {
@@ -530,8 +542,10 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     const picked = await vscode.window.showQuickPick(items, { canPickMany: true, title: 'Clean up Squad storage', placeHolder: 'Pick what to delete' });
     if (!picked?.length) return;
     busy();
-    const { freed, kept } = await this.applyStorageClean(report, picked);
-    void vscode.window.showInformationMessage(`Freed about ${formatBytes(freed)}.${kept.length ? ` Kept unmerged branch${kept.length === 1 ? '' : 'es'}: ${kept.join(', ')}.` : ''}`);
+    const { freed, kept, skipped } = await this.applyStorageClean(report, picked);
+    const text = `Freed about ${formatBytes(freed)}.${kept.length ? ` Kept unmerged branch${kept.length === 1 ? '' : 'es'}: ${kept.join(', ')}.` : ''}`;
+    if (skipped.length) void vscode.window.showWarningMessage(`${text} Not cleaned up: ${skipped.map(item => `“${item.title}”. ${item.reason}`).join(' ')}`);
+    else void vscode.window.showInformationMessage(text);
     void this.checkStorage();
   }
 
@@ -541,26 +555,42 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     if (chat.busy || chat.remote) throw new Error('Wait until Squad finishes preparing the run or running the step, then clean up.');
   }
 
-  /** Deletes the picked parts of a storage report. Returns the bytes freed and the unmerged branches that were kept. */
-  private async applyStorageClean(report: StorageReport, picked: readonly { run?: string; leftover?: string; transcripts?: boolean }[]): Promise<{ freed: number; kept: string[] }> {
+  /**
+   * Deletes the picked parts of a storage report. Returns the bytes freed, the unmerged branches that were kept, and
+   * the runs that were refused, such as one whose service nothing may stop by now: those are skipped, and the rest is
+   * cleaned.
+   */
+  private async applyStorageClean(report: StorageReport, picked: readonly { run?: string; leftover?: string; transcripts?: boolean }[]): Promise<{
+    freed: number; kept: string[]; skipped: { run: string; title: string; reason: string }[];
+  }> {
     let freed = 0;
     const kept: string[] = [];
-    for (const item of picked) {
-      if (item.run) {
-        await this.teamChat.cleanRun(item.run);
-        freed += report.runs.find(run => run.id === item.run)?.bytes ?? 0;
-      } else if (item.leftover) {
-        const branch = await this.removeLeftover(item.leftover);
-        if (branch) kept.push(branch);
-        freed += report.leftovers.find(entry => entry.path === item.leftover)?.bytes ?? 0;
-      } else if (item.transcripts) {
-        await removeFolders(report.transcripts.paths);
-        freed += report.transcripts.bytes;
+    const skipped: { run: string; title: string; reason: string }[] = [];
+    try {
+      for (const item of picked) {
+        if (item.run) {
+          const measured = report.runs.find(run => run.id === item.run);
+          try {
+            await this.teamChat.cleanRun(item.run);
+          } catch (error) {
+            skipped.push({ run: item.run, title: measured?.title ?? item.run, reason: error instanceof Error ? error.message : String(error) });
+            continue;
+          }
+          freed += measured?.bytes ?? 0;
+        } else if (item.leftover) {
+          const branch = await this.removeLeftover(item.leftover);
+          if (branch) kept.push(branch);
+          freed += report.leftovers.find(entry => entry.path === item.leftover)?.bytes ?? 0;
+        } else if (item.transcripts) {
+          await removeFolders(report.transcripts.paths);
+          freed += report.transcripts.bytes;
+        }
       }
+      await removeFolders(this.subfolders(this.worktreeRoot).filter(path => !this.subfolders(path).length && !readdirSync(path).length));
+    } finally {
+      this.storage = undefined;
     }
-    await removeFolders(this.subfolders(this.worktreeRoot).filter(path => !this.subfolders(path).length && !readdirSync(path).length));
-    this.storage = undefined;
-    return { freed, kept };
+    return { freed, kept, skipped };
   }
 
   /** A measurement made now, for MCP clients. Waits for one that is already running. */
@@ -590,15 +620,18 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     this.requireIdleForCleanup();
     // Only what this measurement still offers: things may have changed while the request waited for the user.
     const runs = report.runs.filter(run => run.disposable && pick.runs.includes(run.id));
+    // A picked run that is no longer offered for a reason, such as a service that nothing may stop by now, is said.
+    const refused = report.runs.filter(run => !run.disposable && run.reason && pick.runs.includes(run.id)).map(run => ({ runId: run.id, reason: run.reason! }));
     const leftovers = report.leftovers.filter(item => pick.folders.includes(relative(this.worktreeRoot, item.path)));
     const transcripts = pick.transcripts && report.transcripts.paths.length > 0;
-    const { freed, kept } = await this.applyStorageClean(report, [
+    const { freed, kept, skipped } = await this.applyStorageClean(report, [
       ...runs.map(run => ({ run: run.id })), ...leftovers.map(item => ({ leftover: item.path })), ...(transcripts ? [{ transcripts: true }] : [])
     ]);
     void this.checkStorage();
     return {
-      freedBytes: freed, runs: runs.map(run => run.id), folders: leftovers.map(item => relative(this.worktreeRoot, item.path)),
-      transcriptFolders: transcripts ? report.transcripts.paths.length : 0, keptBranches: kept
+      freedBytes: freed, runs: runs.filter(run => !skipped.some(item => item.run === run.id)).map(run => run.id),
+      folders: leftovers.map(item => relative(this.worktreeRoot, item.path)), transcriptFolders: transcripts ? report.transcripts.paths.length : 0, keptBranches: kept,
+      ...(skipped.length || refused.length ? { skipped: [...refused, ...skipped.map(item => ({ runId: item.run, reason: item.reason }))] } : {})
     };
   }
 

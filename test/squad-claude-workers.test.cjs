@@ -1628,6 +1628,25 @@ test('Finish runs the stop the service was started with, once, and never the sto
   }
 });
 
+test('a kept stop gets the variables of the entry agreed to now only while they are the ones its service was started with', async t => {
+  for (const [later, expected] of [['v1', true], ['v2', false]]) {
+    const now = { state: 'agreed', variables: 'v1' };
+    // The host gives a fingerprint of each entry's variables, as command-agreement-command.ts does.
+    const services = async () => ({ ...(await agreedTo(now)()), variables: () => now.variables });
+    const { chat, calls, runId, run, entries } = await serviceRun(t, { setting: database, hostExtra: { services } });
+    const short = runId.slice(0, 8).toLowerCase();
+    await (await chat.runStep(runId)).finished;
+    assert.equal(run().services[0].variables, 'v1', 'kept with the stop');
+    // Another text of the entry, agreed to as well: a new stop, and the variables as before (v1) or changed (v2).
+    now.setting = { '.': { ...database['.'], stop: 'docker compose down -v', ...(later === 'v2' ? { env: { DATABASE_URL: 'postgres://other/app_${runId}' } } : {}) } };
+    now.variables = later;
+    await chat.finish(runId);
+    assert.equal(calls.at(-1).command, `docker compose rm -sf db-${short}`, 'the kept stop');
+    assert.equal(calls.at(-1).env?.DATABASE_URL, expected ? `postgres://db/app_${short}` : undefined, later);
+    assert.equal(entries().includes('Stopped the service of workspace. It ran without the service\'s variables: they changed since the service was started.'), !expected, entries().join('\n'));
+  }
+});
+
 test('a service started before stops were kept, whose entry is not agreed to: Finish leaves it running, Remove and Clean up are refused, and after the agreement Remove stops it once', async t => {
   const now = { state: 'agreed' };
   const { chat, calls, runId, run, entries } = await serviceRun(t, { setting: database, hostExtra: { services: agreedTo(now) } });

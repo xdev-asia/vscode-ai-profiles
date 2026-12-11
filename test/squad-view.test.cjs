@@ -421,3 +421,62 @@ test('with a deploy branch the deploy merge request is followed, not the run\'s 
   await pause();
   assert.equal(existsSync(join(repo, 'calls.log')), false);
 });
+
+test('Clean up leaves out a run whose service cannot be stopped and says why, cleans the rest, and skips a run refused while it waited', { timeout: 60_000 }, async t => {
+  const { existsSync, mkdirSync } = require('node:fs');
+  // Pushed long ago: Clean up would take it once cleanupAfterDays are over.
+  const { chat, view } = squadWithRun(t, undefined, { cleanupAfterDays: 1 }, { pushed: { remote: 'origin', target: 'main', time: 3 } });
+  const state = { now: 'needed' };
+  chat.host.services = async () => ({ trusted: true, setting: { '.': { start: 'make db', stop: 'make down' } }, agreement: () => ({ state: state.now }) });
+  // As an older xDev AI left it: the service runs, and no stop was kept.
+  await chat.write(saved => { saved.runs[0].services = [{ repo: '.', started: 1 }]; });
+  const leftover = name => {
+    const path = join(view.worktreeRoot, name, 'repo');
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, 'a.txt'), 'x');
+    return path;
+  };
+  const gone = leftover('gone');
+  let flip;
+  const { xdevMcpTools } = require('../dist/mcp.js');
+  const tools = xdevMcpTools(chat, {}, { list: async () => [] }, {
+    level: () => 'read', squadLevel: () => 'run', confirmIn: () => 'vscode', notify: () => new Promise(() => undefined), audit: () => {},
+    confirm: async () => { if (flip) state.now = flip; return true; }
+  });
+  const call = async (name, args = {}) => JSON.parse(JSON.stringify(await tools.find(tool => tool.name === `xdev_${name}`).run(args, new AbortController().signal)));
+  const reason = /^The service of workspace is still running and its commands are not agreed to on this computer, so xDev AI cannot stop it\./;
+
+  // The report does not offer it, and says why.
+  const [measured] = (await call('squad_storage')).runs;
+  assert.deepEqual([measured.runId, measured.canClean, measured.settledDaysAgo], ['r1', false, undefined]);
+  assert.match(measured.reason, reason);
+  // Without runIds: what the button selects, which leaves the run out; the unused folder still goes.
+  const cleaned = await call('squad_clean_storage');
+  assert.deepEqual([cleaned.done, cleaned.removedRuns, cleaned.removedFolders.length, cleaned.skippedRuns], [true, [], 1, undefined]);
+  assert.equal(existsSync(gone), false);
+  assert.ok(chat.run('r1'));
+  await assert.rejects(call('squad_clean_storage', { runIds: ['r1'] }), /cannot be cleaned up\. The service of workspace is still running/);
+
+  // Offered while agreed, refused by the time of the yes: said as skipped, and nothing of it is removed.
+  state.now = 'agreed';
+  flip = 'needed';
+  const late = await call('squad_clean_storage', { runIds: ['r1'], folders: false, transcripts: false });
+  assert.deepEqual([late.done, late.removedRuns, late.skippedRuns.map(item => item.runId)], [true, [], ['r1']]);
+  assert.match(late.skippedRuns[0].reason, reason);
+  assert.ok(chat.run('r1'));
+
+  // A refusal while cleaning skips that run, and the rest goes on.
+  flip = undefined;
+  state.now = 'agreed';
+  // After the measurement the tool started in the background, as a person who opens Clean up later gets it.
+  const report = await view.measureStorage();
+  assert.equal(report.runs[0].disposable, true);
+  state.now = 'needed';
+  const other = leftover('other');
+  const result = await view.applyStorageClean(report, [{ run: 'r1' }, { leftover: other }]);
+  assert.deepEqual(result.skipped.map(item => [item.run, item.title]), [['r1', 'Add a file']]);
+  assert.match(result.skipped[0].reason, reason);
+  assert.equal(existsSync(other), false, 'the folder after the refused run was removed');
+  assert.equal(view.storage, undefined, 'the report is measured again');
+  assert.ok(chat.run('r1'));
+});

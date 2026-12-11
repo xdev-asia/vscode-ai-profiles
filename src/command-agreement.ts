@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { posix, win32 } from 'node:path';
 import { readService, serviceEntry } from './squad-services';
 
@@ -48,6 +48,14 @@ export interface InspectedSetting {
 /** A value of a variable as it is kept: HMAC-SHA-256 with the secret key, never the value. */
 export function valueHash(value: string, key: Uint8Array): string {
   return createHmac('sha256', key).update(value, 'utf8').digest('base64');
+}
+
+/**
+ * A fingerprint of the variables of an entry's terms: a hash of their names and the keyed hashes of their values, never
+ * a value. A service keeps the one it was started with, so that its kept stop gets only those variables (part 8).
+ */
+export function variablesFingerprint(env: Readonly<Record<string, string>>): string {
+  return createHash('sha256').update(JSON.stringify(env), 'utf8').digest('base64');
 }
 
 /**

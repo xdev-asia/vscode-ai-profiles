@@ -38,7 +38,7 @@ export function squadProjectTools(ctx: SquadContext): McpTool[] {
           return { removed: removed.map(leftoverView), keptBranches };
         }, squadStillRuns);
     }, []),
-    squadRunTool('squad_clean_storage', 'Free disk space as the Clean up button of the Project tab does: removes the worktrees of runs whose work is merged or pushed (their branches stay on the remote), worktree folders no run uses (uncommitted files in them are deleted, unmerged branches are kept), and worker transcripts of removed runs. Without runIds, the runs settled longer ago than xdevAi.squad.cleanupAfterDays. Runs that are not merged or pushed are never removed here. Always asks the user first.', {
+    squadRunTool('squad_clean_storage', 'Free disk space as the Clean up button of the Project tab does: removes the worktrees of runs whose work is merged or pushed (their branches stay on the remote), worktree folders no run uses (uncommitted files in them are deleted, unmerged branches are kept), and worker transcripts of removed runs. Without runIds, the runs settled longer ago than xdevAi.squad.cleanupAfterDays. Runs that are not merged or pushed are never removed here, nor a run whose service xDev AI may not stop (canClean false, with the reason); a run refused by the time of the yes is returned in skippedRuns. Always asks the user first.', {
       runIds: { type: 'array', maxItems: 100, items: { type: 'string', maxLength: 64 }, description: 'Runs to remove, each with canClean true in xdev_squad_storage. An empty list removes no run.' },
       folders: { type: 'boolean', description: 'Remove the worktree folders no run uses. True when omitted.' },
       transcripts: { type: 'boolean', description: 'Remove the worker transcripts of removed runs. True when omitted.' }
@@ -47,7 +47,9 @@ export function squadProjectTools(ctx: SquadContext): McpTool[] {
       const wanted = Array.isArray(runIds) ? runIds.map(id => {
         const run = storage.runs.find(candidate => candidate.id === id);
         if (!run) throw new Error('Unknown run id. Call xdev_squad_storage.');
-        if (!run.disposable) throw new Error(`The run “${clip(run.title, 80)}” has work that is not merged or pushed. Remove it with xdev_squad_remove_run.`);
+        if (!run.disposable) {
+          throw new Error(run.reason ? `The run “${clip(run.title, 80)}” cannot be cleaned up. ${run.reason}` : `The run “${clip(run.title, 80)}” has work that is not merged or pushed. Remove it with xdev_squad_remove_run.`);
+        }
         return run;
       }) : oldRuns(storage);
       const runs = [...new Set(wanted)];
@@ -63,8 +65,9 @@ export function squadProjectTools(ctx: SquadContext): McpTool[] {
       ];
       const pick = { runs: runs.map(run => run.id), folders: unused.map(folder => folder.name), transcripts: old };
       return afterYes('squad_clean_storage', pick, 'Clean up Squad storage?', lines.join('\n'), 'Delete', signal, async () => {
-        const { freedBytes, runs: removedRuns, folders: removedFolders, transcriptFolders, keptBranches } = await needs(delivery().cleanStorage)(pick);
-        return { freedBytes, removedRuns, removedFolders, removedTranscriptFolders: transcriptFolders, keptBranches };
+        const { freedBytes, runs: removedRuns, folders: removedFolders, transcriptFolders, keptBranches, skipped } = await needs(delivery().cleanStorage)(pick);
+        // A run refused by now, such as one whose service nothing may stop, is skipped; the rest is cleaned.
+        return { freedBytes, removedRuns, removedFolders, removedTranscriptFolders: transcriptFolders, keptBranches, ...(skipped?.length ? { skippedRuns: skipped } : {}) };
       }, squadStillRuns);
     }, []),
     squadRunTool('squad_health','Call the health address of each deployed repository of a run (xdevAi.squad.deployTargets) and record the HTTP status. A deploy whose watch in GitLab had stopped is followed again for 2 hours.', runArg, async ({ runId }) => {
