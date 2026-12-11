@@ -42,8 +42,8 @@ import {
 } from './squad-plan';
 import {
   activeRun, afterStep, briefFrom, checksFor, closeRun, commitMessage, completeStep, currentStep, executeStep, finish, gateStep, noteProblem, requireNotChecking,
-  requireNotInTerminal, resumeKnowledge, runStep, saveService, serviceFor, serviceForChecks, setupTree, skipStep, startService, startTerminalStep, stepActivity,
-  stepContext, stopServices, successor, transcript, treeFor, updateRun, verifyRun, workerCommands
+  requireNotInTerminal, removeChecked, resumeKnowledge, runStep, saveService, serviceFor, serviceForChecks, setupTree, skipStep, startService, startTerminalStep,
+  stepActivity, stepContext, stopServices, successor, transcript, treeFor, updateRun, verifyRun, workerCommands
 } from './squad-run';
 import {
   changes, combinable, combine, discardFile, gateBy, recordDeploy, recordDeployProgress, recordHealth, recordMerge, recordOverride, recordPush, recordResolved, repoFolder,
@@ -430,7 +430,8 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
    * Removes a run with its worktrees. A service of it that nothing may stop (servicesThatCannotStop) refuses the
    * removal, unless the person chose to leave it running: `leaveServices` holds the repositories whose service the
    * question named. One that cannot be stopped now and was not named still refuses it, as the answer may have waited.
-   * The choice goes to the chat and the audit log.
+   * The choice goes to the chat and the audit log. A step still in a terminal with the knowledge repository is compared
+   * as at Finish run (`removeChecked`), and the chat says when it changed or could not be checked.
    */
   async removeRun(id: unknown, options: { leaveServices?: readonly string[] } = {}): Promise<void> {
     this.requireRunIdle(id);
@@ -454,9 +455,11 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       await this.host.forgetSessions?.(record.trees.map(tree => tree.path), record.sessions).catch(() => undefined);
     }
     const branch = record.trees?.[0]?.branch;
-    await this.write(state => {
+    // A step still in a terminal with the knowledge repository is compared as at Finish run; the chat says what was seen.
+    await removeChecked(this, record.id, (state, lines) => {
       state.runs = (state.runs ?? []).filter(candidate => candidate.id !== id);
       state.entries.push({ author: 'Squad', text: branch ? `Removed the worktree${(record.trees?.length ?? 0) > 1 ? 's' : ''} and branch ${branch}.` : 'Removed the run.' });
+      for (const line of lines) state.entries.push({ author: 'Squad', text: line });
       if (left.length) {
         state.entries.push({ author: 'Squad', text: `As you chose, the service of ${left.map(repoName).join(', ')} was left running: its commands are not agreed to on this computer, so xDev AI could not stop it. Stop it yourself; no run keeps it any more.` });
       }
@@ -779,6 +782,11 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         return rest;
       })
     };
+  }
+
+  /** Resolves when the writes started so far have ended, saved or not. @internal */
+  settled(): Promise<void> {
+    return this.writes;
   }
 
   /** @internal */ write(update: (state: Thread) => void, run?: ActiveRun): Promise<void> {
