@@ -39,7 +39,7 @@ export interface MessageView {
   deployRun(id: unknown): Promise<void>;
   checkHealth(id: unknown, report: boolean, required?: boolean): Promise<string[]>;
   terminalStep(id: unknown, brief: unknown): Promise<{ knowledge: TerminalKnowledge }>;
-  resumeSession(id: unknown, sessionId: unknown): Promise<void>;
+  resumeSession(id: unknown, sessionId: unknown): Promise<{ knowledge: TerminalKnowledge }>;
   showTranscript(id: unknown, sessionId: unknown): Promise<void>;
   openWorkflowReport(): Promise<void>;
   syncProfiles(): Promise<number>;

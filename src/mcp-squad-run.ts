@@ -260,11 +260,11 @@ export function squadRunTools(ctx: SquadContext): McpTool[] {
       await squad.completeStep(findRun(runId).id, summary);
       return { run: runView(findRun(runId)) };
     }, ['runId']),
-    squadRunTool('squad_session_resume', 'Open a worker session of a run in a terminal at VS Code, so the user continues the conversation there.', {
+    squadRunTool('squad_session_resume', 'Open a worker session of a run in a terminal at VS Code, so the user continues the conversation there. "knowledge" says whether a Claude Code session may read the team’s knowledge repository (read-only, as a step continued in a terminal), or why not. When the session’s step is in a terminal, xdev_squad_complete_step compares the folder; otherwise the chat says whether it changed once the terminal closes.', {
       ...runArg, sessionId: { type: 'string', maxLength: 80, description: 'A session id from xdev_squad_run.' }
     }, async ({ runId, sessionId }) => {
-      await needs(delivery().resumeSession)(findRun(runId).id, String(sessionId));
-      return { done: true };
+      const opened = await needs(delivery().resumeSession)(findRun(runId).id, String(sessionId));
+      return { done: true, ...(opened?.knowledge ? { knowledge: opened.knowledge } : {}) };
     }),
     squadRunTool('squad_discard_file', 'Put one changed file of a run back to how it was before the run. On a finished run a new local commit records this. Always asks the user first.', {
       ...runArg, file: { type: 'string', maxLength: 1_000, description: 'A changed file from xdev_squad_run with changes true.' },

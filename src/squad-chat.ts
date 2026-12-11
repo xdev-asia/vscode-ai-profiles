@@ -31,7 +31,7 @@ import {
   type SquadOptions, type SquadSpecKit, type SquadTeamRequests, type StartedRun, type StepActivity, type StepStatus, type Thread, type WorkerHost,
   type ServicesConfig
 } from './squad-types';
-import { dataNote, knowledgeChanged, knowledgeWithheld, readOnlyGitNote, roleInstructions, textOnly, workerText } from './squad-prompts';
+import { dataNote, knowledgeChanged, knowledgeUnchecked, knowledgeWithheld, readOnlyGitNote, roleInstructions, textOnly, workerText } from './squad-prompts';
 import {
   approveStage, commentOnIssue, currentStage, draftStage, evidenceFileOf, keepEvidence, linkedRuns, onDidRelease, planStage, resetWorkflow, stageBy, stageRequest,
   startWorkflow, startWorkflowFromSpec, submitStageDraft, traceRuns, verifyStage, withIssue, workflowReportOf
@@ -42,8 +42,8 @@ import {
 } from './squad-plan';
 import {
   activeRun, afterStep, briefFrom, closeRun, commitMessage, completeStep, currentStep, executeStep, finish, gateStep, noteProblem, requireNotChecking, requireNotInTerminal,
-  runStep, saveService, serviceFor, serviceForChecks, setupTree, skipStep, startService, startTerminalStep, stepActivity, stepContext, stopServices, successor,
-  transcript, treeFor, updateRun, verifyRun, workerCommands
+  resumeKnowledge, runStep, saveService, serviceFor, serviceForChecks, setupTree, skipStep, startService, startTerminalStep, stepActivity, stepContext, stopServices,
+  successor, transcript, treeFor, updateRun, verifyRun, workerCommands
 } from './squad-run';
 import {
   changes, combinable, combine, discardFile, gateBy, recordDeploy, recordDeployProgress, recordHealth, recordMerge, recordOverride, recordPush, recordResolved, repoFolder,
@@ -97,8 +97,12 @@ export class SquadChat {
   teamRequests?: SquadTeamRequests;
   notion?: SquadNotion;
   observe?: SquadObserve;
-  /** The team's knowledge repository of this window: what is chosen, and whether its clone is behind. It reads no document. */
-  knowledge?: { status(): Promise<Record<string, unknown>> };
+  /**
+   * The team's knowledge repository of this window: what is chosen, and whether its clone is behind (the remote is
+   * asked). It reads no document. `update` does what Update Knowledge Repository does and returns the state after it;
+   * with `apply` false it asks the remote and refuses as the update would, and changes nothing.
+   */
+  knowledge?: { status(): Promise<Record<string, unknown>>; update?(apply?: boolean): Promise<Record<string, unknown>> };
   specKit?: SquadSpecKit;
   /** The agreement to the service commands of this workspace (command-agreement-command.ts); absent where none is kept. */
   commandAgreement?: SquadCommandAgreement;
@@ -622,9 +626,15 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
    * on as they always were, with the same rules wherever a rule can express them.
    *
    * Rules do not bind a program that an allowed command starts, so the knowledge repository is also looked at
-   * before and after the run, also when the run fails. When the two looks differ, one notice goes to `notices`, or
-   * to the chat when the caller keeps none. Nothing is failed and nothing is put back. The notice names the run
-   * during which the change was seen, not who made it: steps of other runs work at the same time, and so does the user.
+   * before and after the run, also when the run fails, for every caller: a run step's notice goes to `notices`, and
+   * Lead's, a question's, an AI review's and a workflow stage's go to the chat. When the two looks differ, one notice
+   * says so; when git cannot describe the folder after the run, one says it could not be checked. Nothing is failed and
+   * nothing is put back. The notice names the run during which the change was seen, not who made it: steps of other runs
+   * work at the same time, and so does the user. A Claude Code worker that edits files (Implement and Tests at work)
+   * runs commands that can start programs, so it does not get a folder git cannot describe before the run, and the
+   * person reads why, once. A worker that only reads (Lead, Review, a question, a gate, a stage) runs only read tools
+   * and git's read commands, and a Codex worker runs in a sandbox that also holds what its commands start, so they still
+   * get the folder then, and nothing is compared.
    * @internal
    */
   async work(request: WorkerRequest, readDirs: readonly string[] = [], notices?: string[]): Promise<string> {
@@ -639,7 +649,10 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     const editsIn = editsFiles(request.role, request.mode) ? request.cwd : undefined;
     // Codex takes no rules: its sandbox decides where its commands write. A worker that only reads and works in the
     // folder itself gets no rule for it either, and has no tool that edits.
-    const open = !knowledge || codex || (!editsIn && sameFolder(knowledge.root, request.cwd)) ? undefined : cannotClose(knowledge.root, editsIn);
+    const closed = !knowledge || codex || (!editsIn && sameFolder(knowledge.root, request.cwd)) ? undefined : cannotClose(knowledge.root, editsIn);
+    const look = async (root: string) => this.host!.fingerprint ? this.host!.fingerprint(root) : undefined;
+    const before = knowledge && !closed ? await look(knowledge.root).catch(() => undefined) : undefined;
+    const open = closed ?? (knowledge && editsIn && !codex && before === undefined ? 'unchecked' : undefined);
     const told = open ? undefined : knowledge;
     if (knowledge && open && !this.withheld.has(`${open}:${knowledge.root}`)) {
       this.withheld.add(`${open}:${knowledge.root}`);
@@ -648,16 +661,14 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     const dirs = [...new Set([...readDirs, ...(told ? [told.root] : []), ...(this.artifacts ? [this.artifacts.dir] : [])])]
       .filter(dir => dir && dir !== request.cwd && existsSync(dir) && !(open && knowledge && sameFolder(dir, knowledge.root)));
     const system = told ? `${request.system}\n\n${told.context}` : request.system;
-    const look = async () => told && this.host!.fingerprint ? this.host!.fingerprint(told.root) : undefined;
-    const before = await look().catch(() => undefined);
     try {
       return await this.host!.run({ ...request, system, ...(dirs.length ? { readDirs: dirs } : {}), ...(accounts.length ? { accounts } : {}) });
     } finally {
-      const after = before === undefined ? undefined : await look().catch(() => undefined);
-      if (told && before !== undefined && after !== undefined && after !== before) {
-        const notice = knowledgeChanged(told.root);
-        if (notices) notices.push(notice);
-        else await this.write(state => { state.entries.push({ author: 'Squad', text: notice }); }).catch(() => undefined);
+      if (told && before !== undefined) {
+        const after = await look(told.root).catch(() => undefined);
+        const notice = after === undefined ? knowledgeUnchecked(told.root) : after !== before ? knowledgeChanged(told.root) : undefined;
+        if (notice && notices) notices.push(notice);
+        else if (notice) await this.write(state => { state.entries.push({ author: 'Squad', text: notice }); }).catch(() => undefined);
       }
     }
   }
@@ -907,6 +918,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
   /** @internal */ executeStep(id: string, index: number, brief: string, agent: Agent, run: ActiveRun): Promise<StepStatus> { return executeStep(this, id, index, brief, agent, run); }
   /** @internal */ gateStep(id: string, index: number, run: ActiveRun): Promise<GateVerdict | undefined> { return gateStep(this, id, index, run); }
   startTerminalStep(id: unknown, briefInput?: unknown, cmdScript = false) { return startTerminalStep(this, id, briefInput, cmdScript); }
+  resumeKnowledge(id: unknown, sessionId: unknown, cwd: string, cmdScript = false) { return resumeKnowledge(this, id, sessionId, cwd, cmdScript); }
   completeStep(id: unknown, summaryInput?: unknown): Promise<void> { return completeStep(this, id, summaryInput); }
   skipStep(id: unknown): Promise<void> { return skipStep(this, id); }
   finish(id: unknown): Promise<void> { return finish(this, id); }

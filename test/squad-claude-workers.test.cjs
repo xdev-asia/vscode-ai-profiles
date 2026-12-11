@@ -546,7 +546,8 @@ test('with a knowledge repository, Lead and each worker may read it and are told
     ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Follow the commit convention' }] })
     : report({ status: 'done', summary: 'ok', files_changed: [], tests: '', memory: [] });
   let chosen = { root: kb, context };
-  const { open, runs } = await setup(t, answers, { knowledge: async () => chosen });
+  // Implement edits files, so it gets the folder only when git can describe it first.
+  const { open, runs } = await setup(t, answers, { knowledge: async () => chosen, fingerprint: async () => 'same' });
   const chat = open();
   await chat.send('Do it');
   await settle(chat);
@@ -634,32 +635,56 @@ test('a change in the knowledge repository is reported when the worker fails, an
   assert.ok(entries.some(entry => entry.text === `Implement: Claude Code exited with code 1 ${changedNotice(kb)}`));
 });
 
-test('a knowledge repository that looks the same, or that git cannot describe, is not reported', async t => {
+test('a knowledge repository that looks the same is not reported; one git cannot describe first is kept from a worker that edits, and one it cannot describe after is reported', async t => {
   const answers = request => request.mode === 'plan'
-    ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do it' }] })
+    ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do it' }, { role: 'Review', brief: 'Review it' }] })
     : report({ status: 'done', summary: 'ok', files_changed: [], tests: '', memory: [] });
-  let looks = 0;
-  const cases = [
-    ['the same', () => 'same'],
-    ['not a git repository', () => undefined],
-    ['unknown before the run', () => looks++ % 2 ? 'after' : undefined],
-    ['unknown after the run', () => looks++ % 2 ? undefined : 'before'],
-    ['git failed', () => { throw new Error('git is missing'); }]
-  ];
-  for (const [name, look] of cases) {
-    looks = 0;
-    const { open, asked } = await knowledgeSetup(t, answers, look);
+  const unchecked = 'The knowledge repository was not given to this worker: it could not be checked before the step, so a change to it during the step could not be seen.';
+  /** Lead plans, then Implement and Review run. */
+  const runAll = async open => {
     const chat = open();
     await chat.send('Do it');
     await settle(chat);
     await (await chat.approve(chat.snapshot().plan.id)).finished;
-    await (await chat.runStep(chat.snapshot().runs[0].id)).finished;
-    const snapshot = chat.snapshot();
-    assert.equal(snapshot.runs[0].steps[0].summary, 'ok', name);
-    assert.equal(snapshot.runs[0].steps[0].status, 'done', name);
-    assert.ok(!snapshot.entries.some(entry => /knowledge repository changed/.test(entry.text)), name);
-    assert.ok(asked.length >= 2, `${name}: the folder was looked at`);
+    const runId = chat.snapshot().runs[0].id;
+    await (await chat.runStep(runId)).finished;
+    await (await chat.runStep(runId)).finished;
+    return chat.snapshot();
+  };
+  const told = request => (request.readDirs ?? []).some(dir => dir.startsWith(join(tmpdir(), 'xdev-knowledge-folder-'))) && request.system.includes('Team knowledge');
+
+  // The same before and after each worker: every worker gets the folder, and nothing is said.
+  const same = await knowledgeSetup(t, answers, () => 'same');
+  let snapshot = await runAll(same.open);
+  assert.deepEqual(same.runs.map(told), [true, true, true]);
+  assert.deepEqual(snapshot.runs[0].steps.map(step => step.summary), ['ok', 'ok']);
+  assert.ok(!snapshot.entries.some(entry => /knowledge repository/.test(entry.text)));
+  assert.equal(same.asked.length, 6, 'two looks for each worker');
+
+  // Git cannot describe the folder before a worker: not a git repository, or git fails. Implement edits files and can
+  // start programs no rule binds, so it does not get the folder, and the person reads why once. Lead and Review only
+  // read, so they still get it; nothing is compared for them, and nothing is said.
+  for (const [name, look] of [['not a git repository', () => undefined], ['git failed', () => { throw new Error('git is missing'); }]]) {
+    const blind = await knowledgeSetup(t, answers, look);
+    snapshot = await runAll(blind.open);
+    assert.deepEqual(blind.runs.map(request => request.role), ['Lead', 'Implement', 'Review'], name);
+    assert.deepEqual(blind.runs.map(told), [true, false, true], name);
+    assert.ok(!(blind.runs[1].readDirs ?? []).includes(blind.kb), `${name}: Implement does not get the folder under any name`);
+    assert.deepEqual(snapshot.runs[0].steps.map(step => [step.status, step.summary]), [['done', 'ok'], ['done', 'ok']], name);
+    assert.equal(snapshot.entries.filter(entry => entry.author === 'Squad' && entry.text === unchecked).length, 1, `${name}: said once`);
+    assert.ok(!snapshot.entries.some(entry => /knowledge repository (changed|could not be checked)/.test(entry.text)), name);
+    assert.equal(blind.asked.length, 3, `${name}: one look for each worker, none after`);
   }
+
+  // Git describes the folder before each worker, not after: the step says it could not be checked, and so does the
+  // chat after Lead, which is no step.
+  let looks = 0;
+  const after = await knowledgeSetup(t, answers, () => looks++ % 2 ? undefined : 'before');
+  snapshot = await runAll(after.open);
+  assert.deepEqual(after.runs.map(told), [true, true, true]);
+  assert.deepEqual(snapshot.runs[0].steps.map(step => step.summary), [`ok\n${uncheckedNotice(after.kb)}`, `ok\n${uncheckedNotice(after.kb)}`]);
+  assert.equal(snapshot.entries.filter(entry => entry.author === 'Squad' && entry.text === uncheckedNotice(after.kb)).length, 1, 'Lead\'s turn, in the chat');
+  assert.ok(!snapshot.entries.some(entry => entry.text === unchecked), 'nothing was kept from a worker');
 });
 
 test('a worker that gets no knowledge repository never has one looked at', async t => {
@@ -850,6 +875,152 @@ test('one terminal takes a step, and none takes a step that started headless whi
   assert.equal(run.steps[1].summary, 'ok');
   assert.equal(run.steps[1].knowledge, undefined);
   assert.equal(said('Review'), 0);
+});
+
+test('Skip step and Finish run compare the knowledge repository a step continued in a terminal was given, as Mark step done does', async t => {
+  const answers = request => request.mode === 'plan'
+    ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do it' }, { role: 'Review', brief: 'Review it' }, { role: 'Tests', brief: 'Test it' }] })
+    : report({ status: 'done', summary: 'ok', files_changed: [], tests: '', memory: [] });
+  let seen = 'first';
+  const { open, kb } = await knowledgeSetup(t, answers, () => seen);
+  const chat = open();
+  await chat.send('Do it');
+  await settle(chat);
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  const runId = chat.snapshot().runs[0].id;
+
+  // Changed while the terminal was open, then skipped: the step and the chat say so.
+  await chat.startTerminalStep(runId);
+  seen = 'second';
+  await chat.skipStep(runId);
+  let [run] = chat.snapshot().runs;
+  assert.deepEqual([run.steps[0].status, run.steps[0].summary, run.steps[0].knowledge], ['skipped', changedNotice(kb), undefined]);
+  assert.ok(chat.snapshot().entries.some(entry => entry.author === 'Squad' && entry.text === `Skipped Implement.\n${changedNotice(kb)}`));
+
+  // Nothing changed: skipped as before, with nothing said.
+  await chat.startTerminalStep(runId);
+  await chat.skipStep(runId);
+  [run] = chat.snapshot().runs;
+  assert.deepEqual([run.steps[1].status, run.steps[1].summary], ['skipped', undefined]);
+  assert.equal(chat.snapshot().entries.at(-1).text, 'Skipped Review.');
+
+  // The run is finished while Tests is in a terminal, and git cannot describe the folder any more.
+  await chat.startTerminalStep(runId);
+  seen = undefined;
+  await chat.finish(runId);
+  [run] = chat.snapshot().runs;
+  assert.equal(run.status, 'stopped');
+  assert.deepEqual([run.steps[2].status, run.steps[2].summary, run.steps[2].knowledge], ['skipped', uncheckedNotice(kb), undefined]);
+  assert.ok(chat.snapshot().entries.some(entry => entry.author === 'Squad' && entry.run === runId && entry.text === `Skipped Tests.\n${uncheckedNotice(kb)}`));
+});
+
+const resumedChanged = (role, folder) => `The knowledge repository changed while the ${role} session resumed in a terminal was open. Workers must not change it: check ${basename(folder)} with git status.`;
+const resumedUnchecked = (role, folder) => `The knowledge repository could not be checked when the ${role} session resumed in a terminal ended: it may have been changed or removed. Check ${basename(folder)} with git status.`;
+
+test('a worker session resumed in a terminal may read the knowledge repository, which is compared when the terminal ends', async t => {
+  const answers = request => request.mode === 'plan'
+    ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do it' }, { role: 'Review', brief: 'Review it' }] })
+    : report({ status: 'done', summary: 'ok', files_changed: [], tests: '', memory: [] }, { session_id: `${request.role.toLowerCase()}-session` });
+  let seen = 'first';
+  const { open, kb, asked } = await knowledgeSetup(t, answers, () => seen);
+  const chat = open();
+  await chat.send('Do it');
+  await settle(chat);
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  const runId = chat.snapshot().runs[0].id;
+  await (await chat.runStep(runId)).finished;
+  const cwd = chat.snapshot().runs[0].trees[0].path;
+  await assert.rejects(chat.resumeKnowledge(runId, 'no-such-session', cwd), /no longer available/);
+
+  // Implement is done, so no step compares the folder: the end of the terminal does.
+  asked.length = 0;
+  let resumed = await chat.resumeKnowledge(runId, 'implement-session', cwd);
+  assert.deepEqual([resumed.readDirs, resumed.knowledge], [[kb], { given: true, folder: kb }]);
+  assert.deepEqual(asked, [kb], 'what git sees is kept when the terminal opens');
+  assert.equal(typeof resumed.ended, 'function');
+  seen = 'second';
+  await resumed.ended();
+  assert.ok(chat.snapshot().entries.some(entry => entry.author === 'Squad' && entry.run === runId && entry.text === resumedChanged('Implement', kb)));
+  assert.deepEqual(chat.snapshot().runs[0].steps.map(step => step.summary), ['ok', undefined], 'the done step is left as it was');
+
+  // Nothing changed meanwhile: nothing is said.
+  const count = chat.snapshot().entries.length;
+  resumed = await chat.resumeKnowledge(runId, 'implement-session', cwd);
+  await resumed.ended();
+  assert.equal(chat.snapshot().entries.length, count);
+
+  // Git cannot describe the folder when the terminal ends.
+  resumed = await chat.resumeKnowledge(runId, 'implement-session', cwd);
+  seen = undefined;
+  await resumed.ended();
+  assert.equal(chat.snapshot().entries.at(-1).text, resumedUnchecked('Implement', kb));
+
+  // Nor when the terminal opens: the folder is not given, and the person reads why once.
+  const unchecked = 'The knowledge repository was not given to this worker: it could not be checked before the step, so a change to it during the step could not be seen.';
+  for (let time = 0; time < 2; time++) {
+    resumed = await chat.resumeKnowledge(runId, 'implement-session', cwd);
+    assert.deepEqual([resumed.readDirs, resumed.knowledge, resumed.ended], [[], { given: false, reason: unchecked }, undefined]);
+  }
+  assert.equal(chat.snapshot().entries.filter(entry => entry.text === unchecked).length, 1);
+
+  // A path cmd.exe would read, for a .cmd install, and none in use.
+  seen = 'third';
+  const withheld = 'The knowledge repository was not given to this worker: its path holds a character the read-only rule cannot express.';
+  const odd = await knowledgeSetup(t, answers, () => 'same', 'xdev-knowledge R&D ');
+  const other = odd.open();
+  await other.send('Do it');
+  await settle(other);
+  await (await other.approve(other.snapshot().plan.id)).finished;
+  const otherRun = other.snapshot().runs[0].id;
+  await (await other.runStep(otherRun)).finished;
+  const otherTree = other.snapshot().runs[0].trees[0].path;
+  assert.deepEqual((await other.resumeKnowledge(otherRun, 'implement-session', otherTree)).knowledge, { given: true, folder: odd.kb });
+  assert.deepEqual((await other.resumeKnowledge(otherRun, 'implement-session', otherTree, true)).knowledge, { given: false, reason: withheld });
+  other.host.knowledge = async () => undefined;
+  assert.deepEqual(await other.resumeKnowledge(otherRun, 'implement-session', otherTree), { readDirs: [], knowledge: { given: false, reason: 'No knowledge repository is in use in this window.' } });
+});
+
+test('a worker session resumed while its step is in a terminal leaves the comparison to that step', async t => {
+  const answers = request => request.mode === 'plan'
+    ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do it' }] })
+    : report({ status: 'blocked', summary: 'Which table?', question: 'Which table?', files_changed: [], tests: '', memory: [] }, { session_id: 'impl-session' });
+  let seen = 'first';
+  const { open, kb } = await knowledgeSetup(t, answers, () => seen);
+  const chat = open();
+  await chat.send('Do it');
+  await settle(chat);
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  const runId = chat.snapshot().runs[0].id;
+  await (await chat.runStep(runId)).finished;
+  assert.equal(chat.snapshot().runs[0].steps[0].status, 'blocked');
+  const cwd = chat.snapshot().runs[0].trees[0].path;
+
+  // The step's terminal kept what git saw when it opened; the resumed session keeps nothing of its own.
+  await chat.startTerminalStep(runId);
+  seen = 'second';
+  const resumed = await chat.resumeKnowledge(runId, 'impl-session', cwd);
+  assert.deepEqual([resumed.knowledge, resumed.ended], [{ given: true, folder: kb }, undefined]);
+  assert.deepEqual(chat.snapshot().runs[0].steps[0].knowledge, { root: kb, look: 'first' }, 'the earlier look stays');
+  await chat.completeStep(runId, 'Answered by hand');
+  assert.equal(chat.snapshot().runs[0].steps[0].summary, `Answered by hand\n${changedNotice(kb)}`);
+
+  // A terminal that did not get the folder: the resumed session that gets it gives the step what git sees now.
+  const again = await knowledgeSetup(t, answers, () => seen);
+  const other = again.open();
+  await other.send('Do it');
+  await settle(other);
+  await (await other.approve(other.snapshot().plan.id)).finished;
+  const otherRun = other.snapshot().runs[0].id;
+  await (await other.runStep(otherRun)).finished;
+  seen = undefined;
+  assert.equal((await other.startTerminalStep(otherRun)).knowledge.given, false);
+  seen = 'now';
+  const late = await other.resumeKnowledge(otherRun, 'impl-session', other.snapshot().runs[0].trees[0].path);
+  assert.deepEqual([late.knowledge, late.ended], [{ given: true, folder: again.kb }, undefined]);
+  assert.deepEqual(other.snapshot().runs[0].steps[0].knowledge, { root: again.kb, look: 'now' });
+  seen = 'later';
+  await other.skipStep(otherRun);
+  assert.equal(other.snapshot().runs[0].steps[0].summary, `Which table?\n${changedNotice(again.kb)}`, 'Skip step compares it, after what the step said before');
 });
 
 test('a step continued in a terminal does not get a knowledge repository no rule can close, and the person reads why once', async t => {

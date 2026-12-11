@@ -550,7 +550,7 @@ test('chats, memory, skills, roles, terminal steps, and Notion are led through M
   chat.delivery = {
     health: async runId => { done.push(['health', runId]); return ['.: 200']; },
     openStep: async (runId, brief) => { done.push(['openStep', runId, brief]); },
-    resumeSession: async (runId, sessionId) => { done.push(['resume', runId, sessionId]); },
+    resumeSession: async (runId, sessionId) => { done.push(['resume', runId, sessionId]); return { knowledge: { given: false, reason: 'No knowledge repository is in use in this window.' } }; },
     assignRole: async (role, account) => { done.push(['assign', role, account]); },
     skillsChanged: async () => { done.push(['skills']); },
     refresh: async () => {}
@@ -610,7 +610,7 @@ test('chats, memory, skills, roles, terminal steps, and Notion are led through M
   const { plan } = await call('squad_submit_plan', { request: 'Ship', summary: 'One step', tasks: [{ role: 'Implement', brief: 'Do it' }] });
   const { run } = await call('squad_approve_plan', { planId: plan.id, approver: 'human' });
   await call('squad_step_terminal', { runId: run.id, brief: 'Do it by hand' });
-  await call('squad_session_resume', { runId: run.id, sessionId: 'Implement-session' });
+  assert.deepEqual(await call('squad_session_resume', { runId: run.id, sessionId: 'Implement-session' }), { done: true, knowledge: { given: false, reason: 'No knowledge repository is in use in this window.' } });
   assert.deepEqual((await call('squad_health', { runId: run.id })).health, ['.: 200']);
   assert.deepEqual(done.filter(item => item[0] !== 'skills'), [
     ['assign', 'Review', idOf(1)], ['assign', 'all', idOf(0)], ['openStep', run.id, 'Do it by hand'], ['resume', run.id, 'Implement-session'], ['health', run.id]
@@ -1645,6 +1645,82 @@ test('xdev_squad_step_terminal says whether the terminal may read the knowledge 
 
   chosen = undefined;
   assert.deepEqual((await call('squad_step_terminal', { runId: run.id })).knowledge, { given: false, reason: 'No knowledge repository is in use in this window.' });
+});
+
+test('xdev_knowledge_update asks the user first, unless the clone has nothing to take or the update would be refused, and returns the state after it', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t, { window: { showWarningMessage: async () => { throw new Error('No VS Code dialog is expected.'); } } });
+  const { chat, accounts, profiles } = await squadWith();
+  // A stand-in for the window's knowledge repository (knowledge-command.ts, tested on its own): `apply` false only asks.
+  const calls = [];
+  let clone = { behind: 2, canUpdate: true };
+  let refusal;
+  chat.knowledge = {
+    status: async () => ({ chosen: true }),
+    async update(apply = true) {
+      calls.push(apply);
+      if (refusal) throw new Error(refusal);
+      const state = { folder: '/team/kb', branch: 'main', ahead: 0, localChanges: false, askedRemote: true };
+      return apply
+        ? { ...state, from: 'aaa', moved: true, head: 'bbb', behind: 0, canUpdate: false, message: 'The knowledge repository is now at bbb.' }
+        : { ...state, head: 'aaa', ...clone, message: clone.behind ? `The knowledge repository is ${clone.behind} commits behind its remote.` : 'The knowledge repository is up to date.' };
+    }
+  };
+  let level = 'read';
+  let mode = 'client';
+  let yes = false;
+  const dialogs = [];
+  const audited = [];
+  const host = {
+    level: () => 'read', squadLevel: () => level, confirmIn: () => mode,
+    confirm: async (title, detail, label) => { dialogs.push({ title, detail, label }); return yes; },
+    notify: () => new Promise(() => undefined),
+    audit: (action, ok, details) => audited.push({ action, ok, details })
+  };
+  // Below the run level the tool is not offered, and one offered before refuses once the level is lowered.
+  assert.equal(xdevMcpTools(chat, accounts, { list: async () => profiles }, host).some(tool => tool.name === 'xdev_knowledge_update'), false);
+  level = 'run';
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
+  level = 'read';
+  await assert.rejects(call('knowledge_update'), /Running Squad work is turned off/);
+  assert.deepEqual(calls, [], 'not even the remote is asked');
+  level = 'run';
+  mode = 'vscode';
+
+  // Up to date: nothing to take, nothing to ask.
+  clone = { behind: 0, canUpdate: false };
+  assert.deepEqual(await call('knowledge_update'), {
+    done: false, folder: '/team/kb', branch: 'main', ahead: 0, localChanges: false, askedRemote: true, head: 'aaa', behind: 0, canUpdate: false, message: 'The knowledge repository is up to date.'
+  });
+  // Refused, with the words of the command: nothing to ask either.
+  refusal = 'The knowledge repository has local changes. Commit or stash them, then update it by hand.';
+  await assert.rejects(call('knowledge_update'), /^Error: The knowledge repository has local changes\. Commit or stash them, then update it by hand\.$/);
+  refusal = undefined;
+  assert.deepEqual([calls, dialogs], [[false, false], []]);
+
+  // Behind: the user is asked in VS Code, and no leaves the clone as it is.
+  clone = { behind: 2, canUpdate: true };
+  calls.length = 0;
+  assert.equal((await call('knowledge_update')).done, false);
+  assert.deepEqual([dialogs[0].title, dialogs[0].label], ['Update the knowledge repository?', 'Update']);
+  assert.match(dialogs[0].detail, /\n\/team\/kb is 2 commits behind its remote on main\. It moves forward to the remote’s commit; nothing of yours there is changed\./);
+  assert.match(dialogs[0].detail, /A step that runs, or waits in a terminal, meanwhile will say that the repository changed\.$/);
+  yes = true;
+  const done = await call('knowledge_update');
+  assert.deepEqual([done.done, done.moved, done.from, done.head, done.message], [true, true, 'aaa', 'bbb', 'The knowledge repository is now at bbb.']);
+  assert.deepEqual(calls, [false, false, true]);
+
+  // In the client: nothing moves until xdev_confirm.
+  mode = 'client';
+  calls.length = 0;
+  const asked = await call('knowledge_update');
+  assert.deepEqual([asked.needsConfirmation, asked.title, calls], [true, 'Update the knowledge repository?', [false]]);
+  assert.equal((await call('confirm', { confirmId: asked.confirmId, approve: true })).head, 'bbb');
+  assert.deepEqual(calls, [false, true]);
+  assert.ok(audited.some(entry => entry.action === 'knowledge_update' && entry.ok));
+  assert.ok(audited.some(entry => entry.action === 'knowledge_update_confirmed' && entry.ok));
+
+  chat.knowledge = undefined;
+  await assert.rejects(call('knowledge_update'), /The knowledge repository is not available in this window/);
 });
 
 /**
