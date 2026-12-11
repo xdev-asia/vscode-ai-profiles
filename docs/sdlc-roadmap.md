@@ -37,7 +37,9 @@ Before anything new. Spec: `docs/specs/2026-12-09-platform-gaps-design.md`.
 - S7: the rest of several folders in one workspace: MCP setup per folder, CodeGraph per folder.
 - S8: Git Bash keeps starting on Windows. The cause of the broken worker shell was found on 2026-12-10: a fault in Git for Windows that xDev AI's own status line and team sync set off. xDev AI keeps one idle Git Bash process while it runs, which keeps the fault away. Approved 2026-12-10.
 
-Order, decided by the reviewer on 2026-12-10: S8 and Phase V come before S5, for a date on 2026-12-17.
+S9: the commands of `xdevAi.squad.services`, and then of worktree set-up, verify and repository verify, run only after a person agreed to them on this computer (`docs/specs/2026-12-10-command-agreement-design.md`). Approved 2026-12-11, built in two pull requests.
+
+Order, decided by the reviewer on 2026-12-10: S8 and Phase V come before S5, for a date on 2026-12-17. On 2026-12-11 the reviewer decided that the three splits of S5 are built side by side, one pull request each, together with S9 and the rest of T7.
 
 Done on 2026-12-09, outside the roadmap: several folders in one workspace, and continuing a Remote SDLC Review after a restart (`docs/specs/2026-12-09-multi-root-design.md`).
 
