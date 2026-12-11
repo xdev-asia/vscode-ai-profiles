@@ -240,16 +240,32 @@ function found(now: Reading, kind: CommandKind, repo: string): Found | undefined
   };
 }
 
-/** Every repository with commands of any kind, in the order they are asked: services, then set-up, then checks. */
-async function everything(now: Reading): Promise<Found[]> {
-  const lists = listNames.some(name => holds(now.lists[name]));
-  if (!holds(now.setting) && !lists) return [];
+/**
+ * Whether a workspace level (the workspace settings, the workspace file, a folder's settings) holds a value of a
+ * setting of the lists. Without one, every list is the person's own and none waits.
+ */
+function listsFromWorkspace(now: Reading): boolean {
+  return listNames.some(name => now.levels[name].some(item => item.workspaceValue !== undefined || item.workspaceFolderValue !== undefined));
+}
+
+/**
+ * Every repository with commands of the kinds asked for, in the order they are asked: services, then set-up, then
+ * checks. The repositories are looked for only when one can have such commands: a service entry, or a list setting
+ * with a value. `waiting` is for a caller that wants only what waits for an agreement: then the lists are looked at
+ * only when a workspace level holds a value of their settings, since the allowed commands by default always hold one.
+ */
+async function everything(now: Reading, { kinds = commandKinds, waiting = false }: { kinds?: readonly CommandKind[]; waiting?: boolean } = {}): Promise<Found[]> {
+  const services = kinds.includes('services') && holds(now.setting);
+  const lists = (waiting ? listsFromWorkspace(now) : listNames.some(name => holds(now.lists[name])));
+  const setup = lists && kinds.includes('setup');
+  const checks = lists && kinds.includes('checks');
+  if (!services && !setup && !checks) return [];
   const repos = await workspaceRepos(now.places);
   const checked = now.places.length && !repos.includes('.') ? ['.', ...repos] : repos;
   const items: (Found | undefined)[] = [
-    ...repos.filter(repo => serviceEntry(now.setting, repo)).map(repo => found(now, 'services', repo)),
-    ...(lists ? repos.map(repo => found(now, 'setup', repo)) : []),
-    ...(lists ? checked.map(repo => found(now, 'checks', repo)) : [])
+    ...(services ? repos.filter(repo => serviceEntry(now.setting, repo)).map(repo => found(now, 'services', repo)) : []),
+    ...(setup ? repos.map(repo => found(now, 'setup', repo)) : []),
+    ...(checks ? checked.map(repo => found(now, 'checks', repo)) : [])
   ];
   return items.filter((item): item is Found => item !== undefined);
 }
@@ -311,9 +327,9 @@ export function registerCommandAgreement(
   }
 
   const agreement: SquadCommandAgreement = {
-    async list() {
+    async list(kinds) {
       const now = await reading();
-      return (await everything(now)).map((item): AgreementItem => ({
+      return (await everything(now, { kinds })).map((item): AgreementItem => ({
         commands: item.kind, repo: item.repo, from: item.from, ...(item.kind === 'services' ? { key: item.key } : {}), state: item.state.state,
         ...(item.state.state === 'changed' ? { changed: item.state.changed } : {})
       }));
@@ -322,7 +338,7 @@ export function registerCommandAgreement(
       if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace first: no command of its settings runs until then.');
       const now = await reading();
       const pending: PendingAgreement[] = [];
-      for (const item of await everything(now)) {
+      for (const item of await everything(now, { waiting: true })) {
         if (!waits(item)) continue;
         const { title, detail } = item.question();
         pending.push({
@@ -458,7 +474,7 @@ export function registerCommandAgreement(
       }
       if (forgot) await state?.update(agreedKey, base);
       const waiting = new Map<string, Waiting>();
-      for (const item of await everything(now)) if (waits(item)) waiting.set(`${item.kind}\n${item.repo}`, item);
+      for (const item of await everything(now, { waiting: true })) if (waits(item)) waiting.set(`${item.kind}\n${item.repo}`, item);
       for (const key of [...warned.keys()]) if (!waiting.has(key)) warned.delete(key);
       const fresh = [...waiting].filter(([key, item]) => warned.get(key) !== item.state.state);
       for (const [key, item] of fresh) warned.set(key, item.state.state);

@@ -1814,8 +1814,10 @@ test('worktree set-up commands that are not agreed to run nothing: the step fail
   assert.deepEqual(calls.map(call => call.command).slice(0, 2), ['cd api && uv sync', `docker compose up -d db-${short}`]);
   assert.equal(runs.length, before + 1);
   now.state = 'needed';
+  const reads = now.reads;
   await (await chat.runStep(runId)).finished;
-  assert.equal(calls.filter(call => call.command === 'cd api && uv sync').length, 1, 'a worktree set up is not set up again, and nothing is read for it');
+  assert.equal(calls.filter(call => call.command === 'cd api && uv sync').length, 1, 'a worktree set up is not set up again');
+  assert.equal(now.reads, reads, 'and its list is not read');
   assert.equal(run().steps[1].status, 'done');
 });
 

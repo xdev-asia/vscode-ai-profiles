@@ -317,6 +317,11 @@ The second pull request (`feat/command-agreement-checks`) gives the same agreeme
   - The checks are read in order until one setting supplies them: the repository's own list in `repositoryVerifyCommands`, then `verifyCommands`, then the allowed commands. The allowed commands are `workerAllowedCommands` in the first folder, plus the repository's own `repositoryAllowedCommands`.
   - Each setting up to the one that supplied the list counts. A workspace value of an earlier setting can be what makes the later one supply the list: an empty `verifyCommands: []`, or an own list that is ignored.
   - So the user's verify commands next to workspace allowed commands are the person's own. The user's allowed commands under a workspace `verifyCommands: []` are not.
+  - In the settings keyed by repository (`worktreeSetupCommands` as an object, `repositoryVerifyCommands`, `repositoryAllowedCommands`), a workspace-level key of the repository decides whatever it holds (`repositoryKeys()`, `setupKeys()`).
+    - VS Code joins an object setting of the user and the workspace key by key, so a workspace `{ ".": null }`, `"x"` or `{}` replaces the person's list of that key.
+    - Example: the user's `repositoryVerifyCommands: { ".": [] }` (no checks) under a workspace `{ ".": null }` gives the allowed commands by default as the checks, and they ask. So does a workspace `{ "*": null }` that makes the person's list of `api` run in place of their list for all.
+    - A workspace value that is not an object replaces every list of the person, so it decides too. An object without the repository's key, `{}` included, decides nothing.
+    - The keys are read as the lists are: a backslash as `/` (not for the set-up), no slash at the end, `.` for the first folder. The services did this already: `serviceEntry()` keeps a key whatever it holds.
 - **While `verifyCommands` is empty.** The checks are the allowed commands that look like checks (`verifyFor()`), so those are what is agreed to.
   - A new allowed command that looks like a check changes the list and asks again. Such a command has `test`, `lint`, `build`, `check`, `typecheck`, `tsc` or `vet` as a word.
   - Any other new allowed command changes nothing.
@@ -326,6 +331,10 @@ The second pull request (`feat/command-agreement-checks`) gives the same agreeme
   - So one `verifyCommands` from a workspace file asks once per repository.
   - Without `verifyCommands`, it falls back to its own `repositoryAllowedCommands` only, and that is what it agrees to.
 - **Which repositories.** The set-up is asked for every repository of the workspace, as the services are. The checks are asked for the same repositories and the workspace folder itself (`.`): the Verify stage checks it without a run, whether or not it is a repository.
+- **When the repositories are looked for.** Finding the repositories runs `git` in the folders of the workspace. `workerAllowedCommands` holds three commands by default, so a list setting always has a value.
+  - The warning at the start and at a change of a watched setting, **Review Workspace Commands**, and `xdev_squad_agree_commands` want only what waits. They look at the lists only when a workspace level holds a value of a list setting (`listsFromWorkspace()`). Without one, every list is the person's own and none waits.
+  - `xdev_squad_service_commands` asks for the services alone (`list(['services'])`), so it looks for the repositories only when `xdevAi.squad.services` has an entry, as in the first pull request.
+  - `xdev_squad_workspace_commands` lists the person's own lists too, so it looks whenever a list setting has a value.
 
 **Running the commands**
 

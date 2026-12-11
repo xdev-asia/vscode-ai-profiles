@@ -2,7 +2,7 @@ import {
   agreementTitle, checksSetting, kindSetting, repositoryChecksSetting, samePath, setupSetting,
   type AgreedCommands, type AgreementPart, type AgreementState, type CommandKind, type InspectedSetting
 } from './command-agreement';
-import { inOtherFolder, listFor, listKey, repositoryLists, verifyPlanFor, type VerifySource } from './squad-verify';
+import { inOtherFolder, listKey, repositoryKeys, repositoryLists, verifyPlanFor, type VerifySource } from './squad-verify';
 import { readCommands } from './squad-worker';
 
 /**
@@ -32,6 +32,9 @@ export const listSettingKeys: Readonly<Record<ListSettingName, string>> = {
 /** The workspace levels of each of those settings (inspect()): the workspace, then each folder. */
 export type ListLevels = Readonly<Record<ListSettingName, readonly InspectedSetting[]>>;
 
+/** A key of xdevAi.squad.worktreeSetupCommands as it is read: no slash at the end, '.' for the workspace folder. */
+const setupKeyOf = (repo: string) => repo.trim().replace(/\/+$/, '') || '.';
+
 /**
  * The lists of xdevAi.squad.worktreeSetupCommands by key: '*' when the setting is one list for every repository, else
  * the repository's path ('.' for the workspace folder) or folder name.
@@ -40,11 +43,18 @@ export function setupLists(configured: unknown): Record<string, unknown[]> {
   if (Array.isArray(configured)) return { '*': configured };
   if (!configured || typeof configured !== 'object') return {};
   return Object.fromEntries(Object.entries(configured as Record<string, unknown>).flatMap(([repo, commands]) =>
-    Array.isArray(commands) && repo.trim() ? [[repo.trim().replace(/\/+$/, '') || '.', commands]] : []));
+    Array.isArray(commands) && repo.trim() ? [[setupKeyOf(repo), commands]] : []));
+}
+
+/** Every key of a value of that setting, read as setupLists() reads it, whatever it holds (repositoryKeys() in squad-verify.ts). */
+export function setupKeys(configured: unknown): Record<string, true> {
+  if (Array.isArray(configured)) return { '*': true };
+  if (!configured || typeof configured !== 'object') return {};
+  return Object.fromEntries(Object.keys(configured).filter(repo => repo.trim()).map(repo => [setupKeyOf(repo), true]));
 }
 
 /** The key of the set-up list a repository gets: '*', else its path, else its folder name. */
-export function setupKey(lists: Record<string, unknown[]>, repo: string): string | undefined {
+export function setupKey(lists: Readonly<Record<string, unknown>>, repo: string): string | undefined {
   return ['*', repo, repo.split('/').at(-1)!].find(key => Object.hasOwn(lists, key));
 }
 
@@ -61,15 +71,25 @@ function fromWorkspace(levels: readonly InspectedSetting[], takes: (value: unkno
 }
 
 /**
+ * Whether a workspace-level value of a setting keyed by repository decides the repository's list. VS Code joins an
+ * object setting of the user and the workspace key by key: a key of the repository replaces the person's list of that
+ * key whatever it holds, and a value that is not an object replaces all of them. An object without such a key, `{}`
+ * too, leaves the person's lists as they are.
+ */
+function keyedBy(keys: (value: unknown) => Record<string, true>, key: (keys: Record<string, true>, repo: string) => string | undefined, repo: string) {
+  return (value: unknown) => value !== undefined && (!value || typeof value !== 'object' || Array.isArray(value) || key(keys(value), repo) !== undefined);
+}
+
+/**
  * The settings that decide a repository's list, each with what it reads of a value. The checks are read in order until
  * one supplies them: the repository's own list, the verify commands, then the allowed commands that look like checks
  * (in a folder after the first, only its own). A later setting decides only when the earlier ones supply nothing, and
  * a workspace-level value of an earlier one can be what makes them supply nothing, so each one up to the source counts.
  */
 export function decidingSettings(kind: ListKind, repo: string, source: VerifySource | undefined, other: boolean): [ListSettingName, (value: unknown) => boolean][] {
-  if (kind === 'setup') return [['worktreeSetupCommands', value => value !== undefined && setupKey(setupLists(value), repo) !== undefined]];
+  if (kind === 'setup') return [['worktreeSetupCommands', keyedBy(setupKeys, setupKey, repo)]];
   const any = (value: unknown) => value !== undefined;
-  const own = (value: unknown) => listFor(repositoryLists(value), repo) !== undefined;
+  const own = keyedBy(repositoryKeys, listKey, repo);
   const found: [ListSettingName, (value: unknown) => boolean][] = [['repositoryVerifyCommands', own]];
   if (source !== 'own') found.push(['verifyCommands', any]);
   if (source === 'allowed') {
