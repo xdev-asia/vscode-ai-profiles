@@ -72,6 +72,27 @@ export interface RunSession {
   repo?: string;
   /** Tokens the session had used when this run of it ended, for a CLI that reports them. */
   tokens?: number;
+  /**
+   * The index of the step whose worker ran this part of the session; it moves with the step when steps are put before
+   * it (`insertSteps`). Absent in runs kept by earlier versions.
+   */
+  step?: number;
+  /**
+   * The knowledge repository its worker was given in this part of the session, which its instructions name. Absent when
+   * none was, and in runs kept by earlier versions.
+   */
+  knowledge?: string;
+}
+
+/**
+ * A worker session resumed in a terminal of this window that was given the knowledge repository: the folder, and what
+ * git saw of it when the terminal opened, or when a step of the session was compared since (`resumeKnowledge`).
+ */
+export interface ResumedSession {
+  run: string;
+  sessionId: string;
+  root: string;
+  look: string;
 }
 
 export type StepStatus = 'pending' | 'running' | 'terminal' | 'done' | 'blocked' | 'failed' | 'skipped';
@@ -731,6 +752,12 @@ export function archiveChat(state: Thread): void {
     { id: state.chatId ?? randomUUID(), title, time: state.chatTime ?? Date.now(), entries: state.entries, ...(state.lead ? { lead: state.lead } : {}) },
     ...(state.chats ?? [])
   ].slice(0, chatLimit);
+}
+
+/** Puts steps into a run at `at`, and moves the step index each worker session keeps with the steps that move. */
+export function insertSteps(saved: RunRecord, at: number, steps: readonly RunStep[]): void {
+  saved.steps.splice(at, 0, ...steps);
+  for (const session of saved.sessions) if (session.step !== undefined && session.step >= at) session.step += steps.length;
 }
 
 /**

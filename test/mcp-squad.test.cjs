@@ -1652,14 +1652,18 @@ test('xdev_knowledge_update asks the user first, unless the clone has nothing to
   const { chat, accounts, profiles } = await squadWith();
   // A stand-in for the window's knowledge repository (knowledge-command.ts, tested on its own): `apply` false only asks.
   const calls = [];
+  const roots = [];
   let clone = { behind: 2, canUpdate: true };
   let refusal;
+  let chosen = '/team/kb';
   chat.knowledge = {
     status: async () => ({ chosen: true }),
-    async update(apply = true) {
+    async update(apply = true, root) {
       calls.push(apply);
+      if (apply) roots.push(root);
       if (refusal) throw new Error(refusal);
-      const state = { folder: '/team/kb', branch: 'main', ahead: 0, localChanges: false, askedRemote: true };
+      if (root !== undefined && root !== chosen) throw new Error(`Another knowledge repository, ${chosen}, was chosen after the yes to update ${root}. Nothing was updated.`);
+      const state = { folder: chosen, branch: 'main', ahead: 0, localChanges: false, askedRemote: true };
       return apply
         ? { ...state, from: 'aaa', moved: true, head: 'bbb', behind: 0, canUpdate: false, message: 'The knowledge repository is now at bbb.' }
         : { ...state, head: 'aaa', ...clone, message: clone.behind ? `The knowledge repository is ${clone.behind} commits behind its remote.` : 'The knowledge repository is up to date.' };
@@ -1718,6 +1722,13 @@ test('xdev_knowledge_update asks the user first, unless the clone has nothing to
   assert.deepEqual(calls, [false, true]);
   assert.ok(audited.some(entry => entry.action === 'knowledge_update' && entry.ok));
   assert.ok(audited.some(entry => entry.action === 'knowledge_update_confirmed' && entry.ok));
+  assert.deepEqual(roots, ['/team/kb', '/team/kb'], 'the yes is for the folder the question named');
+
+  // Another repository is chosen while the question waits: the yes does not carry over to it.
+  const waiting = await call('knowledge_update');
+  chosen = '/team/other';
+  await assert.rejects(call('confirm', { confirmId: waiting.confirmId, approve: true }), /Another knowledge repository, \/team\/other, was chosen after the yes to update \/team\/kb\. Nothing was updated\./);
+  assert.deepEqual(roots.at(-1), '/team/kb');
 
   chat.knowledge = undefined;
   await assert.rejects(call('knowledge_update'), /The knowledge repository is not available in this window/);

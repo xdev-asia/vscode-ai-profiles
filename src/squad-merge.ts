@@ -13,8 +13,8 @@ import type { SquadChat } from './squad-chat';
 import { noRoomText } from './command-agreement';
 import { noRoomFrom } from './squad-plan';
 import {
-  addGate, claudeAgent, disposableRun, gitAnswer, inVsCode, keptRuns, runLimit, runName, shorten, type CombinedRun, type GateOrigin, type RunRecord, type RunStep, type RunTree,
-  type StartedRun, type Thread, type WorkerHost
+  addGate, claudeAgent, disposableRun, gitAnswer, insertSteps, inVsCode, keptRuns, runLimit, runName, shorten, type CombinedRun, type GateOrigin, type RunRecord,
+  type RunStep, type RunTree, type StartedRun, type Thread, type WorkerHost
 } from './squad-types';
 
 /** The finished, committed runs that can be combined with this one: the other tasks of its parallel plan. */
@@ -195,7 +195,7 @@ export async function resolveConflicts(chat: SquadChat, id: unknown, sourceInput
     // A step of this run may have started while git was asked about the branches.
     chat.requireRunIdle(record.id);
     const next = saved.status === 'active' ? chat.currentStep(saved) : -1;
-    saved.steps.splice(next < 0 ? saved.steps.length : next, 0, ...steps);
+    insertSteps(saved, next < 0 ? saved.steps.length : next, steps);
     saved.status = 'active';
     state.entries.push({ author: 'You', to: 'Implement', run: record.id, text: `Merge what was left out and resolve the conflicts: ${left.map(part => `“${part.title}”`).join(', ')}` });
   });
@@ -306,7 +306,7 @@ export async function requestChanges(chat: SquadChat, id: unknown, textInput: un
       ...(pooled ? { pooled: true } : {}), ...(sessionProfile && session!.profileId === agent.id ? { resume: session!.sessionId } : {})
     };
     const next = saved.status === 'active' ? chat.currentStep(saved) : -1;
-    saved.steps.splice(next < 0 ? saved.steps.length : next, 0, step);
+    insertSteps(saved, next < 0 ? saved.steps.length : next, [step]);
     saved.status = 'active';
     state.entries.push({ author: 'You', to: 'Implement', run: record.id, text: `Requested changes${(saved.trees?.length ?? 0) > 1 ? ` in ${repoName(tree.target)}` : ''}: ${textInput.trim()}` });
   });

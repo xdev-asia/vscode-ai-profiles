@@ -1848,8 +1848,8 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
 
   /**
    * Opens a worker's session in an interactive terminal. A Claude Code session gets the knowledge repository as a step
-   * continued in a terminal does (`SquadChat.resumeKnowledge`); when its step is not in a terminal, the folder is
-   * compared when this window sees the terminal close. A Codex session opens as before, without the folder.
+   * continued in a terminal does (`SquadChat.resumeKnowledge`), and the folder is compared when this window sees the
+   * terminal close. A Codex session opens as before, without the folder.
    * @internal
    */
   async resumeSession(id: unknown, sessionId: unknown): Promise<{ knowledge: TerminalKnowledge }> {
@@ -1873,10 +1873,20 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     launch(executable, ['--resume', session.sessionId]);
     const script = process.platform === 'win32' && /\.cmd$/i.test(executable);
     const resumed = await this.teamChat.resumeKnowledge(run.id, session.sessionId, tree.path, script);
-    const terminal = this.openClaudeTerminal(name, profile, tree.path, executable, resumeArguments(session.sessionId, resumed.readDirs, tree.path));
     const ended = resumed.ended;
+    let terminal: vscode.Terminal;
+    try {
+      terminal = this.openClaudeTerminal(name, profile, tree.path, executable, resumeArguments(session.sessionId, resumed.readDirs, tree.path, resumed.closedDirs));
+    } catch (error) {
+      // Nothing opened: what was kept for the terminal is let go.
+      if (ended) await ended();
+      throw error;
+    }
     if (ended) {
       // VS Code says so when the session exits or the person closes the terminal, not when the window closes first.
+      // Move Terminal into New Window keeps the terminal open. Detach Session, or dragging the terminal into another
+      // VS Code window, closes it here while the session goes on, with the exit status a close by the person has: the
+      // folder is compared then.
       const closed = vscode.window.onDidCloseTerminal(candidate => {
         if (candidate !== terminal) return;
         closed.dispose();

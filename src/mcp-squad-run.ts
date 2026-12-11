@@ -260,7 +260,7 @@ export function squadRunTools(ctx: SquadContext): McpTool[] {
       await squad.completeStep(findRun(runId).id, summary);
       return { run: runView(findRun(runId)) };
     }, ['runId']),
-    squadRunTool('squad_session_resume', 'Open a worker session of a run in a terminal at VS Code, so the user continues the conversation there. "knowledge" says whether a Claude Code session may read the team’s knowledge repository (read-only, as a step continued in a terminal), or why not. When the session’s step is in a terminal, xdev_squad_complete_step compares the folder; otherwise the chat says whether it changed once the terminal closes.', {
+    squadRunTool('squad_session_resume', 'Open a worker session of a run in a terminal at VS Code, so the user continues the conversation there. "knowledge" says whether a Claude Code session may read the team’s knowledge repository (read-only, as a step continued in a terminal), or why not. The chat says whether it changed once the terminal closes, without saying again what a step of the session said; while the session’s own step is in a terminal, xdev_squad_complete_step compares the folder for both.', {
       ...runArg, sessionId: { type: 'string', maxLength: 80, description: 'A session id from xdev_squad_run.' }
     }, async ({ runId, sessionId }) => {
       const opened = await needs(delivery().resumeSession)(findRun(runId).id, String(sessionId));
