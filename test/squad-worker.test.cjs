@@ -260,6 +260,25 @@ test('a terminal step keeps its task off a cmd.exe command line', () => {
   assert.doesNotThrow(() => launch('C:/npm/claude.cmd', script.args, 'win32', 'cmd.exe'));
 });
 
+test('a terminal step may read the folders it is given and change nothing there, with the rules of a headless worker', () => {
+  const { readOnlyRules } = require('../dist/squad-worker.js');
+  const step = { system: 'You are Review', prompt: 'Task for Review: look', cwd: '/trees/run1', readDirs: ['/team/kb'] };
+  const rules = readOnlyRules(['/team/kb'], '/trees/run1');
+  assert.ok(rules.length >= 2 && rules[0].startsWith('Edit('), 'the folder is closed to edits');
+  // --add-dir and --disallowedTools take several values each: the task comes after an option that takes one.
+  assert.deepEqual(terminalArguments(step, '/tmp/x/system.md', false).args,
+    ['--add-dir', '/team/kb', '--disallowedTools', rules.join(','), '--append-system-prompt-file', '/tmp/x/system.md', step.prompt]);
+  const script = terminalArguments(step, 'C:/Temp/x/system.md', true);
+  assert.deepEqual(script.args, ['--add-dir', '/team/kb', '--disallowedTools', rules.join(','), '--append-system-prompt-file', 'C:/Temp/x/system.md', 'Start the task described in your instructions.']);
+  assert.doesNotThrow(() => launch('C:/npm/claude.cmd', script.args, 'win32', 'cmd.exe'));
+  // The rules leave the working directory open: a person can have any role edit there.
+  assert.deepEqual(terminalArguments({ ...step, readDirs: ['/trees'] }, '/tmp/x/system.md', false).args.slice(0, 3), ['--add-dir', '/trees', '--append-system-prompt-file']);
+  // Without a folder the arguments are what they were.
+  for (const readDirs of [undefined, []]) {
+    assert.deepEqual(terminalArguments({ ...step, readDirs }, '/tmp/x/system.md', false).args, ['--append-system-prompt-file', '/tmp/x/system.md', step.prompt]);
+  }
+});
+
 test('arguments reach a .cmd install unchanged, also from a folder with a space in its name', { skip: process.platform !== 'win32' }, t => {
   const { spawnSync } = require('node:child_process');
   const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = require('node:fs');

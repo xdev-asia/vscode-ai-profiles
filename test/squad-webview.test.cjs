@@ -763,3 +763,41 @@ test('the workspace folder is named in front of a finding only when the plan has
   ui.post(state({ plan: { id: 'p1', repos: ['.', 'web'], jobs: [job('Implement', '.'), job('Review', 'web')], preflight: found } }));
   assert.deepEqual(ui.$$('#plan-setup li').map(row => row.textContent), ['.: The service is not used.']);
 });
+
+test('a knowledge repository that is behind, or not used any more, gets one line in the Chat tab with its command; otherwise nothing', () => {
+  const ui = mount();
+  const line = () => ui.$('#chat-knowledge');
+  ui.post(state({}));
+  assert.equal(line().hidden, true, 'quiet when nothing is wrong');
+
+  const behind = 'The knowledge repository is 2 commits behind: run “xDev AI: Update Knowledge Repository”';
+  ui.post(state({}, { knowledge: { text: behind, action: 'update' } }));
+  assert.equal(line().hidden, false);
+  assert.equal(line().querySelector('span').textContent, behind);
+  assert.deepEqual(ui.$$('#chat-knowledge button').map(button => button.textContent), ['Update']);
+  ui.click(ui.$('#chat-knowledge button'));
+  assert.deepEqual(ui.last('knowledge'), { type: 'squadChat', action: 'knowledge', command: 'update' });
+  ui.post({ type: 'chatSettled', action: 'knowledge' });
+
+  // Behind with local changes: the line says so, and offers nothing.
+  ui.post(state({}, { knowledge: { text: 'The knowledge repository is 2 commits behind and has local changes: update it by hand' } }));
+  assert.match(line().textContent, /has local changes: update it by hand$/);
+  assert.equal(ui.$('#chat-knowledge button'), null);
+
+  const changed = 'The knowledge repository is not used: its include patterns or entry file differ from what was chosen.';
+  ui.post(state({}, { knowledge: { text: changed, action: 'choose' } }));
+  assert.equal(line().querySelector('span').textContent, changed);
+  ui.click(ui.$('#chat-knowledge button'));
+  assert.equal(ui.$('#chat-knowledge button').textContent, 'Choose Knowledge Repository');
+  assert.deepEqual(ui.last('knowledge'), { type: 'squadChat', action: 'knowledge', command: 'choose' });
+  ui.post({ type: 'chatSettled', action: 'knowledge' });
+
+  // Text from the extension stays text.
+  ui.post(state({}, { knowledge: { text: 'The knowledge repository <b>x</b>', action: 'nothing' } }));
+  assert.equal(ui.$('#chat-knowledge b'), null);
+  assert.equal(ui.$('#chat-knowledge button'), null, 'no button for an action it does not know');
+
+  ui.post(state({}));
+  assert.equal(line().hidden, true, 'gone once all is well again');
+  assert.equal(line().textContent, '');
+});

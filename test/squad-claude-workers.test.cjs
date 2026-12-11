@@ -741,6 +741,115 @@ test('a knowledge repository that holds the working directory goes to a worker t
     && entry.text === 'The knowledge repository was not given to this worker: it holds the worker\'s working directory, so the read-only rule would stop the worker\'s own edits.').length, 1);
 });
 
+test('a step continued in a terminal may read the knowledge repository, and Mark step done says when it changed meanwhile', async t => {
+  const answers = request => request.mode === 'plan'
+    ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Follow the commit convention' }, { role: 'Review', brief: 'Review it' }, { role: 'Tests', brief: 'Test it' }] })
+    : report({ status: 'done', summary: 'ok', files_changed: [], tests: '', memory: [] });
+  let seen = 'first';
+  const { open, runs, kb, asked } = await knowledgeSetup(t, answers, () => seen);
+  const chat = open();
+  await chat.send('Do it');
+  await settle(chat);
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  const runId = chat.snapshot().runs[0].id;
+  asked.length = 0;
+
+  const step = await chat.startTerminalStep(runId);
+  assert.deepEqual(step.knowledge, { given: true, folder: kb });
+  assert.deepEqual(step.readDirs, [kb], 'the session may read the folder');
+  assert.match(step.system, /^Make the code changes for your task in this git worktree\./, 'the instructions of the role');
+  assert.ok(step.system.endsWith(`\n\nTeam knowledge (read-only): ${kb}\nIt holds 3 documents.\nRead what the task needs. Change nothing there.`), 'then the section a headless worker gets');
+  assert.ok(!step.prompt.includes('Team knowledge'), 'the section is in the instructions, not the task');
+  assert.equal(runs.length, 1, 'no headless worker ran');
+  assert.deepEqual(asked, [kb], 'what git sees of the folder is kept when the terminal starts');
+  assert.deepEqual(chat.snapshot().runs[0].steps[0].knowledge, { root: kb, look: 'first' });
+
+  // Something changes the folder while the terminal is open; another window, or this one after a reload, marks the step done.
+  seen = 'second';
+  await open().completeStep(runId, 'Implemented by hand');
+  let [run] = chat.snapshot().runs;
+  assert.equal(run.steps[0].status, 'done', 'the step is not failed, and nothing is put back');
+  assert.equal(run.steps[0].summary, `Implemented by hand\n${changedNotice(kb)}`);
+  assert.equal(run.steps[0].knowledge, undefined, 'nothing is kept once the step is done');
+  assert.ok(chat.snapshot().entries.some(entry => entry.author === 'Implement' && entry.text === `Implemented by hand\n${changedNotice(kb)}`), 'the reply in the chat says it too');
+  assert.deepEqual(asked, [kb, kb]);
+  await assert.rejects(chat.completeStep(runId), /only after continuing it in a terminal/);
+
+  // Nothing changed while the next terminal was open: nothing is said.
+  await chat.startTerminalStep(runId);
+  await chat.completeStep(runId);
+  [run] = chat.snapshot().runs;
+  assert.equal(run.steps[1].summary, 'Done in the terminal.');
+
+  // Git could not describe the folder when the terminal started: there is nothing to compare, and nothing is said.
+  seen = undefined;
+  await chat.startTerminalStep(runId);
+  assert.equal(chat.snapshot().runs[0].steps[2].knowledge, undefined);
+  seen = 'third';
+  await chat.completeStep(runId);
+  [run] = chat.snapshot().runs;
+  assert.equal(run.steps[2].summary, 'Done in the terminal.');
+  assert.ok(!chat.snapshot().entries.some(entry => entry.author === 'Squad' && /not given/.test(entry.text)));
+});
+
+test('a step continued in a terminal does not get a knowledge repository no rule can close, and the person reads why once', async t => {
+  const answers = request => request.mode === 'plan'
+    ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do it' }, { role: 'Review', brief: 'Review it' }] })
+    : report({ status: 'done', summary: 'ok', files_changed: [], tests: '', memory: [] });
+  const withheld = {
+    path: 'The knowledge repository was not given to this worker: its path holds a character the read-only rule cannot express.',
+    holds: 'The knowledge repository was not given to this worker: it holds the worker\'s working directory, so the read-only rule would stop the worker\'s own edits.'
+  };
+  const plain = step => {
+    assert.deepEqual(step.readDirs, []);
+    assert.ok(!step.system.includes('Team knowledge'), 'the session is told nothing about it');
+  };
+
+  // A path no rule can express: the headless worker and the terminal after it both go without, and it is said once.
+  const odd = await knowledgeSetup(t, answers, () => 'same', 'xdev-knowledge (odd) ');
+  let chat = odd.open();
+  await chat.send('Do it');
+  await settle(chat);
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  await (await chat.runStep(chat.snapshot().runs[0].id)).finished;
+  let step = await chat.startTerminalStep(chat.snapshot().runs[0].id);
+  assert.deepEqual(step.knowledge, { given: false, reason: withheld.path });
+  plain(step);
+  assert.equal(chat.snapshot().entries.filter(entry => entry.author === 'Squad' && entry.text === withheld.path).length, 1);
+  assert.equal(chat.snapshot().runs[0].steps[1].knowledge, undefined);
+  assert.deepEqual(odd.asked, [], 'a folder nobody got is not looked at');
+
+  // The repository holds the worktree. A headless Review only reads and gets it; in a terminal the person can have Review
+  // edit, so the rule would close its own worktree, and the terminal goes without.
+  const holder = await knowledgeSetup(t, answers, () => 'same', undefined, folder => ({ folder: () => join(folder, 'app') }));
+  chat = holder.open();
+  await chat.send('Do it');
+  await settle(chat);
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  const runId = chat.snapshot().runs[0].id;
+  await chat.skipStep(runId);
+  holder.asked.length = 0;
+  step = await chat.startTerminalStep(runId);
+  assert.equal(step.role, 'Review');
+  assert.deepEqual(step.knowledge, { given: false, reason: withheld.holds });
+  plain(step);
+  assert.deepEqual(holder.asked, []);
+  await chat.completeStep(runId);
+  assert.equal(chat.snapshot().runs[0].steps[1].summary, 'Done in the terminal.');
+  assert.equal(chat.snapshot().entries.filter(entry => entry.text === withheld.holds).length, 1);
+
+  // No knowledge repository: the terminal opens as before, and the reason says none is in use.
+  const none = await setup(t, answers);
+  chat = none.open();
+  await chat.send('Do it');
+  await settle(chat);
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  step = await chat.startTerminalStep(chat.snapshot().runs[0].id);
+  assert.deepEqual(step.knowledge, { given: false, reason: 'No knowledge repository is in use in this window.' });
+  plain(step);
+  assert.match(step.system, /^Make the code changes for your task in this git worktree\.[^\n]*$/, 'the instructions of the role alone');
+});
+
 test('a repository that left the workspace stops the approval before any worktree', async t => {
   const { open, worktrees } = await setup(t, request => request.mode === 'plan'
     ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do it', repo: 'tools' }] })

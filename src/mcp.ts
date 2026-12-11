@@ -1349,13 +1349,13 @@ ${item.entry}`, item);
       return afterYes('squad_delete_chat', { chatId }, `Delete the chat “${clip(chat.title || 'Untitled', 80)}”?`, 'Its messages are removed. Its worker runs are kept.', 'Delete', signal,
         () => squad.deleteChat(chatId), squadStillRuns);
     }),
-    squadRunTool('squad_step_terminal', 'Open the current Claude Code step of a run in an interactive terminal at VS Code, with the brief as its first message, for the user to drive. When they finish, call xdev_squad_complete_step.', {
+    squadRunTool('squad_step_terminal', 'Open the current Claude Code step of a run in an interactive terminal at VS Code, with the brief as its first message, for the user to drive. When they finish, call xdev_squad_complete_step. "knowledge" says whether the session may read the team’s knowledge repository (read-only, as a headless worker), or why not; xdev_knowledge_status says why none is in use.', {
       ...runArg, brief: { type: 'string', maxLength: 4_000 }
     }, async ({ runId, brief }) => {
-      await needs(delivery().openStep)(findRun(runId).id, typeof brief === 'string' && brief.trim() ? brief : undefined);
-      return { run: runView(findRun(runId)), note: 'The step waits in a terminal at VS Code. Call xdev_squad_complete_step when the user says it is done.' };
+      const opened = await needs(delivery().openStep)(findRun(runId).id, typeof brief === 'string' && brief.trim() ? brief : undefined);
+      return { run: runView(findRun(runId)), knowledge: opened?.knowledge, note: 'The step waits in a terminal at VS Code. Call xdev_squad_complete_step when the user says it is done.' };
     }, ['runId']),
-    squadRunTool('squad_complete_step', 'Mark a step done that the user worked on in a terminal (status "terminal"), with a short summary for the later steps.', {
+    squadRunTool('squad_complete_step', 'Mark a step done that the user worked on in a terminal (status "terminal"), with a short summary for the later steps. When the knowledge repository the terminal was given changed meanwhile, the step\'s summary ends with a line that says so.', {
       ...runArg, summary: { type: 'string', maxLength: 2_000 }
     }, async ({ runId, summary }) => {
       await squad.completeStep(findRun(runId).id, summary);

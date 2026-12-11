@@ -185,6 +185,11 @@ export interface RunStep extends Job {
    * verify commands started, so a step that never started has none.
    */
   ended?: number;
+  /**
+   * While the step is continued in a terminal that was given the knowledge repository: its folder, and what git saw of it
+   * when the terminal started (`WorkerHost.fingerprint`). Mark step done compares the two.
+   */
+  knowledge?: { root: string; look: string };
 }
 
 /** One repository's worktree in a run. */
@@ -670,6 +675,9 @@ const knowledgeWithheld = {
   'holds-work': 'The knowledge repository was not given to this worker: it holds the worker\'s working directory, so the read-only rule would stop the worker\'s own edits.'
 };
 
+/** Whether a step continued in a terminal was given the knowledge repository to read, and why not when it was not. */
+export type TerminalKnowledge = { given: true; folder: string } | { given: false; reason: string };
+
 /** A worker's summary, then what Squad itself saw while the worker ran. The summary gives way when both do not fit. */
 function withNotices(summary: string, notices: readonly string[]): string {
   const seen = [...new Set(notices)].join('\n');
@@ -827,8 +835,8 @@ export interface SquadDelivery {
   deploy(runId: string): Promise<DeliveryPlan | string>;
   /** Calls each deployed repository's health address, records the status, and returns one line per repository. */
   health?(runId: string): Promise<string[]>;
-  /** Opens the current step of a run in an interactive Claude Code terminal at VS Code. */
-  openStep?(runId: string, brief?: string): Promise<void>;
+  /** Opens the current step of a run in an interactive Claude Code terminal at VS Code, and says whether it got the knowledge repository. */
+  openStep?(runId: string, brief?: string): Promise<{ knowledge?: TerminalKnowledge } | undefined>;
   /** Opens a worker session of a run in a terminal at VS Code. */
   resumeSession?(runId: string, sessionId: string): Promise<void>;
   /** Gives a role, or every role with `all`, an account; an empty account takes it away from one role. */
@@ -2731,7 +2739,14 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     return gate.verdict;
   }
 
-  /** Marks the current Claude Code step as handed to an interactive terminal and returns what to open. */
+  /**
+   * Marks the current Claude Code step as handed to an interactive terminal and returns what to open.
+   *
+   * The terminal gets the knowledge repository as a headless worker does (`work`): to read, closed to edits by the same
+   * rules, and named in its instructions; or not at all when no rule can close it, and the person reads why, once. The
+   * person can have any role edit in the terminal, so the rules must leave the worktree open whatever the role. What git
+   * sees of the folder now is kept on the step, for Mark step done to compare.
+   */
   async startTerminalStep(id: unknown, briefInput?: unknown) {
     this.requireRunIdle(id);
     const { record, index, step } = this.activeRun(id);
@@ -2751,22 +2766,44 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       context.memory ? `Team memory:\n${context.memory.map(note => `- ${note}`).join('\n')}` : '',
       'Work in this git worktree. Do not commit or push; xDev commits when the run finishes.'
     ].filter(Boolean).join('\n\n');
+    const found = await this.host?.knowledge?.().catch(() => undefined);
+    const knowledge = found && existsSync(found.root) ? found : undefined;
+    const open = knowledge && cannotClose(knowledge.root, tree.path);
+    const told = open ? undefined : knowledge;
+    const key = knowledge && open ? `${open}:${knowledge.root}` : '';
+    const say = open && !this.withheld.has(key) ? knowledgeWithheld[open] : undefined;
+    if (say) this.withheld.add(key);
+    const look = told && this.host?.fingerprint ? await this.host.fingerprint(told.root).catch(() => undefined) : undefined;
     await this.updateRun(record.id, (saved, state) => {
-      Object.assign(saved.steps[index], { brief, status: 'terminal' });
+      Object.assign(saved.steps[index], { brief, status: 'terminal', knowledge: told && look !== undefined ? { root: told.root, look } : undefined });
+      if (say) state.entries.push({ author: 'Squad', text: say });
       state.entries.push({ author: 'Squad', run: record.id, text: `${step.role} continues in a terminal with ${agent.name}. Click Mark step done when you finish.` });
     });
-    return { profile: agent.profile, cwd: tree.path, prompt, system: workerInstructions[step.role], role: step.role, name: agent.name };
+    const given: TerminalKnowledge = told ? { given: true, folder: told.root } : { given: false, reason: open ? knowledgeWithheld[open] : 'No knowledge repository is in use in this window.' };
+    return {
+      profile: agent.profile, cwd: tree.path, prompt, system: told ? `${workerInstructions[step.role]}\n\n${told.context}` : workerInstructions[step.role],
+      role: step.role, name: agent.name, readDirs: told ? [told.root] : [], knowledge: given
+    };
   }
 
-  /** Completes a step the user worked on in a terminal. */
+  /**
+   * Completes a step the user worked on in a terminal. When the terminal was given the knowledge repository and git now
+   * sees the folder otherwise than when the terminal started, the step says so, as a headless worker's step does.
+   */
   async completeStep(id: unknown, summaryInput?: unknown): Promise<void> {
     this.requireRunIdle(id);
     this.requireNotChecking(String(id), 'Mark the step done');
     const { record, index, step } = this.activeRun(id);
-    if (step.status !== 'terminal') throw new Error('Mark a step done only after continuing it in a terminal.');
-    const summary = typeof summaryInput === 'string' && summaryInput.trim() ? summaryInput.trim().slice(0, 2_000) : 'Done in the terminal.';
+    const notTerminal = 'Mark a step done only after continuing it in a terminal.';
+    if (step.status !== 'terminal') throw new Error(notTerminal);
+    const written = typeof summaryInput === 'string' && summaryInput.trim() ? summaryInput.trim().slice(0, 2_000) : 'Done in the terminal.';
+    const kept = step.knowledge;
+    const look = kept && this.host?.fingerprint ? await this.host.fingerprint(kept.root).catch(() => undefined) : undefined;
+    const summary = kept && look !== undefined && look !== kept.look ? withNotices(written, [knowledgeChanged(kept.root)]) : written;
     await this.updateRun(record.id, (saved, state) => {
-      Object.assign(saved.steps[index], { status: 'done', summary, ended: Date.now() });
+      // Git was asked in between: a second Mark step done must not close the step again.
+      if (saved.steps[index].status !== 'terminal') throw new Error(notTerminal);
+      Object.assign(saved.steps[index], { status: 'done', summary, ended: Date.now(), knowledge: undefined });
       state.entries.push({ author: step.role, run: record.id, profile: `${step.profile} · terminal`, text: summary });
     });
     await this.afterStep(record.id);

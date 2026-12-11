@@ -504,11 +504,19 @@ export function launch(
  * Arguments for an interactive Claude Code terminal that works on one step. The system text is read from
  * `systemFile`. Through cmd.exe (`script`) the task cannot be an argument either, so it joins the file and a
  * fixed sentence starts the session. Returns the arguments and the text to write to `systemFile`.
+ *
+ * `readDirs` are folders the session may read and not change, with the rules a headless worker gets (`readOnlyRules`).
+ * The person can have any role edit, so the rules leave `cwd` open. These options take several values each, so they
+ * come before the option that ends with the task.
  */
-export function terminalArguments(step: { system: string; prompt: string }, systemFile: string, script: boolean): { args: string[]; system: string } {
+export function terminalArguments(
+  step: { system: string; prompt: string; cwd?: string; readDirs?: readonly string[] }, systemFile: string, script: boolean
+): { args: string[]; system: string } {
+  const rules = readOnlyRules(step.readDirs ?? [], step.cwd);
+  const read = [...(step.readDirs ?? []).flatMap(dir => ['--add-dir', dir]), ...(rules.length ? ['--disallowedTools', rules.join(',')] : [])];
   return script
-    ? { args: ['--append-system-prompt-file', systemFile, 'Start the task described in your instructions.'], system: `${step.system}\n\nYour task:\n${step.prompt}` }
-    : { args: ['--append-system-prompt-file', systemFile, step.prompt], system: step.system };
+    ? { args: [...read, '--append-system-prompt-file', systemFile, 'Start the task described in your instructions.'], system: `${step.system}\n\nYour task:\n${step.prompt}` }
+    : { args: [...read, '--append-system-prompt-file', systemFile, step.prompt], system: step.system };
 }
 
 export function workerEnvironment(profile: TerminalProfile, base: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {

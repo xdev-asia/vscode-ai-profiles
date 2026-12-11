@@ -384,6 +384,51 @@ test('Update says so when the remote could not be asked, instead of “up to dat
   assert.equal((await window.workspaceKnowledge()).index.head, newest);
 });
 
+test('the line of the Squad view: Update for a clone that is only behind, Choose for a choice that is not used any more, and nothing when all is well', async t => {
+  const repo = repository(t, { 'README.md': '# Knowledge\n' });
+  const window = open(t, [['kb', repo.kb]]);
+  assert.equal(window.knowledgeLine(), undefined, 'nothing is chosen');
+  await window.choose();
+  // Choosing asks the remote once in the background.
+  for (let round = 0; !window.knowledgeBehind() && round < 500; round++) await wait(20);
+  assert.ok(window.knowledgeBehind(), 'the remote was asked');
+  assert.equal(window.knowledgeLine(), undefined, 'up to date');
+
+  // A teammate pushes: the Overview's line, with Update.
+  const other = join(repo.base, 'other');
+  sh(repo.base, 'clone', '--quiet', repo.origin, other);
+  identify(other, 'Khoa');
+  repo.commit(other, { 'b.md': '# B\n' }, 'Add B');
+  sh(other, 'push', '--quiet', 'origin', 'HEAD:main');
+  await window.knowledgeStatus(true);
+  assert.deepEqual(window.knowledgeLine(), { text: 'The knowledge repository is 1 commit behind: run “xDev AI: Update Knowledge Repository”', action: 'update' });
+
+  // With local changes the line says so, and offers nothing that would touch them.
+  writeFileSync(join(repo.kb, 'README.md'), '# Changed here\n');
+  await window.knowledgeStatus(true);
+  assert.deepEqual(window.knowledgeLine(), { text: 'The knowledge repository is 1 commit behind and has local changes: update it by hand' });
+  sh(repo.kb, 'checkout', '--', 'README.md');
+  await window.update();
+  assert.equal(window.knowledgeLine(), undefined, 'updated');
+
+  // The setting no longer says what was chosen: the warning's words, with Choose.
+  const agreed = window.config[setting];
+  window.set(setting, { ...agreed, include: ['**/*'] });
+  assert.deepEqual(window.knowledgeLine(), { text: notUsed.changed, action: 'choose' });
+  window.set(setting, { ...agreed, include: ['**/*.{md,mdx}'] });
+  assert.deepEqual(window.knowledgeLine(), { text: notUsed.unusable, action: 'choose' });
+  window.set(setting, agreed);
+  assert.equal(window.knowledgeLine(), undefined);
+
+  // An untrusted workspace, and a folder nobody chose here, show nothing.
+  window.trusted = false;
+  window.set(setting, { ...agreed, include: ['**/*'] });
+  assert.equal(window.knowledgeLine(), undefined);
+  window.trusted = true;
+  const never = open(t, [['kb', repo.kb]], { config: { [setting]: agreed } });
+  assert.equal(never.knowledgeLine(), undefined);
+});
+
 // Windows starts a program named without a folder from the working folder first, unless this variable is set.
 test('a git.exe inside the knowledge repository is not started when the repository is read', { skip: process.platform !== 'win32' && 'only Windows looks in the working folder' }, async t => {
   const stand = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'hostname.exe');

@@ -10,7 +10,7 @@ import {
 import { chat, providers } from './core';
 import { isRole, noteLimit, readTask, roles, SquadStore, type Role } from './squad';
 import { guardDelivery, type DeliveryGuard } from './run-check';
-import { approvalSettings, checksStopped, disposableRun, limitActions, poolModes, runName, settledAt, SquadChat, webBy, type DeliveryPlan, type GateOrigin, type RunRecord, type RunTree, type SquadDelivery, type SquadOptions, type SquadStorage, type WorkerHost, type SkillSyncResult, type SquadMcpServers } from './squad-chat';
+import { approvalSettings, checksStopped, disposableRun, limitActions, poolModes, runName, settledAt, SquadChat, webBy, type DeliveryPlan, type GateOrigin, type RunRecord, type RunTree, type SquadDelivery, type SquadOptions, type SquadStorage, type WorkerHost, type SkillSyncResult, type SquadMcpServers, type TerminalKnowledge } from './squad-chat';
 import { readClaudeQuota } from './account-usage';
 import { highestUse, type UsageStatus } from './usage-status';
 import { allEnvFiles, envFilesFor, loadEnv } from './squad-env';
@@ -33,7 +33,7 @@ import { TeamSync, type TeammateApprovals } from './team-sync';
 import { findCard, kanbanBoard, kanbanMove, kanbanPage, remainingSteps, type KanbanColumn } from './kanban';
 import { memoryTextLimit } from './squad-memory';
 import { CodegraphPauses, codegraphFolder, exploreRepositories, labelRoots, resolveRepository, workspaceRepositories, type LabeledRoot } from './squad-codegraph';
-import { folderFingerprint, workspaceKnowledge } from './knowledge-command';
+import { folderFingerprint, knowledgeLine, workspaceKnowledge } from './knowledge-command';
 import { codexWindowsSandboxes, runWorker, sessionIdPattern } from './squad-codex';
 import { allowedFor, listFor, repositoryLists, verifyPlanFor } from './squad-verify';
 import { commandText, launch, readCommands, shellStuckNow, terminalArguments, workerSummary, type DroppedCommand, type WorkerSettings, workerEffort } from './squad-worker';
@@ -1773,6 +1773,8 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
         },
         nativeChatTools: this.chatTools,
         project: await this.projectInfo(),
+        // A knowledge repository that is behind its remote, or not used any more: the line of the Chat tab. Absent when all is well.
+        knowledge: knowledgeLine(),
         accounts,
         running: [...this.running.keys()],
         errors: Object.fromEntries(this.errors)
@@ -1936,6 +1938,10 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
         case 'terminal': return this.receive({ type: 'terminal', role: message.role });
         case 'addProfile':
           await vscode.commands.executeCommand('xdevAi.addAiAccount');
+          return;
+        case 'knowledge':
+          // The button of the knowledge line runs the command it stands for: the command asks or shows progress itself.
+          if (message.command === 'update' || message.command === 'choose') await vscode.commands.executeCommand(`xdevAi.knowledge.${message.command}`);
           return;
         case 'assignAll': return this.receive({ type: 'assignAll', account: message.account });
       }
@@ -2147,7 +2153,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     return terminal;
   }
 
-  private async terminalStep(id: unknown, brief: unknown): Promise<void> {
+  private async terminalStep(id: unknown, brief: unknown): Promise<{ knowledge: TerminalKnowledge }> {
     const executable = await this.claudeExecutable();
     const step = await this.teamChat.startTerminalStep(id, brief);
     // The system text is read from a private file, removed when the terminal closes.
@@ -2166,6 +2172,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       rmSync(folder, { recursive: true, force: true });
       throw error;
     }
+    return { knowledge: step.knowledge };
   }
 
   /** Opens VS Code's diff editor for one file: the base commit on the left, the worktree on the right. */
