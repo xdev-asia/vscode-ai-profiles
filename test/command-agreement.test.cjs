@@ -176,6 +176,35 @@ test('while the verify commands are empty, the allowed commands that look like c
   assert.equal(list('checks', { settings: { workerAllowedCommands: allowed, verifyCommands: ['npm test'] }, workspace: { workerAllowedCommands: allowed } }).state.state, 'own');
 });
 
+test('a workspace key that holds no list still decides: VS Code joins the user and the workspace key by key, so it replaces the person\'s list of that key', () => {
+  const defaults = ['npm test', 'npm run build', 'npm run lint'];
+  for (const odd of [null, 'x', {}]) {
+    const named = JSON.stringify(odd);
+    // The person's own: no checks in the workspace folder. The workspace file's key replaces that list, and the
+    // allowed commands by default become the checks: the workspace decided them.
+    const checks = list('checks', { settings: { repositoryVerifyCommands: { '.': odd }, workerAllowedCommands: defaults }, workspace: { repositoryVerifyCommands: { '.': odd } } });
+    assert.deepEqual([checks.source, checks.terms.commands, checks.state.state], ['allowed', defaults, 'needed'], named);
+    // In a folder's own settings too, and under a key written with a trailing slash.
+    assert.equal(list('checks', { settings: { repositoryVerifyCommands: { './': odd }, workerAllowedCommands: defaults }, workspace: {}, folder: { repositoryVerifyCommands: { './': odd } } }).state.state, 'needed', named);
+    // The repository's own allowed commands, in a folder after the first.
+    assert.equal(list('checks', { repo: 'docs', settings: { repositoryAllowedCommands: { docs: ['make lint'] } }, workspace: { repositoryAllowedCommands: { 'docs\\': odd } }, otherLabels: ['docs'] }).state.state, 'needed', named);
+    // The set-up: a key "*" that holds no list makes the person's list of the repository run in place of their list for all.
+    const setup = list('setup', { repo: 'api', settings: { worktreeSetupCommands: { '*': odd, api: ['uv sync'] } }, workspace: { worktreeSetupCommands: { '*': odd } } });
+    assert.deepEqual([setup.from, setup.state.state], ['xdevAi.squad.worktreeSetupCommands["api"]', 'needed'], named);
+    assert.equal(list('setup', { repo: 'services/api', settings: { worktreeSetupCommands: { api: ['uv sync'] } }, workspace: { worktreeSetupCommands: { 'services/api/': odd } } }).state.state, 'needed', named);
+  }
+  // A value that is not an object replaces every list of the person; an empty object replaces none.
+  for (const whole of [null, 'x', []]) {
+    assert.equal(list('checks', { settings: { repositoryVerifyCommands: whole, workerAllowedCommands: defaults }, workspace: { repositoryVerifyCommands: whole } }).state.state, 'needed', JSON.stringify(whole));
+    assert.equal(list('setup', { repo: 'api', settings: { worktreeSetupCommands: { api: ['uv sync'] } }, workspace: { worktreeSetupCommands: whole } }).state.state, 'needed', JSON.stringify(whole));
+  }
+  assert.equal(list('checks', { settings: { workerAllowedCommands: defaults }, workspace: { repositoryVerifyCommands: {} } }).state.state, 'own');
+  assert.equal(list('setup', { repo: 'api', settings: { worktreeSetupCommands: { api: ['uv sync'] } }, workspace: { worktreeSetupCommands: {} } }).state.state, 'own');
+  // A key of another repository decides nothing.
+  assert.equal(list('checks', { settings: { workerAllowedCommands: defaults }, workspace: { repositoryVerifyCommands: { web: null } } }).state.state, 'own');
+  assert.equal(list('setup', { repo: 'api', settings: { worktreeSetupCommands: { api: ['uv sync'] } }, workspace: { worktreeSetupCommands: { web: null } } }).state.state, 'own');
+});
+
 test('a folder after the first without its own list gets the verify commands, and is agreed to on its own, in its own folder', () => {
   const settings = { verifyCommands: ['make check'], repositoryVerifyCommands: { '.': ['npm test'] } };
   const docs = process.platform === 'win32' ? 'C:\\work\\docs' : '/work/docs';

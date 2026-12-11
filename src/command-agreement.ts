@@ -405,9 +405,10 @@ export interface AgreementOf { commands: CommandKind; repo: string }
 export interface SquadCommandAgreement {
   /**
    * Every repository with an entry of xdevAi.squad.services, and every repository with worktree set-up or check
-   * commands, with its state; a refused service entry is left out.
+   * commands, with its state; a refused service entry is left out. `kinds` limits it to those kinds, so that a
+   * question about the services alone does not look for the repositories of the lists.
    */
-  list(): Promise<AgreementItem[]>;
+  list(kinds?: readonly CommandKind[]): Promise<AgreementItem[]>;
   /** The entries that wait for an agreement, each with its question. */
   pending(): Promise<PendingAgreement[]>;
   /** Keeps the agreement for one repository's commands when they are still `shown`; false, and nothing kept, when they differ. */

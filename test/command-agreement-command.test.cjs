@@ -456,6 +456,35 @@ test('worktree set-up and check commands of the user settings run without a ques
   assert.deepEqual(window.audited.at(-1).slice(0, 2), ['mcp', 'commands_agree']);
 });
 
+test('with no workspace value of a list setting, the start, a change and Review look for no repository; a list of every command still does', { timeout: 30_000 }, async t => {
+  const codegraph = require('../dist/squad-codegraph.js');
+  const original = codegraph.workspaceRepositories;
+  let scans = 0;
+  codegraph.workspaceRepositories = (...args) => { scans++; return original(...args); };
+  t.after(() => { codegraph.workspaceRepositories = original; });
+  const base = workspace(t);
+  // The allowed commands by default and the person's own checks: every list is the person's, and none waits.
+  const window = open(t, base, { user: { [allowed]: ['npm test', 'npm run build', 'npm run lint'], [verify]: ['npm test'] } });
+  await window.settled();
+  window.set('user', ['npm test', 'npm run lint'], verify);
+  await window.settled();
+  await window.review();
+  assert.equal(scans, 0, 'no repository is looked for');
+  assert.equal(window.notes().length, 0);
+  assert.match(window.said.at(-1).message, /^No command of this workspace waits for your agreement/);
+  // The services alone, as xdev_squad_service_commands asks for them: no entry, so nothing to look for.
+  assert.deepEqual(await window.agreement.list(['services']), []);
+  assert.equal(scans, 0);
+  // Every command, as xdev_squad_workspace_commands asks for them: the person's own lists are listed too, so it looks.
+  assert.deepEqual((await window.agreement.list()).map(item => [item.commands, item.repo, item.state]), [['checks', '.', 'own'], ['checks', 'api', 'own'], ['checks', 'web', 'own']]);
+  assert.equal(scans, 1);
+  // A value in the workspace settings: the change looks, and says what waits.
+  window.set('workspace', ['npm test'], verify);
+  await window.settled();
+  assert.equal(scans, 2);
+  assert.equal(window.notes().length, 1);
+});
+
 test('an untrusted workspace says nothing and cannot be reviewed', { timeout: 30_000 }, async t => {
   const base = workspace(t);
   const window = open(t, base, { workspace: { [setting]: { api } } });

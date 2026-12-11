@@ -405,7 +405,7 @@ export function squadReadTools(ctx: SquadContext): McpTool[] {
       const agreement = squad.commandAgreement;
       if (!agreement) return { services: [], note: 'The agreement to service commands is not available in this window.' };
       return {
-        services: (await agreement.list()).filter(item => item.commands === 'services')
+        services: (await agreement.list(['services'])).filter(item => item.commands === 'services')
           .map(item => ({ repo: item.repo, key: item.key ?? item.repo, state: item.state, ...(item.changed ? { changed: item.changed } : {}) }))
       };
     }),
