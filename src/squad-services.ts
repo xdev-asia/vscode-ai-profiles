@@ -207,7 +207,8 @@ function quoted(value: unknown): string {
   return text.length > 200 ? `${text.slice(0, 199)}…` : text;
 }
 
-function entryText(entry: unknown): unknown {
+/** An entry of a command list as a confirmation shows it: a `{ cwd, command }` entry as "cd cwd && command". */
+export function entryText(entry: unknown): unknown {
   if (entry && typeof entry === 'object' && !Array.isArray(entry) && 'command' in entry) {
     const { cwd, command } = entry as { cwd?: unknown; command: unknown };
     return typeof command === 'string' && typeof cwd === 'string' && cwd.trim() && cwd.trim() !== '.' ? `cd ${cwd.trim()} && ${command}` : command;

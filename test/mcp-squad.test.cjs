@@ -90,7 +90,7 @@ test('an MCP client leads Squad: it hands tasks to accounts, runs the steps, and
   const names = () => xdevMcpTools(chat, accounts, list, host).map(tool => tool.name).filter(name => name.startsWith('xdev_squad'));
   assert.deepEqual(names(), []);
   squadLevel = 'read';
-  assert.deepEqual(names(), ['xdev_squad_status', 'xdev_squad_run', 'xdev_squad_team_requests', 'xdev_squad_team_board', 'xdev_squad_wait', 'xdev_squad_session', 'xdev_squad_step_activity', 'xdev_squad_chats', 'xdev_squad_worktrees', 'xdev_squad_storage', 'xdev_squad_mcp_servers', 'xdev_squad_service_commands']);
+  assert.deepEqual(names(), ['xdev_squad_status', 'xdev_squad_run', 'xdev_squad_team_requests', 'xdev_squad_team_board', 'xdev_squad_wait', 'xdev_squad_session', 'xdev_squad_step_activity', 'xdev_squad_chats', 'xdev_squad_worktrees', 'xdev_squad_storage', 'xdev_squad_mcp_servers', 'xdev_squad_workspace_commands', 'xdev_squad_service_commands']);
   squadLevel = 'run';
   const call = caller(xdevMcpTools(chat, accounts, list, host));
 
@@ -1649,34 +1649,45 @@ test('xdev_squad_step_terminal says whether the terminal may read the knowledge 
 
 /**
  * A stand-in for the agreement of a window (command-agreement-command.ts, tested on its own), over the real terms and
- * question of command-agreement.ts: `now.entries` is the setting, `kept` what was agreed, `written` each agreeWritten.
+ * questions of command-agreement.ts and command-agreement-lists.ts: `now.entries` is xdevAi.squad.services,
+ * `now.lists` the set-up and check commands by kind and repository, `kept` what was agreed, `written` each agreeWritten.
  */
-function agreementOf(entries) {
+function agreementOf(entries, lists = {}) {
   const { agreementText, serviceAgreement } = require('../dist/command-agreement.js');
+  const { listAgreementText } = require('../dist/command-agreement-lists.js');
   const key = Buffer.alloc(32, 1);
   const kept = [];
   const written = [];
-  const now = { entries, detail: undefined };
-  const item = repo => {
+  const now = { entries, lists, detail: undefined };
+  const fromOf = (kind, repo) => kind === 'services' ? `xdevAi.squad.services["${repo}"]` : kind === 'checks' ? 'xdevAi.sdlc.verifyCommands' : 'xdevAi.squad.worktreeSetupCommands';
+  const item = (kind, repo) => {
+    if (kind !== 'services') {
+      const terms = { root: `/work/${repo}`, commands: now.lists[kind][repo] };
+      const { title, detail } = listAgreementText(kind, repo, terms, undefined, `${fromOf(kind, repo)} in the workspace settings (.vscode/settings.json)`);
+      return { commands: kind, repo, key: fromOf(kind, repo), state: 'needed', title, detail: now.detail ?? detail, terms };
+    }
     const found = serviceAgreement({ setting: now.entries, inspected: [{ workspaceValue: now.entries }], repo, root: `/work/${repo}`, store: {}, key });
     const { title, detail } = agreementText(repo, found.terms, undefined, 'the workspace settings (.vscode/settings.json)');
-    return { repo, key: found.key, state: 'needed', title, detail: now.detail ?? detail, terms: found.terms };
+    return { commands: kind, repo, key: found.key, state: 'needed', title, detail: now.detail ?? detail, terms: found.terms };
   };
-  const waiting = () => Object.keys(now.entries).filter(repo => !kept.some(([done]) => done === repo));
+  const all = () => [...Object.keys(now.entries).map(repo => ['services', repo]), ...Object.entries(now.lists).flatMap(([kind, repos]) => Object.keys(repos).map(repo => [kind, repo]))];
+  const done = (kind, repo) => kept.some(([was, at]) => was === kind && at === repo);
   return {
     now, kept, written,
-    async list() { return Object.keys(now.entries).map(repo => ({ repo, key: repo, state: kept.some(([done]) => done === repo) ? 'agreed' : 'needed' })); },
-    async pending() { return waiting().map(item); },
-    async agree(repo, shown, via) {
-      if (JSON.stringify(item(repo).terms) !== JSON.stringify(shown)) return false;
-      kept.push([repo, via]);
+    async list() {
+      return all().map(([kind, repo]) => ({ commands: kind, repo, from: fromOf(kind, repo), ...(kind === 'services' ? { key: repo } : {}), state: done(kind, repo) ? 'agreed' : 'needed' }));
+    },
+    async pending() { return all().filter(([kind, repo]) => !done(kind, repo)).map(([kind, repo]) => item(kind, repo)); },
+    async agree(kind, repo, shown, via) {
+      if (JSON.stringify(item(kind, repo).terms) !== JSON.stringify(shown)) return false;
+      kept.push([kind, repo, via]);
       return true;
     },
-    // Every key of a written value is a repository here, in /work/<key>, unless now.folders says otherwise.
-    async folders(value) { return now.folders ?? Object.keys(value).map(repo => ({ repo, key: repo, folder: `/work/${repo}` })); },
-    async agreeWritten(value, folders, via) { written.push([value, via]); return folders.map(item => item.repo); },
-    async withdrawal() { return { agreed: kept.map(([repo]) => repo), title: 'Withdraw the agreement to the service commands of this workspace?', detail: 'Running now: nothing.' }; },
-    async withdraw() { const repos = kept.map(([repo]) => repo); kept.length = 0; return repos; }
+    // Every key of a written value is a repository here, in /work/<key>, and a list is for "." alone, unless now.folders says otherwise.
+    async folders(_setting, value) { return now.folders ?? (Array.isArray(value) ? ['.'] : Object.keys(value)).map(repo => ({ repo, key: repo, folder: `/work/${repo}` })); },
+    async agreeWritten(setting, value, folders, via) { written.push([setting, value, via]); return folders.map(item => item.repo); },
+    async withdrawal() { return { agreed: kept.map(([commands, repo]) => ({ commands, repo })), title: 'Withdraw the agreement to the commands of this workspace?', detail: 'Running now: nothing.' }; },
+    async withdraw() { const items = kept.map(([commands, repo]) => ({ commands, repo })); kept.length = 0; return items; }
   };
 }
 
@@ -1700,7 +1711,8 @@ test('xdev_squad_agree_commands records nothing by itself; in the client it show
   };
   const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
   assert.deepEqual(await call('squad_service_commands'), { services: [{ repo: 'api', key: 'api', state: 'needed' }, { repo: 'web', key: 'web', state: 'needed' }] });
-  await assert.rejects(call('squad_agree_commands'), /Several repositories wait; name one with repo: api, web/);
+  await assert.rejects(call('squad_agree_commands'), /Several wait; name one with repo and commands: api \(services\), web \(services\)\./);
+  await assert.rejects(call('squad_agree_commands', { repo: 'api', commands: 'checks' }), /The check commands of api do not wait for an agreement\. These do: api \(services\), web \(services\)\./);
 
   const asked = await call('squad_agree_commands', { repo: 'api' });
   assert.equal(asked.needsConfirmation, true);
@@ -1726,8 +1738,8 @@ test('xdev_squad_agree_commands records nothing by itself; in the client it show
 
   // As it was shown: recorded by xdev_confirm.
   const shown = await call('squad_agree_commands', { repo: 'api' });
-  assert.deepEqual(await call('confirm', { confirmId: shown.confirmId, approve: true }), { done: true, repo: 'api', agreed: true });
-  assert.deepEqual(stand.kept, [['api', 'mcp']]);
+  assert.deepEqual(await call('confirm', { confirmId: shown.confirmId, approve: true }), { done: true, repo: 'api', commands: 'services', agreed: true });
+  assert.deepEqual(stand.kept, [['services', 'api', 'mcp']]);
   assert.doesNotMatch(JSON.stringify([asked, shown, audited]), /hunter2/);
 
   // A question the client cannot show whole cannot be agreed to there.
@@ -1738,21 +1750,21 @@ test('xdev_squad_agree_commands records nothing by itself; in the client it show
   // In VS Code: the dialog is the question, and no is nothing.
   mode = 'vscode';
   assert.deepEqual(await call('squad_agree_commands', {}), { done: false, reason: 'The user declined in VS Code. Do not retry unless the user asks again.' });
-  assert.deepEqual(stand.kept, [['api', 'mcp']]);
+  assert.deepEqual(stand.kept, [['services', 'api', 'mcp']]);
   assert.deepEqual([dialogs.at(-1).label, dialogs.at(-1).title], ['Agree', 'Let xDev AI run the service commands of “web”?']);
   yes = true;
-  assert.deepEqual(await call('squad_agree_commands', { repo: 'web' }), { done: true, repo: 'web', agreed: true });
-  assert.deepEqual(stand.kept, [['api', 'mcp'], ['web', 'mcp']]);
-  assert.deepEqual(await call('squad_agree_commands', {}), { done: false, note: 'No service command of this workspace waits for an agreement: each is agreed to on this computer or comes from the user’s own settings.' });
+  assert.deepEqual(await call('squad_agree_commands', { repo: 'web' }), { done: true, repo: 'web', commands: 'services', agreed: true });
+  assert.deepEqual(stand.kept, [['services', 'api', 'mcp'], ['services', 'web', 'mcp']]);
+  assert.deepEqual(await call('squad_agree_commands', {}), { done: false, note: 'No command of this workspace waits for an agreement: each is agreed to on this computer or comes from the user’s own settings.' });
 
   // Withdrawing asks too.
   yes = false;
   assert.equal((await call('squad_withdraw_commands')).done, false);
   assert.equal(stand.kept.length, 2);
   yes = true;
-  assert.deepEqual(await call('squad_withdraw_commands'), { done: true, withdrawn: ['api', 'web'] });
+  assert.deepEqual(await call('squad_withdraw_commands'), { done: true, withdrawn: [{ commands: 'services', repo: 'api' }, { commands: 'services', repo: 'web' }] });
   assert.ok(audited.some(entry => entry.action === 'squad_withdraw_commands'));
-  assert.ok(audited.filter(entry => entry.action === 'squad_agree_commands').every(entry => Object.keys(entry.details ?? {}).every(name => name === 'repo')), 'the log names the repository, no command and no value');
+  assert.ok(audited.filter(entry => entry.action === 'squad_agree_commands').every(entry => Object.keys(entry.details ?? {}).every(name => name === 'repo' || name === 'commands')), 'the log names the repository and the kind, no command and no value');
 });
 
 test('xdev_settings_set of the services, confirmed, is also the agreement, said before the JSON; declined or cut, it agrees to nothing', { timeout: 20_000 }, async t => {
@@ -1784,7 +1796,7 @@ test('xdev_settings_set of the services, confirmed, is also the agreement, said 
   const asked = await call('settings_set', { key: 'xdevAi.squad.services', value });
   assert.deepEqual(stand.written, [], 'asking agrees to nothing');
   assert.deepEqual(await call('confirm', { confirmId: asked.confirmId, approve: true }), { done: true, agreedTo: ['api'] });
-  assert.deepEqual(stand.written, [[value, 'mcp']]);
+  assert.deepEqual(stand.written, [['xdevAi.squad.services', value, 'mcp']]);
 
   // A start of 300 characters is cut in the block: the setting may change, and nothing is agreed.
   const cut = { api: { start: `make ${'x'.repeat(295)}` } };
@@ -1814,6 +1826,64 @@ test('xdev_settings_set of the services, confirmed, is also the agreement, said 
   assert.equal(stand.written.length, 2);
 });
 
+test('the worktree set-up and check commands get the same agreement through MCP: listed by kind, agreed one at a time, and by xdev_settings_set', { timeout: 20_000 }, async t => {
+  const xdevMcpTools = loadTools(t, { window: { showWarningMessage: async () => { throw new Error('No VS Code dialog is expected.'); } } });
+  const { chat, accounts, profiles } = await squadWith();
+  const stand = agreementOf({ api: { start: 'make db' } }, { setup: { api: ['cd api && uv sync'] }, checks: { '.': ['npm test', 'npm run lint'] } });
+  chat.commandAgreement = stand;
+  let mode = 'client';
+  const dialogs = [];
+  const host = {
+    level: () => 'manage', squadLevel: () => 'run', confirmIn: () => mode,
+    confirm: async (title, detail, label) => { dialogs.push({ title, detail, label }); return true; },
+    notify: () => new Promise(() => undefined),
+    setting: () => ({ from: undefined, apply: async () => undefined }),
+    audit: () => {}
+  };
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
+  assert.deepEqual(await call('squad_workspace_commands'), {
+    commands: [
+      { commands: 'services', repo: 'api', from: 'xdevAi.squad.services["api"]', key: 'api', state: 'needed' },
+      { commands: 'setup', repo: 'api', from: 'xdevAi.squad.worktreeSetupCommands', state: 'needed' },
+      { commands: 'checks', repo: '.', from: 'xdevAi.sdlc.verifyCommands', state: 'needed' }
+    ]
+  });
+  // The old name answers for the services alone, as before.
+  assert.deepEqual(await call('squad_service_commands'), { services: [{ repo: 'api', key: 'api', state: 'needed' }] });
+  await assert.rejects(call('squad_agree_commands', { repo: 'api' }), /Several wait; name one with repo and commands: api \(services\), api \(setup\)\./);
+
+  const asked = await call('squad_agree_commands', { commands: 'checks' });
+  assert.equal(asked.title, 'Let xDev AI run the check commands of the workspace folder?');
+  assert.ok(asked.detail.includes('folder: /work/.\nrun:    npm test\n        npm run lint\n\n'), asked.detail);
+  assert.match(asked.detail, /^They come from xdevAi\.sdlc\.verifyCommands in the workspace settings/);
+  assert.deepEqual(stand.kept, [], 'asking records nothing');
+  assert.deepEqual(await call('confirm', { confirmId: asked.confirmId, approve: true }), { done: true, repo: '.', commands: 'checks', agreed: true });
+  assert.deepEqual(stand.kept, [['checks', '.', 'mcp']]);
+  // A list the client cannot show whole is agreed to in VS Code only.
+  stand.now.detail = 'x'.repeat(4_001);
+  await assert.rejects(call('squad_agree_commands', { repo: 'api', commands: 'setup' }), /The worktree set-up commands of “api” are too long to show whole in the AI client/);
+  stand.now.detail = undefined;
+
+  // xdev_settings_set of the verify commands: the yes is the agreement for the folders it showed, said before the JSON.
+  const sentence = "Your yes is also this computer's agreement to run them.";
+  const value = ['npm test', { cwd: 'api', command: 'pytest' }];
+  const written = await call('settings_set', { key: 'xdevAi.sdlc.verifyCommands', value });
+  assert.ok(written.detail.startsWith(`"npm test"\n"cd api && pytest"\n"." folder: /work/.\n\nxDev AI runs these commands on this computer. ${sentence}\n\nFrom:`), written.detail);
+  assert.deepEqual(await call('confirm', { confirmId: written.confirmId, approve: true }), { done: true, agreedTo: ['.'] });
+  assert.deepEqual(stand.written, [['xdevAi.sdlc.verifyCommands', value, 'mcp']]);
+  // A command of 300 characters is cut in the block: the setting may change, and nothing is agreed.
+  const cut = await call('settings_set', { key: 'xdevAi.squad.worktreeSetupCommands', value: { api: [`make ${'x'.repeat(295)}`] } });
+  assert.equal(cut.detail.includes(sentence), false);
+  assert.deepEqual(await call('confirm', { confirmId: cut.confirmId, approve: true }), { done: true });
+  assert.equal(stand.written.length, 1);
+  // In VS Code the button says it, for the repository lists too.
+  mode = 'vscode';
+  await call('settings_set', { key: 'xdevAi.sdlc.repositoryVerifyCommands', value: { api: ['pytest'] } });
+  await call('settings_set', { key: 'xdevAi.squad.worktreeSetupCommands', value: [`make ${'x'.repeat(295)}`] });
+  assert.deepEqual(dialogs.map(dialog => dialog.label), ['Change Setting and Agree', 'Change Setting']);
+  assert.deepEqual(stand.written.at(-1), ['xdevAi.sdlc.repositoryVerifyCommands', { api: ['pytest'] }, 'mcp']);
+});
+
 test('xdev_squad_verify returns the one failed check of commands that are not agreed to, and xdev_squad_remove_run is refused until leaveServices', { timeout: 20_000 }, async t => {
   const xdevMcpTools = loadTools(t, { window: { showWarningMessage: async () => { throw new Error('No VS Code dialog is expected.'); } } });
   const commands = [];
@@ -1833,8 +1903,25 @@ test('xdev_squad_verify returns the one failed check of commands that are not ag
   };
   const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, host));
 
+  // Check commands that are not agreed to: no command runs, the service's neither, and one check names the setting.
+  let checks = { commands: ['npm test'], agreement: { state: 'needed' }, from: 'xdevAi.sdlc.verifyCommands' };
+  chat.host.verifyList = async () => checks;
+  const checksSentence = 'The check commands of workspace are not agreed to on this computer, so none of them ran. Read them with “xDev AI: Review Workspace Commands”, then run the checks again.';
+  assert.deepEqual(await call('squad_verify', { runId: id }), {
+    finished: true, runId: id, passed: false,
+    checks: [{ repo: '.', command: 'xdevAi.sdlc.verifyCommands', exitCode: null, ok: false, seconds: 0, output: checksSentence }]
+  });
+  assert.deepEqual(commands, ['make db'], 'no check ran');
+  assert.ok(chat.snapshot().entries.some(entry => entry.run === id && entry.text === checksSentence), 'the chat says it');
+  // Agreed: what runs is the list of that read, not the one planned.
+  checks = { commands: ['npm run lint'], agreement: { state: 'agreed' }, from: 'xdevAi.sdlc.verifyCommands' };
+  assert.equal((await call('squad_verify', { runId: id })).passed, true);
+  assert.deepEqual(commands, ['make db', 'npm run lint']);
+  commands.length = 1;
+  delete chat.host.verifyList;
+
   state = 'needed';
-  const sentence = 'The service commands of workspace are not agreed to on this computer. Read them with “xDev AI: Review Service Commands”, then run the step again.';
+  const sentence = 'The service commands of workspace are not agreed to on this computer. Read them with “xDev AI: Review Workspace Commands”, then run the step again.';
   assert.deepEqual(await call('squad_verify', { runId: id }), {
     finished: true, runId: id, passed: false,
     checks: [{ repo: '.', command: 'xdevAi.squad.services["."]', exitCode: null, ok: false, seconds: 0, output: sentence }]

@@ -169,6 +169,21 @@ test('a plan whose service commands are not agreed to is refused and stays; the 
   assert.equal(made.chat.snapshot().runs.length, 1);
 });
 
+test('a plan whose worktree set-up commands are not agreed to is refused; check commands that are not agreed to are a warning and the plan is approved', async t => {
+  let facts = { setupAgreement: 'needed' };
+  const made = await setup({ facts: repos => ({ repos: Object.fromEntries(repos.map(repo => [repo, { verify: ['npm test'], allowed: ['npm test'], ...facts }])) }) });
+  const result = await mcpTool(t, made, 'xdev_squad_submit_plan')({ request: 'Add a health endpoint', summary: 'Two steps', tasks });
+  assert.deepEqual(result.preflight.map(finding => [finding.level, finding.code]), [['stop', 'setup-commands']]);
+  await assert.rejects(made.chat.approve(result.plan.id), /The worktree set-up commands of the workspace folder are not agreed to on this computer, so no step can start there/);
+  assert.equal(made.chat.snapshot().plan.id, result.plan.id, 'the plan stays pending');
+  assert.deepEqual(made.created, [], 'no worktree was made');
+  facts = { checksAgreement: 'needed' };
+  made.chat.forgetSetup();
+  assert.deepEqual((await made.chat.setupFor(result.plan.id, 1_000)).map(finding => [finding.level, finding.code]), [['warn', 'check-commands']]);
+  await (await made.chat.approve(result.plan.id)).finished;
+  assert.equal(made.chat.snapshot().runs.length, 1);
+});
+
 test('warnings and notes never block the approval', async () => {
   const { chat } = await setup({ facts: () => ({ repos: { '.': { verify: [], allowed: ['npm test'], service: 'xdevAi.squad.services["."] is not used: bad.' } } }) });
   const plan = await submit(chat);

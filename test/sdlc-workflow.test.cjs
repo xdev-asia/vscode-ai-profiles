@@ -242,6 +242,23 @@ test('the Verify stage holds its runs while its commands run there: no step star
   assert.equal(chat.run(runId).steps.at(-1).status, 'done');
 });
 
+test('the Verify stage runs no check command that is not agreed to: one failed check names the setting, for the stage and its run', { timeout: 20_000 }, async t => {
+  let state = 'needed';
+  const { chat, id, runId, checks } = await atVerify(t, { verifyList: async () => ({ commands: ['npm test'], agreement: { state }, from: 'xdevAi.sdlc.verifyCommands' }) });
+  const sentence = 'The check commands of workspace are not agreed to on this computer, so none of them ran. Read them with “xDev AI: Review Workspace Commands”, then run the checks again.';
+  await (await chat.draftStage(id, 4)).finished;
+  assert.deepEqual(checks, [], 'no check ran');
+  const failed = { repo: '.', command: 'xdevAi.sdlc.verifyCommands', ok: false, code: null, ms: 0, output: sentence };
+  assert.deepEqual(chat.snapshot().workflow.checks.map(check => ({ ...check })), [failed]);
+  assert.deepEqual(chat.run(runId).verify.checks.map(check => ({ ...check })), [failed]);
+  assert.ok(chat.snapshot().entries.some(entry => entry.run === runId && entry.text === sentence));
+  // Agreed: the list of that read runs, not the planned commands.
+  state = 'agreed';
+  await (await chat.draftStage(id, 4)).finished;
+  assert.deepEqual(checks.map(check => check.command), ['npm test']);
+  assert.deepEqual(chat.snapshot().workflow.checks.map(check => [check.command, check.ok]), [['npm test', true]]);
+});
+
 test('a Verify stage that is stopped lets go of its runs, and Stop of a run it holds stops it', { timeout: 20_000 }, async t => {
   const { chat, id, runId, checks, hold } = await atVerify(t);
   hold();

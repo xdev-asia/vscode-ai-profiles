@@ -662,7 +662,7 @@ exports.run = async () => {
     const outside = join(require('node:path').dirname(process.env.XDEV_E2E_WORKER_LOG), 'agreed-stopped-${runId}.txt').replace(/\\/g, '/');
     const entry = start => ({ '.': { start, ready: 'node api/service.cjs ready', stop: `node api/service.cjs stop ${outside}`, readySeconds: 20, env: { E2E_SERVICE_URL: 'stand-in://${runId}' } } });
     const title = 'Let xDev AI run the service commands of the workspace folder?';
-    const withdrawTitle = 'Withdraw the agreement to the service commands of this workspace?';
+    const withdrawTitle = 'Withdraw the agreement to the commands of this workspace?';
     let start = 'node api/service.cjs start';
     let agree = false;
     const asked = [];
@@ -717,7 +717,7 @@ exports.run = async () => {
       start = 'node api/service.cjs start again';
       await config().update('services', entry(start), vscode.ConfigurationTarget.Workspace);
       const second = (await within(call('xdev_squad_run_step', { runId: run.id, waitSeconds: 60 }), 70_000, 'The step after the change')).run;
-      if (second.steps[1].status !== 'failed' || !/The service commands of workspace are not agreed to on this computer\. Read them with “xDev AI: Review Service Commands”/.test(second.steps[1].summary ?? '')) {
+      if (second.steps[1].status !== 'failed' || !/The service commands of workspace are not agreed to on this computer\. Read them with “xDev AI: Review Workspace Commands”/.test(second.steps[1].summary ?? '')) {
         throw new Error(`the step after the change: ${JSON.stringify(second.steps[1])}`);
       }
       if (workerRuns('AGREED2.md').length) throw new Error('the worker ran although the commands changed');
@@ -733,6 +733,64 @@ exports.run = async () => {
       return `asked ${asked.join(', ')}; the worker got stand-in://${short}`;
     } finally {
       await config().update('services', undefined, vscode.ConfigurationTarget.Workspace);
+      await vscode.commands.executeCommand('xdevAi.squad.withdrawCommands');
+      vscode.window.showWarningMessage = showWarningMessage;
+      await session.close();
+    }
+  });
+
+  await commandsStep('check commands from the workspace settings run only after a person reads them and agrees: until then Run Checks gives one failed check that names the setting', async () => {
+    if (!monorepoRun) throw new Error('the run of an earlier step is missing');
+    // The workspace settings, not the user's: the list a repository can carry.
+    const title = 'Let xDev AI run the check commands of the workspace folder?';
+    const withdrawTitle = 'Withdraw the agreement to the commands of this workspace?';
+    const command = 'cd api && node check.cjs';
+    let agree = false;
+    const asked = [];
+    const other = [];
+    const { showWarningMessage } = vscode.window;
+    // Only the agreement's question for the workspace folder, with the command this step wrote, is answered. The same
+    // question for another repository of the window is closed; any other dialog fails the step.
+    vscode.window.showWarningMessage = async (message, options, ...buttons) => {
+      if (!options || typeof options !== 'object' || options.modal !== true) return undefined;
+      if (message === title && String(options.detail ?? '').includes(`run:    ${command}\n`)) {
+        asked.push(agree ? 'Agree' : 'closed');
+        return agree ? 'Agree' : undefined;
+      }
+      if (/^Let xDev AI run the check commands of “/.test(message)) return undefined;
+      if (message === withdrawTitle && buttons.includes('Withdraw')) return 'Withdraw';
+      other.push(`${message}\n${options.detail ?? ''}`);
+      return undefined;
+    };
+    const sdlc = () => vscode.workspace.getConfiguration('xdevAi.sdlc');
+    const { client: session, call } = await client();
+    try {
+      await sdlc().update('verifyCommands', [{ cwd: 'api', command: 'node check.cjs' }], vscode.ConfigurationTarget.Workspace);
+      const state = async () => (await call('xdev_squad_workspace_commands')).commands?.find(item => item.commands === 'checks' && item.repo === '.')?.state;
+      if (await state() !== 'needed') throw new Error(`the checks of the workspace settings are ${await state()}, not needed`);
+      const refused = await within(call('xdev_squad_verify', { runId: monorepoRun, waitSeconds: 60 }), 70_000, 'The checks before the agreement');
+      const [failed] = refused.checks ?? [];
+      if (!refused.finished || refused.passed !== false || refused.checks.length !== 1 || failed.command !== 'xdevAi.sdlc.verifyCommands' || failed.exitCode !== null
+        || !/^The check commands of workspace are not agreed to on this computer, so none of them ran\./.test(failed.output ?? '')) {
+        throw new Error(`the checks before the agreement: ${JSON.stringify(refused).slice(0, 500)}`);
+      }
+
+      // The dialog closed: nothing is recorded. Then Agree.
+      await vscode.commands.executeCommand('xdevAi.squad.reviewCommands');
+      if (asked.join() !== 'closed') throw new Error(`the question was asked ${JSON.stringify(asked)}; other dialogs: ${other.join(' | ')}`);
+      if (await state() !== 'needed') throw new Error(`closing the question recorded ${await state()}`);
+      agree = true;
+      await vscode.commands.executeCommand('xdevAi.squad.reviewCommands');
+      if (await state() !== 'agreed') throw new Error(`Agree recorded ${await state()}`);
+
+      const passed = await within(call('xdev_squad_verify', { runId: monorepoRun, waitSeconds: 60 }), 70_000, 'The checks after the agreement');
+      if (!passed.finished || passed.passed !== true || passed.checks.length !== 1 || passed.checks[0].command !== command || passed.checks[0].exitCode !== 0) {
+        throw new Error(`the checks after the agreement: ${JSON.stringify(passed).slice(0, 500)}`);
+      }
+      if (other.length) throw new Error(`a dialog that is not the agreement's was asked: ${other.join(' | ')}`);
+      return `asked ${asked.join(', ')}; ${passed.checks[0].command} → ${passed.checks[0].exitCode}`;
+    } finally {
+      await sdlc().update('verifyCommands', undefined, vscode.ConfigurationTarget.Workspace);
       await vscode.commands.executeCommand('xdevAi.squad.withdrawCommands');
       vscode.window.showWarningMessage = showWarningMessage;
       await session.close();

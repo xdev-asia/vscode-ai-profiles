@@ -1732,7 +1732,7 @@ const agreedTo = now => async () => {
   now.reads = (now.reads ?? 0) + 1;
   return { trusted: true, setting: now.setting ?? database, agreement: () => now.state === 'changed' ? { state: 'changed', changed: ['start'] } : { state: now.state } };
 };
-const notAgreed = 'The service commands of workspace are not agreed to on this computer. Read them with “xDev AI: Review Service Commands”, then run the step again.';
+const notAgreed = 'The service commands of workspace are not agreed to on this computer. Read them with “xDev AI: Review Workspace Commands”, then run the step again.';
 
 test('an entry that is not agreed to runs no command: the step fails before its worker with the sentence, and no variable reaches a worker', async t => {
   const now = { state: 'needed' };
@@ -1782,6 +1782,64 @@ test('a service recorded as running whose entry changed gets no ready check at t
   assert.equal(stops(calls), 1);
   assert.equal(calls.at(-1).env, undefined, 'its variables only while the entry is as agreed');
   assert.ok(entries().some(text => text.startsWith('Stopped the service of workspace. It ran without the service\'s variables')), entries().join('\n'));
+});
+
+// The worktree set-up and check commands (command-agreement-lists.ts): the host gives each repository's list with its
+// state, from one read. `now.state` is that state; `now.reads` counts the reads.
+const listed = (now, commands, from) => async () => {
+  now.reads = (now.reads ?? 0) + 1;
+  return { commands, from, agreement: now.state === 'changed' ? { state: 'changed', changed: ['commands'] } : { state: now.state } };
+};
+const setupNotAgreed = 'The worktree set-up commands of workspace are not agreed to on this computer. Read them with “xDev AI: Review Workspace Commands”, then run the step again.';
+const checksNotAgreed = 'The check commands of workspace are not agreed to on this computer, so none of them ran. Read them with “xDev AI: Review Workspace Commands”, then run the checks again.';
+
+test('worktree set-up commands that are not agreed to run nothing: the step fails before the service and the worker; agreed, they run once', async t => {
+  const now = { state: 'needed' };
+  const { chat, runs, calls, runId, run } = await serviceRun(t, { setting: database, hostExtra: { setupList: listed(now, ['cd api && uv sync'], 'xdevAi.squad.worktreeSetupCommands') } });
+  const short = runId.slice(0, 8).toLowerCase();
+  const before = runs.length;
+  await (await chat.runStep(runId)).finished;
+  assert.deepEqual(calls, [], 'no set-up command, and no command of the service');
+  assert.equal(runs.length, before, 'no worker started');
+  assert.equal(run().steps[0].status, 'failed');
+  assert.ok(run().steps[0].summary.includes(setupNotAgreed), run().steps[0].summary);
+  assert.equal(now.reads, 1, 'the list is read once for the step');
+  now.state = 'changed';
+  await (await chat.runStep(runId)).finished;
+  assert.deepEqual(calls, []);
+  assert.equal(run().steps[0].status, 'failed');
+  // Agreed, or the person's own: the set-up runs before the service, once for the worktree.
+  now.state = 'agreed';
+  await (await chat.runStep(runId)).finished;
+  assert.deepEqual(calls.map(call => call.command).slice(0, 2), ['cd api && uv sync', `docker compose up -d db-${short}`]);
+  assert.equal(runs.length, before + 1);
+  now.state = 'needed';
+  await (await chat.runStep(runId)).finished;
+  assert.equal(calls.filter(call => call.command === 'cd api && uv sync').length, 1, 'a worktree set up is not set up again, and nothing is read for it');
+  assert.equal(run().steps[1].status, 'done');
+});
+
+test('check commands that are not agreed to run nothing, not even the service, and give one failed check named after the setting; agreed, the list of that read runs', async t => {
+  const now = { state: 'needed' };
+  const { chat, calls, runId, run, entries } = await serviceRun(t, {
+    setting: database, steps: 1, hostExtra: { verifyList: listed(now, ['npm test', 'npm run lint'], 'xdevAi.sdlc.repositoryVerifyCommands["."]') }
+  });
+  const short = runId.slice(0, 8).toLowerCase();
+  await (await chat.runStep(runId)).finished;
+  const before = calls.length;
+  const reads = now.reads ?? 0;
+  const checks = await chat.verifyRun(runId);
+  assert.deepEqual(calls.slice(before), [], 'neither the service nor a check');
+  assert.deepEqual(checks.map(check => ({ ...check })), [{ repo: '.', command: 'xdevAi.sdlc.repositoryVerifyCommands["."]', ok: false, code: null, ms: 0, output: checksNotAgreed }]);
+  assert.equal(now.reads, reads + 1, 'one read for the checks of the repository');
+  const { runCheckState } = require('../dist/run-check.js');
+  assert.notEqual(runCheckState(run()).state, 'passed');
+  assert.ok(entries().includes(checksNotAgreed), entries().join('\n'));
+  // Agreed: the service starts for the checks, and the commands of that read run, not the planned `npm test` alone.
+  now.state = 'agreed';
+  const passed = await chat.verifyRun(runId);
+  assert.deepEqual(calls.slice(before).map(call => call.command), [`docker compose up -d db-${short}`, `pg_isready -h db-${short}`, 'npm test', 'npm run lint', `docker compose rm -sf db-${short}`]);
+  assert.deepEqual(passed.map(check => [check.command, check.ok]), [['npm test', true], ['npm run lint', true]]);
 });
 
 test('the checks of a repository whose entry is not agreed to run no command and give one failed check named after the entry', async t => {
@@ -1848,7 +1906,7 @@ test('a service started before stops were kept, whose entry is not agreed to: Fi
   assert.match(run().services[0].problem, /^The service of workspace was left running: it was started before xDev AI kept the stop command/);
   assert.ok(entries().some(text => text === run().services[0].problem));
   assert.deepEqual(await chat.servicesThatCannotStop(runId), ['.']);
-  const refused = /: The service of workspace is still running and its commands are not agreed to on this computer, so xDev AI cannot stop it\. Agree with “xDev AI: Review Service Commands” and remove the run again, or choose “Remove and leave the service running”\.$/;
+  const refused = /: The service of workspace is still running and its commands are not agreed to on this computer, so xDev AI cannot stop it\. Agree with “xDev AI: Review Workspace Commands” and remove the run again, or choose “Remove and leave the service running”\.$/;
   await assert.rejects(chat.removeRun(runId), refused);
   assert.ok(run(), 'the run stays');
   // Clean up at the person's request is refused too; the automatic clean-up leaves the run in place.

@@ -247,7 +247,7 @@ test('approving never makes room with a run whose service cannot be stopped: it 
   await chat.storage.update('squadChat.v1', { entries: [], runs });
   const current = await plan(chat);
   await assert.rejects(chat.approve(current.id),
-    /Squad keeps 10 runs per project, and the run that would make room, “Request oldest”, cannot be removed: the service of workspace is still running and its commands are not agreed to on this computer, so xDev AI cannot stop it\. Agree with “xDev AI: Review Service Commands”, or remove that run with “Remove and leave the service running”\. The plan stays pending\.$/);
+    /Squad keeps 10 runs per project, and the run that would make room, “Request oldest”, cannot be removed: the service of workspace is still running and its commands are not agreed to on this computer, so xDev AI cannot stop it\. Agree with “xDev AI: Review Workspace Commands”, or remove that run with “Remove and leave the service running”\. The plan stays pending\.$/);
   assert.deepEqual([removed, calls], [[], []]);
   assert.equal(chat.snapshot().plan.id, current.id);
 

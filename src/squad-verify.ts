@@ -10,11 +10,17 @@ export function repositoryLists(configured: unknown): Record<string, unknown[]> 
     Array.isArray(commands) && repo.trim() ? [[repo.trim().replace(/\\/g, '/').replace(/\/+$/, '') || '.', commands]] : []));
 }
 
-/** The list of a repository, by its path in the workspace or by its folder name; '.' (the default) is the first folder. */
-export function listFor(lists: Record<string, unknown[]>, repo: string | undefined): unknown[] | undefined {
+/** The key of a repository's list: its path in the workspace, else its folder name; '.' (the default) is the first folder. */
+export function listKey(lists: Record<string, unknown[]>, repo: string | undefined): string | undefined {
   const name = (repo || '.').replace(/\\/g, '/');
   const last = name.split('/').at(-1)!;
-  return Object.hasOwn(lists, name) ? lists[name] : Object.hasOwn(lists, last) ? lists[last] : undefined;
+  return Object.hasOwn(lists, name) ? name : Object.hasOwn(lists, last) ? last : undefined;
+}
+
+/** The list of a repository, by its path in the workspace or by its folder name; '.' (the default) is the first folder. */
+export function listFor(lists: Record<string, unknown[]>, repo: string | undefined): unknown[] | undefined {
+  const key = listKey(lists, repo);
+  return key === undefined ? undefined : lists[key];
 }
 
 /** True when the repository is in a workspace folder after the first one, by the labels of those folders. */
