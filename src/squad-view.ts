@@ -1404,12 +1404,16 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
   /** @internal */
   async terminalStep(id: unknown, brief: unknown): Promise<{ knowledge: TerminalKnowledge }> {
     const executable = await this.claudeExecutable();
-    const step = await this.teamChat.startTerminalStep(id, brief);
+    const script = process.platform === 'win32' && /\.cmd$/i.test(executable);
     // The system text is read from a private file, removed when the terminal closes.
     const folder = mkdtempSync(join(tmpdir(), 'xdev-squad-terminal-'));
     try {
       const file = join(folder, 'system.md');
-      const { args, system } = terminalArguments(step, file, process.platform === 'win32' && /\.cmd$/i.test(executable));
+      // What a .cmd install cannot be given is refused before the step is marked as in a terminal: the task travels in
+      // the file, and startTerminalStep leaves out a knowledge repository whose path cmd.exe would read.
+      launch(executable, ['--append-system-prompt-file', file]);
+      const step = await this.teamChat.startTerminalStep(id, brief, script);
+      const { args, system } = terminalArguments(step, file, script);
       writeFileSync(file, system, { mode: 0o600 });
       const terminal = this.openClaudeTerminal(`${step.role} · ${step.name}`, step.profile, step.cwd, executable, args);
       const closed = vscode.window.onDidCloseTerminal(candidate => {
@@ -1417,11 +1421,11 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
         closed.dispose();
         rmSync(folder, { recursive: true, force: true });
       });
+      return { knowledge: step.knowledge };
     } catch (error) {
       rmSync(folder, { recursive: true, force: true });
       throw error;
     }
-    return { knowledge: step.knowledge };
   }
 
   /**

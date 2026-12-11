@@ -480,6 +480,9 @@ export function workerArguments(
   return args;
 }
 
+/** The characters `launch` refuses to hand a `.cmd` install, because cmd.exe would read them. */
+export const cmdRefuses = /[%&|<>^\r\n]/;
+
 /**
  * How to start the CLI. On Windows a `.cmd` install only runs through cmd.exe, which reads the whole command line
  * again: `&`, `|`, `<`, `>` and `^` start or redirect commands, `%NAME%` expands, and a line break ends the command.
@@ -490,7 +493,7 @@ export function launch(
   product: { name: string; setting: string } = { name: 'Claude Code', setting: 'xdevAi.claudeExecutable' }
 ): { command: string; args: string[] } {
   if (platform !== 'win32' || !/\.cmd$/i.test(executable)) return { command: executable, args: [...args] };
-  const unsafe = [executable, ...args].find(value => /[%&|<>^\r\n]/.test(value));
+  const unsafe = [executable, ...args].find(value => cmdRefuses.test(value));
   if (unsafe !== undefined) {
     throw new Error(`${product.name} is installed as a .cmd script, and Windows cannot pass this value to it safely: ${unsafe.slice(0, 80)}. `
       + `Set ${product.setting} to the .exe instead.`);
@@ -506,14 +509,16 @@ export function launch(
  * fixed sentence starts the session. Returns the arguments and the text to write to `systemFile`.
  *
  * `readDirs` are folders the session may read and not change, with the rules a headless worker gets (`readOnlyRules`).
- * The person can have any role edit, so the rules leave `cwd` open. These options take several values each, so they
- * come before the option that ends with the task.
+ * The person can have any role edit, so the rules leave `cwd` open. A folder no rule can close (`cannotClose`) is
+ * left out: the session does not get it. These options take several values each, so they come before the option
+ * that ends with the task.
  */
 export function terminalArguments(
   step: { system: string; prompt: string; cwd?: string; readDirs?: readonly string[] }, systemFile: string, script: boolean
 ): { args: string[]; system: string } {
-  const rules = readOnlyRules(step.readDirs ?? [], step.cwd);
-  const read = [...(step.readDirs ?? []).flatMap(dir => ['--add-dir', dir]), ...(rules.length ? ['--disallowedTools', rules.join(',')] : [])];
+  const dirs = [...new Set(step.readDirs ?? [])].filter(dir => !cannotClose(dir, step.cwd));
+  const rules = readOnlyRules(dirs, step.cwd);
+  const read = [...dirs.flatMap(dir => ['--add-dir', dir]), ...(rules.length ? ['--disallowedTools', rules.join(',')] : [])];
   return script
     ? { args: [...read, '--append-system-prompt-file', systemFile, 'Start the task described in your instructions.'], system: `${step.system}\n\nYour task:\n${step.prompt}` }
     : { args: [...read, '--append-system-prompt-file', systemFile, step.prompt], system: step.system };

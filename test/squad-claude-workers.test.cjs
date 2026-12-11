@@ -572,6 +572,7 @@ test('with a knowledge repository, Lead and each worker may read it and are told
 });
 
 const changedNotice = folder => `The knowledge repository changed while this step ran. Workers must not change it: check ${basename(folder)} with git status.`;
+const uncheckedNotice = folder => `The knowledge repository could not be checked after this step: it may have been changed or removed. Check ${basename(folder)} with git status.`;
 
 /** A knowledge folder, and a host that says what the folder looks like: `look()` is asked before and after each worker. */
 async function knowledgeSetup(t, respond, look, prefix = 'xdev-knowledge-folder-', extraHost = () => ({})) {
@@ -781,15 +782,36 @@ test('a step continued in a terminal may read the knowledge repository, and Mark
   [run] = chat.snapshot().runs;
   assert.equal(run.steps[1].summary, 'Done in the terminal.');
 
-  // Git could not describe the folder when the terminal started: there is nothing to compare, and nothing is said.
+  // Git could not describe the folder when the terminal started: a change to it could not be seen, so it is not given.
+  const unchecked = 'The knowledge repository was not given to this worker: it could not be checked before the step, so a change to it during the step could not be seen.';
   seen = undefined;
-  await chat.startTerminalStep(runId);
+  const blind = await chat.startTerminalStep(runId);
+  assert.deepEqual(blind.knowledge, { given: false, reason: unchecked });
+  assert.deepEqual(blind.readDirs, []);
+  assert.ok(!blind.system.includes('Team knowledge'), 'the session is told nothing about it');
   assert.equal(chat.snapshot().runs[0].steps[2].knowledge, undefined);
+  assert.equal(chat.snapshot().entries.filter(entry => entry.author === 'Squad' && entry.text === unchecked).length, 1, 'the person reads why');
   seen = 'third';
   await chat.completeStep(runId);
   [run] = chat.snapshot().runs;
-  assert.equal(run.steps[2].summary, 'Done in the terminal.');
-  assert.ok(!chat.snapshot().entries.some(entry => entry.author === 'Squad' && /not given/.test(entry.text)));
+  assert.equal(run.steps[2].summary, 'Done in the terminal.', 'a folder the terminal did not get is not compared');
+
+  // Git cannot describe the folder at Mark step done: it was removed, or is no repository any more. The step says so.
+  let now = 'before';
+  const gone = await knowledgeSetup(t, answers, () => now);
+  const other = gone.open();
+  await other.send('Do it');
+  await settle(other);
+  await (await other.approve(other.snapshot().plan.id)).finished;
+  const otherRun = other.snapshot().runs[0].id;
+  await other.startTerminalStep(otherRun);
+  assert.deepEqual(other.snapshot().runs[0].steps[0].knowledge, { root: gone.kb, look: 'before' });
+  now = undefined;
+  await other.completeStep(otherRun, 'Fixed by hand');
+  [run] = other.snapshot().runs;
+  assert.equal(run.steps[0].status, 'done', 'the step is not failed');
+  assert.equal(run.steps[0].summary, `Fixed by hand\n${uncheckedNotice(gone.kb)}`);
+  assert.ok(other.snapshot().entries.some(entry => entry.author === 'Implement' && entry.text === `Fixed by hand\n${uncheckedNotice(gone.kb)}`), 'the reply in the chat says it too');
 });
 
 test('a step continued in a terminal does not get a knowledge repository no rule can close, and the person reads why once', async t => {
@@ -837,6 +859,24 @@ test('a step continued in a terminal does not get a knowledge repository no rule
   await chat.completeStep(runId);
   assert.equal(chat.snapshot().runs[0].steps[1].summary, 'Done in the terminal.');
   assert.equal(chat.snapshot().entries.filter(entry => entry.text === withheld.holds).length, 1);
+
+  // Claude Code is a .cmd install, which cmd.exe starts: a path with & cannot reach it, so the terminal goes without
+  // the folder and still opens. Without cmd.exe the same folder is given.
+  const amp = await knowledgeSetup(t, answers, () => 'same', 'xdev-knowledge R&D ');
+  chat = amp.open();
+  await chat.send('Do it');
+  await settle(chat);
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  const ampRun = chat.snapshot().runs[0].id;
+  amp.asked.length = 0;
+  step = await chat.startTerminalStep(ampRun, undefined, true);
+  assert.deepEqual(step.knowledge, { given: false, reason: withheld.path });
+  plain(step);
+  assert.deepEqual(amp.asked, [], 'a folder the terminal does not get is not looked at');
+  await chat.completeStep(ampRun);
+  step = await chat.startTerminalStep(ampRun);
+  assert.deepEqual(step.knowledge, { given: true, folder: amp.kb });
+  assert.equal(chat.snapshot().entries.filter(entry => entry.text === withheld.path).length, 1);
 
   // No knowledge repository: the terminal opens as before, and the reason says none is in use.
   const none = await setup(t, answers);
