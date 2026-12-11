@@ -9,9 +9,10 @@ import { SquadCustomizations, type Skill } from './squad-customizations';
 import { taskSkillRule, taskSkills } from './default-skills';
 import type { SquadArtifacts } from './squad-artifacts';
 import type { DeployProgress } from './deploy-link';
-import { shownCheck, type RunCheck } from './run-check';
+import { repoName, shownCheck, type RunCheck } from './run-check';
 import { SquadMemory } from './squad-memory';
 import type { ServiceRead } from './squad-services';
+import { cannotStopText, mayRun, type AgreementState, type SquadCommandAgreement } from './command-agreement';
 import type { PreflightFinding } from './squad-preflight';
 import type { TranscriptItem } from './squad-transcript';
 import { namedFirst } from './squad-codegraph';
@@ -27,7 +28,8 @@ import {
   poolModes, responseLimit, runName, runTitle, settledAt, shorten, sinceLead, squadMetrics, staleMs, stepLogLimit, storageKey, tokensUsed, workerCli, workerProviders,
   workerRoles, type ActiveRun, type Agent, type AgentKind, type CliAgent, type GateOrigin, type GateVerdict, type InFlight, type Job, type LeadSession, type LegacyRun,
   type Plan, type RunRecord, type RunService, type RunSession, type RunStep, type RunTree, type SquadChatEntry, type SquadDelivery, type SquadNotion, type SquadObserve,
-  type SquadOptions, type SquadSpecKit, type SquadTeamRequests, type StartedRun, type StepActivity, type StepStatus, type Thread, type WorkerHost
+  type SquadOptions, type SquadSpecKit, type SquadTeamRequests, type StartedRun, type StepActivity, type StepStatus, type Thread, type WorkerHost,
+  type ServicesConfig
 } from './squad-types';
 import { dataNote, knowledgeChanged, knowledgeWithheld, readOnlyGitNote, roleInstructions, textOnly, workerText } from './squad-prompts';
 import {
@@ -36,11 +38,11 @@ import {
 } from './squad-workflow';
 import {
   approve, assignPool, checkJobs, checkSetup, discard, holderState, parsePlan, poolCandidates, poolProfiles, recordPlan, requirePlan, setupFor, setupOf, startSetup,
-  submitPlan, untilStopped, watchSetup
+  submitPlan, untilStopped, watchSetup, forgetSetup
 } from './squad-plan';
 import {
   activeRun, afterStep, briefFrom, closeRun, commitMessage, completeStep, currentStep, executeStep, finish, gateStep, noteProblem, requireNotChecking, requireNotInTerminal,
-  runStep, saveService, serviceEnv, serviceFor, serviceForChecks, setupTree, skipStep, startService, startTerminalStep, stepActivity, stepContext, stopServices, successor,
+  runStep, saveService, serviceFor, serviceForChecks, setupTree, skipStep, startService, startTerminalStep, stepActivity, stepContext, stopServices, successor,
   transcript, treeFor, updateRun, verifyRun, workerCommands
 } from './squad-run';
 import {
@@ -54,7 +56,7 @@ export {
   type PoolMode, type LimitAction, type SquadOptions, type StepGate, type RunStep, type RunTree, type CombinedRun, type RunRecord, type GateOrigin, type RunService,
   type RunMetric, type SquadMetrics, type LiveActivity, type StepActivityItem, type StepActivity, type WorkerHost, type DeliveryPlan, type SquadLeftover, type SquadStorage,
   type SquadDelivery, type SquadWebDelivery, type SquadMcpServers, type SkillSyncResult, type SquadObserve, type SquadNotion, type SquadSpecKit, type SpecKitSetup,
-  type SquadTeamRequests, type TerminalKnowledge
+  type SquadTeamRequests, type TerminalKnowledge, type ServicesConfig
 } from './squad-types';
 export { dataNote } from './squad-prompts';
 
@@ -98,6 +100,8 @@ export class SquadChat {
   /** The team's knowledge repository of this window: what is chosen, and whether its clone is behind. It reads no document. */
   knowledge?: { status(): Promise<Record<string, unknown>> };
   specKit?: SquadSpecKit;
+  /** The agreement to the service commands of this workspace (command-agreement-command.ts); absent where none is kept. */
+  commandAgreement?: SquadCommandAgreement;
 
   constructor(
     private readonly storage: Memento,
@@ -398,14 +402,45 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     });
   }
 
-  async removeRun(id: unknown): Promise<void> {
+  /**
+   * The repositories of a run whose service runs with no stop that may run: it was started before the stop was kept,
+   * and its entry is not agreed to on this computer. An untrusted workspace leaves every service running, as before.
+   */
+  async servicesThatCannotStop(id: unknown, given?: ServicesConfig): Promise<string[]> {
+    const record = this.run(id);
+    const open = (record?.services ?? []).filter(item => item.started && !item.stopped && item.stop === undefined);
+    if (!record || !open.length || !this.host?.services) return [];
+    const config = given ?? await this.host.services();
+    if (!config.trusted) return [];
+    const left: string[] = [];
+    for (const item of open) {
+      const read = await this.serviceFor(record.id, item.repo, config);
+      if (read.service && !mayRun(read.agreement)) left.push(item.repo);
+    }
+    return left;
+  }
+
+  /**
+   * Removes a run with its worktrees. A service of it that nothing may stop (servicesThatCannotStop) refuses the
+   * removal, unless the person chose to leave it running: that choice goes to the chat and the audit log.
+   */
+  async removeRun(id: unknown, options: { leaveServices?: boolean } = {}): Promise<void> {
     this.requireRunIdle(id);
     this.requireNotChecking(String(id), 'Remove the run');
     const record = this.run(id);
     if (!record) throw new Error('This run is no longer available.');
+    // One read: which services cannot be stopped, and the stop of the others.
+    const config = record.trees?.length && record.services?.some(item => item.started && !item.stopped) ? await this.host?.services?.() : undefined;
+    const left = config ? await this.servicesThatCannotStop(record.id, config) : [];
+    if (left.length && options.leaveServices !== true) throw new Error(cannotStopText(left.map(repoName)));
     if (record.trees?.length) {
       if (!this.host) throw new Error('Claude Code workers are not available here.');
-      await this.stopServices(record.id);
+      if (!left.length) await this.stopServices(record.id, undefined, undefined, config);
+      else {
+        // The others get their stop; the ones left running are said once, below.
+        const others = (record.services ?? []).filter(item => item.started && !item.stopped && !left.includes(item.repo)).map(item => item.repo);
+        for (const repo of new Set(others)) await this.stopServices(record.id, undefined, repo, config);
+      }
       for (const tree of record.trees) await this.host.worktrees.remove(tree);
       await this.host.forgetSessions?.(record.trees.map(tree => tree.path), record.sessions).catch(() => undefined);
     }
@@ -413,7 +448,11 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     await this.write(state => {
       state.runs = (state.runs ?? []).filter(candidate => candidate.id !== id);
       state.entries.push({ author: 'Squad', text: branch ? `Removed the worktree${(record.trees?.length ?? 0) > 1 ? 's' : ''} and branch ${branch}.` : 'Removed the run.' });
+      if (left.length) {
+        state.entries.push({ author: 'Squad', text: `As you chose, the service of ${left.map(repoName).join(', ')} was left running: its commands are not agreed to on this computer, so xDev AI could not stop it. Stop it yourself; no run keeps it any more.` });
+      }
     });
+    if (left.length) this.host?.audit?.('services_left_running', true, { runId: record.id, repos: left });
   }
 
   /** Removes a run whose work is merged or pushed, with its worktrees, local branches, and worker transcripts. @internal */
@@ -421,7 +460,18 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     // The caller may hold an old copy; the run may have been reopened or started meanwhile.
     const record = this.run(stale.id);
     if (!record || !disposableRun(record) || this.busyRun(record.id) || this.verifying.has(record.id)) return;
-    await this.stopServices(record.id).catch(() => undefined);
+    // A service that nothing may stop keeps its run in place: clean-up never chooses to leave it running. Nor does a
+    // setting that cannot be read.
+    let config: ServicesConfig | undefined;
+    if (record.services?.some(item => item.started && !item.stopped)) {
+      try {
+        config = await this.host?.services?.();
+      } catch {
+        return;
+      }
+      if (config && (await this.servicesThatCannotStop(record.id, config)).length) return;
+    }
+    await this.stopServices(record.id, undefined, undefined, config).catch(() => undefined);
     for (const tree of record.trees ?? []) await this.host?.worktrees.remove(tree).catch(() => undefined);
     if (record.trees?.length) await this.host?.forgetSessions?.(record.trees.map(tree => tree.path), record.sessions).catch(() => undefined);
     await this.write(state => {
@@ -439,6 +489,8 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     const record = this.run(id);
     if (!record) return;
     if (!disposableRun(record)) throw new Error('This run has work that is not merged or pushed. Use Remove on its card instead.');
+    const left = await this.servicesThatCannotStop(record.id);
+    if (left.length) throw new Error(cannotStopText(left.map(repoName)));
     await this.disposeRun(record, 'from Project storage');
   }
 
@@ -811,6 +863,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
   // Plans: squad-plan.ts.
   setupOf(planId: string, start?: boolean): PreflightFinding[] | 'running' | undefined { return setupOf(this, planId, start); }
   watchSetup(): void { return watchSetup(this); }
+  forgetSetup(): void { return forgetSetup(this); }
   /** @internal */ untilStopped<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> { return untilStopped(this, work, signal); }
   setupFor(planId: string, waitMs: number): Promise<PreflightFinding[] | 'running' | undefined> { return setupFor(this, planId, waitMs); }
   /** @internal */ startSetup(plan: Pick<Plan, 'id'>, jobs: readonly Job[]): Promise<PreflightFinding[]> { return startSetup(this, plan, jobs); }
@@ -842,11 +895,10 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
   /** @internal */ setupTree(id: string, tree: RunTree, run: ActiveRun): Promise<void> { return setupTree(this, id, tree, run); }
   /** @internal */ saveService(id: string, item: RunService, run?: ActiveRun, text?: string): Promise<void> { return saveService(this, id, item, run, text); }
   /** @internal */ noteProblem(id: string, repo: string, problem: string, run?: ActiveRun, text?: string): Promise<void> { return noteProblem(this, id, repo, problem, run, text); }
-  /** @internal */ serviceFor(id: string, repo: string): ServiceRead & { trusted: boolean } { return serviceFor(this, id, repo); }
-  /** @internal */ serviceEnv(id: string, repo: string): Record<string, string> { return serviceEnv(this, id, repo); }
-  /** @internal */ startService(id: string, tree: Pick<RunTree, 'target' | 'path'>, run?: ActiveRun, signal?: AbortSignal): Promise<void> { return startService(this, id, tree, run, signal); }
+  /** @internal */ serviceFor(id: string, repo: string, config?: ServicesConfig): Promise<ServiceRead & { trusted: boolean; key?: string; agreement?: AgreementState }> { return serviceFor(this, id, repo, config); }
+  /** @internal */ startService(id: string, tree: Pick<RunTree, 'target' | 'path'>, run?: ActiveRun, signal?: AbortSignal): Promise<Record<string, string>> { return startService(this, id, tree, run, signal); }
   /** @internal */ serviceForChecks(id: string, repo: string, cwd: string, signal: AbortSignal): Promise<{ env: Record<string, string>; failed?: VerifyCheck; release(): Promise<void> }> { return serviceForChecks(this, id, repo, cwd, signal); }
-  /** @internal */ stopServices(id: string, run?: ActiveRun, only?: string): Promise<void> { return stopServices(this, id, run, only); }
+  /** @internal */ stopServices(id: string, run?: ActiveRun, only?: string, given?: ServicesConfig): Promise<void> { return stopServices(this, id, run, only, given); }
   /** @internal */ updateRun(id: string, change: (record: RunRecord, state: Thread) => void, run?: ActiveRun): Promise<void> { return updateRun(this, id, change, run); }
   runStep(id: unknown, briefInput?: unknown, signal?: AbortSignal, answerInput?: unknown): Promise<StartedRun> { return runStep(this, id, briefInput, signal, answerInput); }
   /** @internal */ executeStep(id: string, index: number, brief: string, agent: Agent, run: ActiveRun): Promise<StepStatus> { return executeStep(this, id, index, brief, agent, run); }

@@ -13,6 +13,7 @@ import { terminalProfileId, type TerminalProfile, type TerminalProvider } from '
 import type { Issue, IssueRef } from './sdlc-issues';
 import type { SpecSource } from './spec-kit';
 import type { GateFrom, RunGate, VerifyCheck, Workflow } from './workflow';
+import type { AgreementState } from './command-agreement';
 
 export const storageKey = 'squadChat.v1';
 /** What the checks of a run end with when Stop ended them. */
@@ -304,6 +305,20 @@ export interface RunService {
   stopped?: number;
   /** Why the service is not in use or failed: the person reads it on the run. */
   problem?: string;
+  /**
+   * The stop command of the entry the service was started from, agreed to or the person's own then, with `${runId}`
+   * replaced; '' when that entry had none. It stops this service whatever the setting says later. A service started
+   * by a version before the agreement to service commands has none (command-agreement.ts).
+   */
+  stop?: string;
+}
+
+/** xdevAi.squad.services from one read, with the agreement to each repository's entry (command-agreement.ts). */
+export interface ServicesConfig {
+  trusted: boolean;
+  setting: unknown;
+  /** The state of a repository's entry; a host without it runs every entry as the person's own. */
+  agreement?(repo: string): AgreementState | undefined;
 }
 
 /** A finished run, kept after the run itself is removed so the panel can show trends. */
@@ -485,10 +500,11 @@ export interface WorkerHost {
   /** Commands that prepare a new worktree of a repository, such as "cd api && uv sync"; run through check(). */
   setupCommands?(repo: string): readonly string[];
   /**
-   * xdevAi.squad.services as written, and whether the workspace is trusted. The commands in it come from the person's
-   * settings, as the verify commands do, and run through check(); nothing runs in an untrusted workspace.
+   * xdevAi.squad.services as written, whether the workspace is trusted, and the state of the agreement to each entry,
+   * from one read. The commands run through check(); nothing runs in an untrusted workspace, and nothing of an entry
+   * from a workspace file that a person here has not agreed to.
    */
-  services?(): { trusted: boolean; setting: unknown };
+  services?(): ServicesConfig | Promise<ServicesConfig>;
   /** Trailers added to every commit of a run, and the convention Implement workers write commit messages in. */
   commitOptions?(): { trailers: readonly string[]; convention?: string };
   /**

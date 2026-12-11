@@ -11,6 +11,8 @@ import { artifactContentLimit, artifactKinds, artifactLink, type SquadArtifacts 
 import type { TeamSync } from './team-sync';
 import { memoryTextLimit } from './squad-memory';
 import { approval, workspaceFolder } from './squad-settings';
+import { repoName } from './run-check';
+import { cannotStopText, leaveRunningLabel } from './command-agreement';
 
 /** What the messages of the Squad view act on: SquadChat, the seats, and what the view does with a dialog first. */
 export interface MessageView {
@@ -174,10 +176,14 @@ export async function receiveViewMessage(view: MessageView, input: unknown): Pro
         const branch = trees[0]?.branch;
         const remove = branch ? (trees.length > 1 ? 'Remove worktrees' : 'Remove worktree') : 'Remove run';
         const pushed = trees.filter(tree => tree.pushed).map(tree => tree.target);
-        if (await vscode.window.showWarningMessage(branch ? `Remove the ${trees.length > 1 ? `${trees.length} worktrees` : 'worktree'} and local branch ${branch}?` : 'Remove this run?', {
+        // A service that nothing may stop: Remove is refused, and leaving it running is a second, explicit choice.
+        const left = (await view.teamChat.servicesThatCannotStop(run.id)).map(repoName);
+        const answer = await vscode.window.showWarningMessage(branch ? `Remove the ${trees.length > 1 ? `${trees.length} worktrees` : 'worktree'} and local branch ${branch}?` : 'Remove this run?', {
           modal: true,
-          detail: branch ? `Unmerged local changes on this branch are deleted.${pushed.length ? ' Branches already pushed stay on the remote.' : ''}` : 'Its replies stay in the chat.'
-        }, remove) === remove) await view.teamChat.removeRun(run.id);
+          detail: `${branch ? `Unmerged local changes on this branch are deleted.${pushed.length ? ' Branches already pushed stay on the remote.' : ''}` : 'Its replies stay in the chat.'}${left.length ? `\n\n${cannotStopText(left)}` : ''}`
+        }, remove, ...(left.length ? [leaveRunningLabel] : []));
+        if (answer === remove) await view.teamChat.removeRun(run.id);
+        else if (answer === leaveRunningLabel && left.length) await view.teamChat.removeRun(run.id, { leaveServices: true });
         return;
       }
       case 'settings':

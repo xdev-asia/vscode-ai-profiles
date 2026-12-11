@@ -12,6 +12,7 @@ import type { AuditLog } from './audit';
 import type { GitBashHolder } from './git-bash-holder';
 import { codegraphFolder, exploreRepositories, type CodegraphPauses } from './squad-codegraph';
 import { folderFingerprint, workspaceKnowledge } from './knowledge-command';
+import { serviceCommands } from './command-agreement-command';
 import { runWorker } from './squad-codex';
 import { git, type Worktrees } from './squad-worktree';
 import { runCheck, writeChangelog } from './sdlc-check';
@@ -84,7 +85,8 @@ export function squadHost(view: HostView, { profiles, worktrees, worktreeRoot, u
     preflight: preflightFacts,
     shellStuck: probeShell,
     gitBashHolder: () => view.gitBash?.state() ?? 'none',
-    services: () => ({ trusted: vscode.workspace.isTrusted, setting: squadSetting<unknown>('services', {}) }),
+    // With the agreement to each entry from a workspace file, from one read (command-agreement-command.ts).
+    services: serviceCommands,
     check: (cwd, command, signal, extra) => {
       if (!vscode.workspace.isTrusted) return Promise.reject(new Error('Trust this workspace to run checks.'));
       const repo = relative(workspaceFolder() ?? cwd, cwd);

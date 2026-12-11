@@ -8,7 +8,8 @@ import { join } from 'node:path';
 import { chat as chatApi } from './core';
 import type { Role } from './squad';
 import { repoName } from './run-check';
-import { limited, maskValues, outputTail, readService, waitReady, type ServiceRead } from './squad-services';
+import { limited, maskValues, outputTail, readService, serviceEntry, waitReady, type ServiceRead } from './squad-services';
+import { leftRunningText, mayRun, notAgreedText, type AgreementState } from './command-agreement';
 import { sessionFolder } from './squad-storage';
 import { readCodexTranscript, readTranscript, type TranscriptItem } from './squad-transcript';
 import {
@@ -20,7 +21,7 @@ import type { SquadChat } from './squad-chat';
 import {
   checksStopped, claudeAgent, formatCost, formatTokens, gateChanges, historyLimit, limitMemoryMs, runName, ServiceFailure, shorten, stepLogLimit, stoppedWork, tokensUsed,
   workerCli, type ActiveRun, type Agent, type AgentKind, type CliAgent, type GateVerdict, type Job, type RunRecord, type RunService, type RunSession, type RunStep,
-  type RunTree, type StartedRun, type StepActivity, type StepGate, type StepStatus, type TerminalKnowledge, type Thread, type WorkerHost
+  type RunTree, type StartedRun, type StepActivity, type StepGate, type StepStatus, type TerminalKnowledge, type Thread, type WorkerHost, type ServicesConfig
 } from './squad-types';
 import {
   artifactNote, dataNote, gateEvidence, headlessFor, knowledgeChanged, knowledgeWithheld, readOnlyGitNote, roleInstructions, textOnly, withNotices, workerInstructions,
@@ -293,18 +294,18 @@ function commandEnd(command: string, result: { code: number | null; output: stri
   return `"${command}" ${result.code === null ? 'was stopped' : `exited with ${result.code}`}.${tail ? ` Output: ${tail}` : ''}`;
 }
 
-/** The service a run's repository has now: from xdevAi.squad.services, with the run's id in it. */
-export function serviceFor(chat: SquadChat, id: string, repo: string): ServiceRead & { trusted: boolean } {
-  const config = chat.host?.services?.();
-  return config ? { trusted: config.trusted, ...readService(config.setting, repo, id) } : { trusted: true };
-}
-
-/** The variables of the service of a repository while it runs. Never read from the setting for a service that is not running. */
-export function serviceEnv(chat: SquadChat, id: string, repo: string): Record<string, string> {
-  const item = chat.run(id)?.services?.find(candidate => candidate.repo === repo);
-  if (!item?.started || item.stopped) return {};
-  const { service, trusted } = chat.serviceFor(id, repo);
-  return trusted && service ? service.env : {};
+/**
+ * The service a run's repository has now, from xdevAi.squad.services with the run's id in it, and the state of the
+ * agreement to its commands. `config` is the one read of the action; without it the host is asked once.
+ */
+export async function serviceFor(chat: SquadChat, id: string, repo: string, config?: ServicesConfig): Promise<ServiceRead & { trusted: boolean; key?: string; agreement?: AgreementState }> {
+  config ??= await chat.host?.services?.();
+  if (!config) return { trusted: true };
+  const read = readService(config.setting, repo, id);
+  // A refused entry has no agreement state: nothing of it runs anyway. A host without the agreement (tests, an older
+  // host) has only the person's own entries; one with it that has no state for an entry that runs gives no yes.
+  const agreement: AgreementState = !config.agreement ? { state: 'own' } : config.agreement(repo) ?? { state: 'needed' };
+  return { trusted: config.trusted, key: serviceEntry(config.setting, repo)?.key, ...read, ...(read.service ? { agreement } : {}) };
 }
 
 /**
@@ -312,17 +313,33 @@ export function serviceEnv(chat: SquadChat, id: string, repo: string): Record<st
  * run in it: the start command in the worktree, then the ready command every 2 seconds until it passes or
  * readySeconds are over. A service that fails to start, or never gets ready, fails the step, and is stopped when
  * it had started. One that a window reload left running, and one that is refused or untrusted, is not started.
+ * An entry from a workspace file that is not agreed to runs no command, and fails the step before any worker.
+ * Resolves with the variables the workers get: the setting is read once for all of it.
  */
-export async function startService(chat: SquadChat, id: string, tree: Pick<RunTree, 'target' | 'path'>, run?: ActiveRun, signal: AbortSignal = run!.signal): Promise<void> {
+export async function startService(chat: SquadChat, id: string, tree: Pick<RunTree, 'target' | 'path'>, run?: ActiveRun, signal: AbortSignal = run!.signal): Promise<Record<string, string>> {
   const host = chat.host!;
-  if (!host.services || !host.check) return;
+  if (!host.services || !host.check) return {};
   const repo = tree.target;
   const where = repoName(repo);
   const own = chat.run(id)?.services?.find(candidate => candidate.repo === repo);
-  const read = chat.serviceFor(id, repo);
+  const config = await host.services();
+  const read = await chat.serviceFor(id, repo, config);
+  if (read.trusted && read.service && !mayRun(read.agreement)) {
+    // No start, no ready (also of a service that runs), no variables: nothing of a text nobody here agreed to.
+    const message = notAgreedText(where);
+    if (own?.problem !== message) await chat.noteProblem(id, repo, message, run);
+    throw new ServiceFailure(message, `xdevAi.squad.services["${read.key ?? repo}"]`, { code: null, output: message, ms: 0 });
+  }
+  if (own?.problem === notAgreedText(where)) {
+    // Agreed since: the reason no longer stands on the run.
+    await chat.updateRun(id, saved => {
+      const item = saved.services?.find(candidate => candidate.repo === repo);
+      if (item?.problem === notAgreedText(where)) delete item.problem;
+    }, run);
+  }
   if (own?.started && !own.stopped) {
     // Recorded as running: it may have died since, so its ready command is asked once. Without one, it is taken as running.
-    if (!read.trusted || !read.service?.ready) return;
+    if (!read.trusted || !read.service?.ready) return read.trusted && read.service ? read.service.env : {};
     const before = run?.status;
     if (run) run.status = `Checking the service of ${where}…`;
     chat.changed();
@@ -330,19 +347,21 @@ export async function startService(chat: SquadChat, id: string, tree: Pick<RunTr
     const answer = await host.check(tree.path, read.service.ready, limit.signal, read.service.env).finally(limit.done);
     signal.throwIfAborted();
     if (run) run.status = before!;
-    if (answer.code === 0) return;
+    if (answer.code === 0) return read.service.env;
     await chat.write(state => { state.entries.push({ author: 'Squad', run: id, text: `The service of ${where} did not answer its ready check; starting it again.` }); }, run);
     // The first start gets its stop before the next one, so that no two services exist and every start has its stop.
-    await chat.stopServices(id, run, repo);
+    await chat.stopServices(id, run, repo, config);
   }
-  if (!read.service && !read.problem) return;
+  if (!read.service && !read.problem) return {};
   const problem = !read.trusted ? `Trust this workspace to start the service of ${where}; no service command ran.` : read.problem;
   if (!read.trusted || !read.service) {
     // Said once: the same reason is not repeated at every step.
     if (own?.problem !== problem) await chat.noteProblem(id, repo, problem!, run, problem);
-    return;
+    return {};
   }
   const { service } = read;
+  /** The stop this start gets: kept on the record, so that a later setting cannot change it. */
+  const stop = service.stop ?? '';
   /** What a command printed, without the values of the service's variables. */
   const shown = (result: { code: number | null; output: string; ms: number }) => ({ ...result, output: maskValues(result.output, service.env) });
   const status = run?.status;
@@ -356,15 +375,15 @@ export async function startService(chat: SquadChat, id: string, tree: Pick<RunTr
       const message = `The service of ${where} did not start: ${commandEnd(service.start, result)} Fix "start" in xdevAi.squad.services, or the project, and run the step again.`;
       if (result.code === null) {
         // Ended by its time limit: it may have left something running, so it gets its stop, as when Stop ends it.
-        await chat.saveService(id, { repo, started: Date.now() }, run);
+        await chat.saveService(id, { repo, started: Date.now(), stop }, run);
         recorded = true;
-        await chat.stopServices(id, run, repo);
+        await chat.stopServices(id, run, repo, config);
       }
       await chat.noteProblem(id, repo, message, run);
       throw new ServiceFailure(message, service.start, result);
     }
     const started = Date.now();
-    await chat.saveService(id, { repo, started }, run);
+    await chat.saveService(id, { repo, started, stop }, run);
     recorded = true;
     if (service.ready) {
       if (run) run.status = `Waiting for the service of ${where}…`;
@@ -377,7 +396,7 @@ export async function startService(chat: SquadChat, id: string, tree: Pick<RunTr
       }, { timeoutMs: service.readySeconds * 1000, signal });
       if (!waited.ok) {
         const message = `The service of ${where} was not ready after ${service.readySeconds} seconds: ${commandEnd(ready, shown(waited.last))} Fix "ready" or "readySeconds" in xdevAi.squad.services, or the project, and run the step again.`;
-        await chat.stopServices(id, run, repo);
+        await chat.stopServices(id, run, repo, config);
         await chat.updateRun(id, saved => {
           const item = saved.services?.find(candidate => candidate.repo === repo);
           if (item) item.problem = message;
@@ -385,23 +404,25 @@ export async function startService(chat: SquadChat, id: string, tree: Pick<RunTr
         throw new ServiceFailure(message, ready, shown(waited.last));
       }
     }
-    await chat.saveService(id, { repo, started, ready: true }, run, `Started the service of ${where}.`);
+    await chat.saveService(id, { repo, started, ready: true, stop }, run, `Started the service of ${where}.`);
   } catch (error) {
     if (error instanceof ServiceFailure) throw error;
     // Stop or an error after the start command was launched: the service may be running, so its stop runs once before the error goes on.
-    if (!recorded) await chat.saveService(id, { repo, started: Date.now() }, run).catch(() => undefined);
-    await chat.stopServices(id, run, repo).catch(() => undefined);
+    if (!recorded) await chat.saveService(id, { repo, started: Date.now(), stop }, run).catch(() => undefined);
+    await chat.stopServices(id, run, repo, config).catch(() => undefined);
     throw error;
   }
   if (run) run.status = status!;
   chat.changed();
+  return service.env;
 }
 
 /**
  * The service for the checks of one repository of a run. A service the run already has running is used and left
  * running; otherwise it is started, and `release` stops it again, also when a command fails or the checks are
  * stopped. A service that cannot start gives `failed`, a check to record in place of the commands. A refused or
- * untrusted entry gives no service, with the reason said once, as for a step.
+ * untrusted entry gives no service, with the reason said once, as for a step. An entry that is not agreed to gives
+ * `failed` without running any command, named after the entry.
  */
 export async function serviceForChecks(chat: SquadChat, id: string, repo: string, cwd: string, signal: AbortSignal): Promise<{ env: Record<string, string>; failed?: VerifyCheck; release(): Promise<void> }> {
   const none = { env: {}, release: async () => undefined };
@@ -409,8 +430,9 @@ export async function serviceForChecks(chat: SquadChat, id: string, repo: string
   const running = () => chat.run(id)?.services?.find(item => item.repo === repo && item.started && !item.stopped);
   // A service the run has running is used and left running, also when it had died and was started again for the checks.
   const was = Boolean(running());
+  let env: Record<string, string>;
   try {
-    await chat.startService(id, { target: repo, path: cwd }, undefined, signal);
+    env = await chat.startService(id, { target: repo, path: cwd }, undefined, signal);
   } catch (error) {
     if (!was && running()) await chat.stopServices(id, undefined, repo).catch(() => undefined);
     if (!(error instanceof ServiceFailure)) throw error;
@@ -419,7 +441,7 @@ export async function serviceForChecks(chat: SquadChat, id: string, repo: string
     return { ...none, failed: check };
   }
   return {
-    env: chat.serviceEnv(id, repo),
+    env,
     // A failure to stop must not replace what the commands came to.
     release: was ? async () => undefined : () => chat.stopServices(id, undefined, repo).catch((error: unknown) => {
       console.error('xDev AI could not stop the service of the checks:', error instanceof Error ? error.message : error);
@@ -430,14 +452,18 @@ export async function serviceForChecks(chat: SquadChat, id: string, repo: string
 /**
  * Runs the stop command of every service of a run that started and was not stopped, or of one repository, and marks
  * it stopped whatever the result: a stop runs at most once per start. A failure is reported in the chat and stops nothing else.
+ * The stop that runs is the one kept when the service started; for a service started before stops were kept, the
+ * entry's stop, only while the entry is agreed to or the person's own. A service with neither stays running and
+ * recorded, and the chat says why. `given` is the one read of the setting for this stop.
  */
-export async function stopServices(chat: SquadChat, id: string, run?: ActiveRun, only?: string): Promise<void> {
+export async function stopServices(chat: SquadChat, id: string, run?: ActiveRun, only?: string, given?: ServicesConfig): Promise<void> {
   const host = chat.host;
   const record = chat.run(id);
   const open = (record?.services ?? []).filter(item => item.started && !item.stopped && (only === undefined || item.repo === only));
   if (!record || !host?.check || !open.length) return;
-  const trusted = host.services?.().trusted ?? true;
-  const done: { repo: string; text: string; problem?: boolean }[] = [];
+  const config = given ?? await host.services?.();
+  const trusted = config?.trusted ?? true;
+  const done: { repo: string; text: string; problem?: boolean; running?: boolean }[] = [];
   for (const item of open) {
     const where = repoName(item.repo);
     const tree = record.trees?.find(candidate => candidate.target === item.repo);
@@ -445,24 +471,35 @@ export async function stopServices(chat: SquadChat, id: string, run?: ActiveRun,
       done.push({ repo: '', text: `The service of ${where} was left running: trust this workspace to run its stop command.` });
       continue;
     }
-    const stop = chat.serviceFor(id, item.repo).service?.stop;
+    const read = await chat.serviceFor(id, item.repo, config);
+    const agreed = mayRun(read.agreement);
+    if (item.stop === undefined && read.service && !agreed) {
+      done.push({ repo: item.repo, problem: true, running: true, text: leftRunningText(where) });
+      continue;
+    }
+    const stop = item.stop !== undefined ? item.stop || undefined : read.service?.stop;
     if (!stop || !tree) {
       done.push({ repo: item.repo, problem: true, text: `The service of ${where} was left running: ${!stop ? 'xdevAi.squad.services has no stop command for it' : 'its worktree is gone'}.` });
       continue;
     }
+    // The variables only while the entry is as agreed: their values are not kept on the run. Any value is masked.
+    const env = agreed ? read.service?.env : undefined;
+    const masked = read.service?.env;
+    const without = !read.service ? ' It ran without the service\'s variables: xdevAi.squad.services has no entry for it that can be used now.'
+      : !agreed ? ' It ran without the service\'s variables: its commands changed since they were agreed to on this computer.' : '';
     try {
-      const env = chat.serviceFor(id, item.repo).service?.env;
       const result = await host.check(tree.path, stop, new AbortController().signal, env);
-      done.push({ repo: item.repo, problem: result.code !== 0, text: result.code === 0 ? `Stopped the service of ${where}.` : `Could not stop the service of ${where}: ${commandEnd(stop, { ...result, output: maskValues(result.output, env) })}` });
+      done.push({ repo: item.repo, problem: result.code !== 0, text: `${result.code === 0 ? `Stopped the service of ${where}.` : `Could not stop the service of ${where}: ${commandEnd(stop, { ...result, output: maskValues(result.output, masked) })}`}${without}` });
     } catch (error) {
-      done.push({ repo: item.repo, problem: true, text: `Could not stop the service of ${where}: ${error instanceof Error ? maskValues(error.message, chat.serviceFor(id, item.repo).service?.env).slice(0, 300) : 'the command failed'}` });
+      done.push({ repo: item.repo, problem: true, text: `Could not stop the service of ${where}: ${error instanceof Error ? maskValues(error.message, masked).slice(0, 300) : 'the command failed'}${without}` });
     }
   }
   const now = Date.now();
   await chat.updateRun(id, (saved, state) => {
-    for (const { repo, text, problem } of done) {
+    for (const { repo, text, problem, running } of done) {
       const item = saved.services?.find(candidate => candidate.repo === repo);
-      if (item) item.stopped = now;
+      // A service that nothing may stop stays recorded as running, so that its stop runs after the agreement.
+      if (item && !running) item.stopped = now;
       // Kept on the run, so that it is read after the chat scrolled away.
       if (item && problem) item.problem = text;
       state.entries.push({ author: 'Squad', run: id, text });
@@ -560,7 +597,8 @@ export async function executeStep(chat: SquadChat, id: string, index: number, br
       await chat.host!.prepare?.();
       const tree = chat.treeFor(record, step)!;
       await chat.setupTree(id, tree, run);
-      await chat.startService(id, tree, run);
+      // The variables come from the same read of the setting as the commands that ran for them.
+      const serviceVariables = await chat.startService(id, tree, run);
       if (step.resolves) {
         const part = record.combined?.find(candidate => candidate.run === step.resolves);
         const theirs = chat.run(step.resolves)?.trees?.find(candidate => candidate.target === tree.target && candidate.commit);
@@ -606,7 +644,7 @@ export async function executeStep(chat: SquadChat, id: string, index: number, br
       for (;;) {
         const own = chat.host!.settings(step.role, tree.target);
         // The variables of the service this run started: they win over the project's .env values.
-        const serviceEnv = chat.serviceEnv(id, tree.target);
+        const serviceEnv = serviceVariables;
         const serviceNames = Object.keys(serviceEnv);
         const configured = serviceNames.length ? { ...own, env: { ...own.env, ...serviceEnv } } : own;
         const codex = worker.profile.provider === 'codex';

@@ -16,6 +16,8 @@ import { validBranch } from './squad-worktree';
 import { execCli } from './sdlc-check';
 import type { IssueClis, IssueRef } from './sdlc-issues';
 import { GlabMissing, readOpen } from './deploy-link';
+import { serviceCommands } from './command-agreement-command';
+import { agreementFacts } from './command-agreement';
 
 export function squadSetting<T>(key: string, fallback: T): T {
   return vscode.workspace.getConfiguration('xdevAi.squad').get<T>(key) ?? fallback;
@@ -302,13 +304,15 @@ export function folderCommands() {
 export async function preflightFacts(repos: readonly string[]): Promise<PreflightFacts> {
   const sdlc = vscode.workspace.getConfiguration('xdevAi.sdlc');
   const otherLabels = workspaceRoots().slice(1).map(root => root.label);
+  // The services and the agreement to their commands from one read; an entry not agreed to here is a stop finding.
+  const services = await serviceCommands();
   return {
-    repos: Object.fromEntries(repos.map(repo => [repo, repoFacts({
+    repos: Object.fromEntries(repos.map(repo => [repo, { ...repoFacts({
       trusted: vscode.workspace.isTrusted, otherLabels, repo,
       verifyCommands: sdlc.get<unknown>('verifyCommands', []), repositoryVerifyCommands: sdlc.get<unknown>('repositoryVerifyCommands', {}),
       workerAllowedCommands: squadSetting<unknown>('workerAllowedCommands', []), repositoryAllowedCommands: squadSetting<unknown>('repositoryAllowedCommands', {}),
-      services: squadSetting<unknown>('services', {})
-    })]))
+      services: services.setting
+    }), ...agreementFacts(services.trusted ? services.agreement(repo) : undefined) }]))
   };
 }
 

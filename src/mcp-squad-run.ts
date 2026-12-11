@@ -4,12 +4,14 @@ import { clip, iso, maxWaitSeconds, sharedTextNote } from './mcp-shared';
 import type { SquadContext } from './mcp-squad';
 import type { McpTool } from './mcp-transport';
 import { approvers, chatPromptLimit } from './squad-chat';
+import { repoName } from './run-check';
+import { cannotStopText, clientDetailLimit, leaveRunningLabel, repositoryLabel } from './command-agreement';
 import { terminalProviderIds, type TerminalProvider } from './terminal-profiles';
 
 /** Tools that plan, run, check, combine, and deliver Squad work, use the team board, set up Spec Kit, and handle chats and runs: Squad control run. */
 export function squadRunTools(ctx: SquadContext): McpTool[] {
   const { squad, needs, afterYes, runView, setupView, planView, entryView, findRun, settle, outcome, waitArg, runArg, squadRunTool,
-    teamAnswerLimit, specKitFolderArg, squadStillRuns, delivery, teamRequests, deliver } = ctx;
+    teamAnswerLimit, specKitFolderArg, squadStillRuns, delivery, teamRequests, deliver, viaClient } = ctx;
   const taskSchema = {
     type: 'object', additionalProperties: false, required: ['role', 'brief'],
     properties: {
@@ -275,12 +277,49 @@ export function squadRunTools(ctx: SquadContext): McpTool[] {
       return afterYes('squad_discard_file', { runId, file, repo }, `Discard the changes to ${file}?`, `The file goes back to how it was before the run on ${tree.branch}.`, 'Discard changes', signal,
         () => squad.discardFile(record.id, file, tree.target), squadStillRuns);
     }, ['runId', 'file']),
-    squadRunTool('squad_remove_run', 'Remove a run with its worktrees and local branch. Unmerged local changes on the branch are deleted; branches already pushed stay on the remote. Always asks the user first.', runArg, async ({ runId }, signal) => {
+    squadRunTool('squad_remove_run', 'Remove a run with its worktrees and local branch. Unmerged local changes on the branch are deleted; branches already pushed stay on the remote. Always asks the user first. A run whose service still runs, was started by an older xDev AI and has service commands that are not agreed to on this computer is refused, because xDev AI cannot stop that service: the user agrees first (xdev_squad_agree_commands), or, only when the user asks for it, leaveServices true removes the run and leaves the service running.', {
+      ...runArg,
+      leaveServices: { type: 'boolean', description: 'Remove the run and leave a service running that xDev AI may not stop. The confirmation names the service. Only when the user chose it.' }
+    }, async ({ runId, leaveServices }, signal) => {
       const record = findRun(runId);
       const branch = record.trees?.[0]?.branch;
-      return afterYes('squad_remove_run', { runId }, branch ? `Remove the worktree and local branch ${branch}?` : 'Remove this run?',
-        branch ? 'Unmerged local changes on this branch are deleted. Branches already pushed stay on the remote.' : 'Its replies stay in the chat.', 'Remove', signal,
-        () => squad.removeRun(record.id), squadStillRuns);
-    })
+      const left = (await squad.servicesThatCannotStop(record.id)).map(repoName);
+      if (left.length && leaveServices !== true) throw new Error(cannotStopText(left));
+      const leaving = left.length ? `\n\nThe service of ${left.join(', ')} keeps running: its commands are not agreed to on this computer, so xDev AI cannot stop it. Stop it yourself.` : '';
+      return afterYes('squad_remove_run', { runId, ...(left.length ? { leaveServices: true } : {}) }, branch ? `Remove the worktree and local branch ${branch}?` : 'Remove this run?',
+        `${branch ? 'Unmerged local changes on this branch are deleted. Branches already pushed stay on the remote.' : 'Its replies stay in the chat.'}${leaving}`, left.length ? leaveRunningLabel : 'Remove', signal,
+        () => squad.removeRun(record.id, left.length ? { leaveServices: true } : undefined), squadStillRuns);
+    }, ['runId']),
+    squadRunTool('squad_agree_commands', 'Ask the user to read and agree to the service commands (xdevAi.squad.services) of a repository that come from the workspace settings or a workspace file. Until they agree on this computer, no step starts in that repository, its checks fail, and a plan for it is not approved (the preflight finding "service"). Entries of the user\'s own settings need no agreement. The question shows every command whole and the names of the variables, never their values. Nothing is agreed before the user\'s yes: in VS Code, or in this client when xdevAi.mcp.confirmIn is client. Without repo: the one repository that waits.', {
+      repo: { type: 'string', maxLength: 300, description: 'The repository as xdev_squad_service_commands or the preflight finding names it; needed when several wait.' }
+    }, async ({ repo }, signal) => {
+      const agreement = squad.commandAgreement;
+      if (!agreement) throw new Error('The agreement to service commands is not available in this window.');
+      const pending = await agreement.pending();
+      if (!pending.length) return { done: false, note: 'No service command of this workspace waits for an agreement: each is agreed to on this computer or comes from the user’s own settings.' };
+      const wanted = typeof repo === 'string' && repo.trim() ? repo.trim() : undefined;
+      const item = wanted ? pending.find(candidate => candidate.repo === wanted) : pending.length === 1 ? pending[0] : undefined;
+      if (!item) {
+        throw new Error(wanted ? `The service commands of ${wanted} do not wait for an agreement. These do: ${pending.map(candidate => candidate.repo).join(', ')}.` : `Several repositories wait; name one with repo: ${pending.map(candidate => candidate.repo).join(', ')}.`);
+      }
+      // Where the whole text does not fit, there is no yes: a client sees 4,000 characters of the question.
+      if (viaClient() && item.detail.length > clientDetailLimit) {
+        throw new Error(`The service commands of ${repositoryLabel(item.repo)} are too long to show whole in the AI client, so they cannot be agreed to here. The user agrees to them in VS Code with “xDev AI: Review Service Commands”.`);
+      }
+      return afterYes('squad_agree_commands', { repo: item.repo }, item.title, item.detail, 'Agree', signal, async () => {
+        // Read once more: an entry that changed while this waited is not agreed to.
+        if (!await agreement.agree(item.repo, item.terms, 'mcp')) {
+          throw new Error(`The service commands of ${repositoryLabel(item.repo)} changed while this waited, so nothing was agreed. Call xdev_squad_agree_commands again to show the user the new text.`);
+        }
+        return { repo: item.repo, agreed: true };
+      }, squadStillRuns);
+    }, []),
+    squadRunTool('squad_withdraw_commands', 'Withdraw the agreement to the service commands of this workspace on this computer, as “xDev AI: Withdraw Agreement to Service Commands” does: afterwards no service command from the workspace settings runs until the user agrees again. A running service keeps the stop command it was started with. Always asks the user first.', {}, async (_args, signal) => {
+      const agreement = squad.commandAgreement;
+      if (!agreement) throw new Error('The agreement to service commands is not available in this window.');
+      const asked = await agreement.withdrawal();
+      if (!asked.agreed.length) return { done: false, note: 'No service command is agreed to in this workspace on this computer.' };
+      return afterYes('squad_withdraw_commands', {}, asked.title, asked.detail, 'Withdraw', signal, async () => ({ withdrawn: await agreement.withdraw('mcp') }), squadStillRuns);
+    }, [])
   ];
 }

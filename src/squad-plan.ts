@@ -45,6 +45,12 @@ export function watchSetup(chat: SquadChat): void {
   if (plan) chat.setupOf(plan.id);
 }
 
+/** Drops the kept check of the pending plan, so that its card shows the setup as it is now: the agreement to service commands changed. */
+export function forgetSetup(chat: SquadChat): void {
+  chat.setups.clear();
+  chat.changed();
+}
+
 /** Waits for `work`, and stops waiting (not the work) when `signal` is aborted. */
 export function untilStopped<T>(chat: SquadChat, work: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return work;

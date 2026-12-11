@@ -144,6 +144,31 @@ test('approval of a plan with a stop finding is refused and the plan stays; it g
   assert.equal(chat.snapshot().runs.length, 1);
 });
 
+test('a plan whose service commands are not agreed to is refused and stays; the changed ones are named; after the agreement the same plan is approved', async t => {
+  let agreement = 'needed';
+  const made = await setup({
+    facts: repos => ({ repos: Object.fromEntries(repos.map(repo => [repo, { verify: ['npm test'], allowed: ['npm test'], ...(agreement ? { serviceAgreement: agreement, serviceChanged: agreement === 'changed' ? ['stop'] : undefined } : {}) }])) })
+  });
+  const result = await mcpTool(t, made, 'xdev_squad_submit_plan')({ request: 'Add a health endpoint', summary: 'Two steps', tasks });
+  assert.deepEqual(result.preflight.map(finding => [finding.level, finding.code]), [['stop', 'service']], 'in the result of xdev_squad_submit_plan');
+  await assert.rejects(made.chat.approve(result.plan.id), /are not agreed to on this computer, so no step can start there/);
+  assert.equal(made.chat.snapshot().plan.id, result.plan.id, 'the plan stays pending');
+  assert.equal(made.chat.snapshot().runs.length, 0);
+  assert.deepEqual(made.created, [], 'no worktree was made');
+  // Check Setup lists it too.
+  assert.deepEqual((await made.chat.checkSetup()).findings.filter(finding => finding.code === 'service').map(finding => finding.level), ['stop']);
+  // A change while the plan waits: the agreement drops the kept findings, and the card reads them again.
+  agreement = 'changed';
+  assert.equal((await made.chat.setupFor(result.plan.id, 1_000))[0].code, 'service', 'kept until dropped');
+  made.chat.forgetSetup();
+  assert.match((await made.chat.setupFor(result.plan.id, 1_000))[0].text, /changed since they were agreed to on this computer \(stop\)/);
+  agreement = undefined;
+  made.chat.forgetSetup();
+  assert.deepEqual(await made.chat.setupFor(result.plan.id, 1_000), []);
+  await (await made.chat.approve(result.plan.id)).finished;
+  assert.equal(made.chat.snapshot().runs.length, 1);
+});
+
 test('warnings and notes never block the approval', async () => {
   const { chat } = await setup({ facts: () => ({ repos: { '.': { verify: [], allowed: ['npm test'], service: 'xdevAi.squad.services["."] is not used: bad.' } } }) });
   const plan = await submit(chat);

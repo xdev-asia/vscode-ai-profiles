@@ -5,6 +5,7 @@ import { clip, declined, maxWaitSeconds, sharedTextNote, tool, type McpContext }
 import type { McpTool } from './mcp-transport';
 import { chatPromptLimit, poolModes, workerProviders, type PoolMode } from './squad-chat';
 import { commandBlock } from './squad-services';
+import { servicesSetting, servicesShownWhole, settingAgreementSentence } from './command-agreement';
 import { maxNoteLength, maxTags, terminalProfileId, terminalProviderIds, type TerminalProfile, type TerminalProvider } from './terminal-profiles';
 import { highestUse } from './usage-status';
 
@@ -68,7 +69,7 @@ export function accountReadTools(ctx: McpContext): McpTool[] {
 
 /** Tools that change accounts, AI terminals, settings, and API profiles, and xdev_chat: account control manage. */
 export function accountManageTools(ctx: McpContext): McpTool[] {
-  const { accounts, profiles, host, findTerminal, describe, list, needs, requireManage, auditArgs, manageTool, confirm, afterYes,
+  const { squad, accounts, profiles, host, findTerminal, describe, list, needs, requireManage, auditArgs, manageTool, confirm, afterYes,
     transcriptView, viaClient, defer } = ctx;
   const changedProfile = async (profile: Promise<TerminalProfile>) => {
     const next = await profile;
@@ -144,13 +145,20 @@ export function accountManageTools(ctx: McpContext): McpTool[] {
       // A setting that holds commands shows them first, one to a line, so that they cannot sit beyond the cut of the JSON.
       const commands = commandBlock(String(key), value ?? undefined);
       if (commands.tooMany) throw new Error('Too many commands to show for a confirmation. Change the setting in VS Code.');
+      // For the services, a yes to commands shown whole is also this computer's agreement to them, and the block says so
+      // before the JSON. A line that was cut agrees to nothing (command-agreement.ts).
+      const agreement = String(key) === servicesSetting && commands.text && servicesShownWhole(value) ? squad.commandAgreement : undefined;
+      const block = agreement ? commands.text.replace(/\n\n$/, ` ${settingAgreementSentence}\n\n`) : commands.text;
       // The client sees the first 4,000 characters: what is cut is the JSON after the commands and the sentence that says they run.
-      const room = Math.max(200, Math.min(1_500, Math.floor((3_900 - commands.text.length) / 2)));
+      const room = Math.max(200, Math.min(1_500, Math.floor((3_900 - block.length) / 2)));
       const showCut = (item: unknown) => clip(item === undefined ? '(default)' : JSON.stringify(item, null, 2), room);
-      return afterYes('settings_set', auditArgs('settings_set', { key, value }), `Change the setting ${String(key)}?`, `${commands.text}From:\n${showCut(change.from)}\n\nTo:\n${showCut(value ?? undefined)}`, 'Change Setting', signal,
+      return afterYes('settings_set', auditArgs('settings_set', { key, value }), `Change the setting ${String(key)}?`, `${block}From:\n${showCut(change.from)}\n\nTo:\n${showCut(value ?? undefined)}`, agreement ? 'Change Setting and Agree' : 'Change Setting', signal,
         async () => {
           // Checked again: the user may have changed things while this waited.
           await needs(host?.setting)(String(key), value).apply();
+          // Only the entries now in effect as they were shown are agreed to.
+          const agreed = agreement ? await agreement.agreeWritten(value, 'mcp') : [];
+          return agreed.length ? { agreedTo: agreed } : undefined;
         }, requireManage);
     }),
     manageTool('account_add', 'Add a terminal account for Claude Code, Codex, or Gemini CLI and open its sign-in terminal, after the user confirms. The user completes sign-in in that terminal at VS Code.', false, {

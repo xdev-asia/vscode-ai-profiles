@@ -1647,3 +1647,165 @@ test('Clean up and the automatic clean-up leave a run alone while its checks run
   assert.equal(during.stops, 0, 'nothing was stopped under the checks');
   assert.ok(run());
 });
+
+// The agreement to service commands that come from a workspace file (command-agreement.ts): the host gives each
+// entry's state with the setting, from one read. `now.state` is that state, `now.setting` the setting when it changed.
+const agreedTo = now => async () => {
+  now.reads = (now.reads ?? 0) + 1;
+  return { trusted: true, setting: now.setting ?? database, agreement: () => now.state === 'changed' ? { state: 'changed', changed: ['start'] } : { state: now.state } };
+};
+const notAgreed = 'The service commands of workspace are not agreed to on this computer. Read them with “xDev AI: Review Service Commands”, then run the step again.';
+
+test('an entry that is not agreed to runs no command: the step fails before its worker with the sentence, and no variable reaches a worker', async t => {
+  const now = { state: 'needed' };
+  const { chat, runs, calls, runId, run } = await serviceRun(t, { setting: database, hostExtra: { services: agreedTo(now) } });
+  const short = runId.slice(0, 8).toLowerCase();
+  const before = runs.length;
+  await (await chat.runStep(runId)).finished;
+  assert.deepEqual(calls, [], 'no start, ready or stop');
+  assert.equal(runs.length, before, 'no worker started');
+  assert.equal(run().steps[0].status, 'failed');
+  assert.ok(run().steps[0].summary.includes(notAgreed), run().steps[0].summary);
+  assert.equal(run().services[0].problem, notAgreed);
+  assert.equal(run().services[0].started, undefined);
+  // Agreed: the same step starts the service, and its worker gets the variable.
+  now.state = 'agreed';
+  await (await chat.runStep(runId)).finished;
+  assert.equal(ups(calls), 1);
+  assert.equal(runs.length, before + 1);
+  assert.equal(runs.at(-1).settings.env.DATABASE_URL, `postgres://db/app_${short}`);
+  assert.equal(run().services[0].stop, `docker compose rm -sf db-${short}`, 'the stop it was started with is kept, with the run id in it');
+});
+
+test('an own entry runs as before, and a host with the agreement that has no state for an entry runs none of it', async t => {
+  const own = await serviceRun(t, { setting: database, steps: 1, hostExtra: { services: agreedTo({ state: 'own' }) } });
+  await (await own.chat.runStep(own.runId)).finished;
+  assert.deepEqual([ups(own.calls), stops(own.calls)], [1, 1]);
+  const none = await serviceRun(t, { setting: database, steps: 1, hostExtra: { services: async () => ({ trusted: true, setting: database, agreement: () => undefined }) } });
+  await (await none.chat.runStep(none.runId)).finished;
+  assert.deepEqual(none.calls, []);
+  assert.equal(none.run().steps[0].status, 'failed');
+});
+
+test('a service recorded as running whose entry changed gets no ready check at the next step, which fails; Finish runs the kept stop without the variables', async t => {
+  const now = { state: 'agreed' };
+  const { chat, runs, calls, runId, run, entries } = await serviceRun(t, { setting: database, hostExtra: { services: agreedTo(now) } });
+  await (await chat.runStep(runId)).finished;
+  const before = calls.length;
+  const workers = runs.length;
+  now.state = 'changed';
+  await (await chat.runStep(runId)).finished;
+  assert.deepEqual(calls.slice(before), [], 'not even its ready check');
+  assert.equal(runs.length, workers, 'no worker started');
+  assert.equal(run().steps[1].status, 'failed');
+  assert.ok(run().steps[1].summary.includes(notAgreed));
+  assert.ok(run().services[0].started && !run().services[0].stopped, 'still recorded as running');
+  await chat.finish(runId);
+  assert.equal(stops(calls), 1);
+  assert.equal(calls.at(-1).env, undefined, 'its variables only while the entry is as agreed');
+  assert.ok(entries().some(text => text.startsWith('Stopped the service of workspace. It ran without the service\'s variables')), entries().join('\n'));
+});
+
+test('the checks of a repository whose entry is not agreed to run no command and give one failed check named after the entry', async t => {
+  const now = { state: 'agreed' };
+  const { chat, calls, runId, run, entries } = await serviceRun(t, { setting: database, steps: 1, hostExtra: { services: agreedTo(now) } });
+  await (await chat.runStep(runId)).finished;
+  now.state = 'needed';
+  const before = calls.length;
+  const checks = await chat.verifyRun(runId);
+  assert.deepEqual(calls.slice(before), [], 'neither the service nor npm test');
+  assert.deepEqual(checks.map(check => ({ ...check })), [{ repo: '.', command: 'xdevAi.squad.services["."]', ok: false, code: null, ms: 0, output: notAgreed }]);
+  assert.equal(run().verify.checks[0].ok, false);
+  const { runCheckState } = require('../dist/run-check.js');
+  assert.notEqual(runCheckState(run()).state, 'passed');
+  assert.ok(entries().some(text => text === `${notAgreed} The checks of workspace did not run.`));
+});
+
+test('Finish runs the stop the service was started with, once, and never the stop the setting has now', async t => {
+  for (const state of ['changed', 'own']) {
+    const now = { state: 'agreed' };
+    const { chat, calls, runId, run } = await serviceRun(t, { setting: database, hostExtra: { services: agreedTo(now) } });
+    const short = runId.slice(0, 8).toLowerCase();
+    await (await chat.runStep(runId)).finished;
+    now.setting = { '.': { ...database['.'], stop: 'docker compose down -v' } };
+    now.state = state;
+    await chat.finish(runId);
+    assert.deepEqual(calls.filter(call => /rm -sf|down -v/.test(call.command)).map(call => call.command), [`docker compose rm -sf db-${short}`], state);
+    assert.ok(run().services[0].stopped);
+    // The person's own entry is as they want it: the variables go with the kept stop.
+    assert.equal(calls.at(-1).env?.DATABASE_URL, state === 'own' ? `postgres://db/app_${short}` : undefined, state);
+  }
+});
+
+test('a service started before stops were kept, whose entry is not agreed to: Finish leaves it running, Remove and Clean up are refused, and after the agreement Remove stops it once', async t => {
+  const now = { state: 'agreed' };
+  const { chat, calls, runId, run, entries } = await serviceRun(t, { setting: database, hostExtra: { services: agreedTo(now) } });
+  await (await chat.runStep(runId)).finished;
+  // As an older xDev AI left it: no stop on the record.
+  await chat.write(state => { delete state.runs[0].services[0].stop; });
+  now.state = 'needed';
+  await chat.finish(runId);
+  assert.equal(stops(calls), 0);
+  assert.notEqual(run().status, 'active', 'the run is finished');
+  assert.ok(run().services[0].started && !run().services[0].stopped, 'and its service stays recorded as running');
+  assert.match(run().services[0].problem, /^The service of workspace was left running: it was started before xDev AI kept the stop command/);
+  assert.ok(entries().some(text => text === run().services[0].problem));
+  assert.deepEqual(await chat.servicesThatCannotStop(runId), ['.']);
+  const refused = /: The service of workspace is still running and its commands are not agreed to on this computer, so xDev AI cannot stop it\. Agree with “xDev AI: Review Service Commands” and remove the run again, or choose “Remove and leave the service running”\.$/;
+  await assert.rejects(chat.removeRun(runId), refused);
+  assert.ok(run(), 'the run stays');
+  // Clean up at the person's request is refused too; the automatic clean-up leaves the run in place.
+  await chat.write(state => { state.runs[0].trees[0].merged = Date.now(); });
+  await assert.rejects(chat.cleanRun(runId), refused);
+  await chat.pruneRuns(1, Date.now() + 10 * 86_400_000);
+  assert.ok(run(), 'pruneRuns did not choose for the person');
+  assert.equal(stops(calls), 0);
+
+  now.state = 'agreed';
+  assert.deepEqual(await chat.servicesThatCannotStop(runId), []);
+  await chat.removeRun(runId);
+  assert.equal(stops(calls), 1, 'the entry\'s stop, once');
+  assert.equal(chat.snapshot().runs.length, 0);
+});
+
+test('Remove and leave the service running removes the run, runs no stop, and is said in the chat and the audit log', async t => {
+  const now = { state: 'agreed' };
+  const audited = [];
+  const { chat, calls, runId, entries } = await serviceRun(t, { setting: database, hostExtra: { services: agreedTo(now), audit: (...entry) => audited.push(entry) } });
+  await (await chat.runStep(runId)).finished;
+  await chat.write(state => { delete state.runs[0].services[0].stop; });
+  now.state = 'changed';
+  await assert.rejects(chat.removeRun(runId, { leaveServices: false }), /cannot stop it/);
+  await chat.removeRun(runId, { leaveServices: true });
+  assert.equal(chat.snapshot().runs.length, 0);
+  assert.equal(stops(calls), 0);
+  assert.ok(entries().some(text => /^As you chose, the service of workspace was left running/.test(text)), entries().join('\n'));
+  assert.equal(entries().filter(text => /was left running/.test(text)).length, 1, 'said once');
+  assert.deepEqual(audited.filter(([action]) => action === 'services_left_running'), [['services_left_running', true, { runId, repos: ['.'] }]]);
+});
+
+test('one read of the setting for each action: what runs is the entry whose state was worked out', async t => {
+  let reads = 0;
+  const other = { '.': { ...database['.'], start: 'docker compose up -d other-${runId}', ready: 'pg_isready -h other' } };
+  // Every second answer is another text, which nobody agreed to: a second read would run it, or fail the step.
+  const services = async () => reads++ % 2 === 0
+    ? { trusted: true, setting: database, agreement: () => ({ state: 'agreed' }) }
+    : { trusted: true, setting: other, agreement: () => ({ state: 'needed' }) };
+  const { chat, runs, calls, runId, run } = await serviceRun(t, { setting: database, hostExtra: { services } });
+  const short = runId.slice(0, 8).toLowerCase();
+  reads = 0;
+  await (await chat.runStep(runId)).finished;
+  assert.equal(reads, 1, 'one read for the step');
+  assert.deepEqual(calls.map(call => call.command), [`docker compose up -d db-${short}`, `pg_isready -h db-${short}`]);
+  assert.equal(run().steps[0].status, 'done');
+  assert.equal(runs.at(-1).settings.env.DATABASE_URL, `postgres://db/app_${short}`);
+  reads = 0;
+  const before = calls.length;
+  await chat.verifyRun(runId);
+  assert.equal(reads, 1, 'one read for the checks of the repository');
+  assert.deepEqual(calls.slice(before).map(call => call.command), [`pg_isready -h db-${short}`, 'npm test']);
+  reads = 0;
+  await chat.removeRun(runId);
+  assert.equal(reads, 1, 'one read for Remove');
+  assert.equal(calls.at(-1).command, `docker compose rm -sf db-${short}`);
+});
