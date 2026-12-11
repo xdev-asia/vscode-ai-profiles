@@ -116,19 +116,20 @@ const notUsed = {
   changed: 'The knowledge repository is not used: its include patterns or entry file differ from what was chosen.',
   unusable: 'The knowledge repository is not used: the include patterns of its setting are not usable.',
   'not-chosen': 'The knowledge repository is not used: its setting names another folder than the one chosen in this workspace.',
-  'no-folder': 'The knowledge repository is not used: the folder its setting names is not in this workspace.'
+  'no-folder': 'The knowledge repository is not used: the folder its setting names is not in this workspace.',
+  unset: 'The knowledge repository is not used: its setting was removed after a folder was chosen in this workspace.'
 };
 
 /**
  * The line the Squad view shows about the knowledge repository, and what its button does; undefined when nothing waits
  * for the user. A clone that is behind gets the Overview's line, with **Update** only when nothing of the user's would be
  * touched. A chosen folder that is not used any more gets the warning's words, with **Choose Knowledge Repository**:
- * also when the setting names another folder, or one that is gone, after a person chose here. Nothing is shown when
- * nobody chose a folder here.
+ * also when the setting names another folder, or one that is gone, or was removed, after a person chose here. Nothing
+ * is shown when nobody chose a folder here.
  */
 export function knowledgeLine(): { text: string; action?: 'update' | 'choose' } | undefined {
   const now = choice().state;
-  if (now === 'changed' || now === 'unusable' || ((now === 'not-chosen' || now === 'no-folder') && agreed())) return { text: notUsed[now], action: 'choose' };
+  if (now === 'changed' || now === 'unusable' || ((now === 'not-chosen' || now === 'no-folder' || now === 'unset') && agreed())) return { text: notUsed[now], action: 'choose' };
   const state = knowledgeBehind();
   const text = knowledgeNotice(state);
   return text ? { text, ...(state && canUpdateKnowledge(state) ? { action: 'update' as const } : {}) } : undefined;

@@ -771,8 +771,14 @@ exports.run = async () => {
       if (started.knowledge?.given !== true || !samePath(started.knowledge.folder, folder)) throw new Error(`knowledge is ${JSON.stringify(started.knowledge)}`);
       const args = terminal.creationOptions.shellArgs ?? [];
       if (!args.some((arg, at) => args[at - 1] === '--add-dir' && samePath(arg, folder))) throw new Error(`the knowledge repository is not among --add-dir: ${args.join(' ')}`);
+      // The mode is fixed whatever the settings choose, and no command may name the folder or write git's output to a file.
+      const mode = args.indexOf('--permission-mode');
+      if (mode < 0 || args[mode + 1] !== 'default' || mode > args.indexOf('--add-dir')) throw new Error(`the permission mode is not fixed first: ${args.join(' ')}`);
       const denied = args[args.indexOf('--disallowedTools') + 1] ?? '';
-      if (!/(^|,)Edit\([^)]+\/\*\*\)(,|$)/.test(denied) || !/Bash\(cd \*/.test(denied)) throw new Error(`--disallowedTools is ${denied}`);
+      const rules = denied.split(',');
+      if (!/(^|,)Edit\([^)]+\/\*\*\)(,|$)/.test(denied) || !/Bash\(cd \*/.test(denied) || !rules.some(rule => /^Bash\(\*[^)]+\*\)$/.test(rule)) || !rules.includes('Bash(git *--output*)')) {
+        throw new Error(`--disallowedTools is ${denied}`);
+      }
       if (args.indexOf('--disallowedTools') > args.indexOf('--append-system-prompt-file')) throw new Error('the task comes before the rules and would be read as one');
       // Something changes the knowledge repository while the terminal is open.
       writeFileSync(note, '# Changed while the terminal was open\n');

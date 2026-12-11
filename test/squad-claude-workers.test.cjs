@@ -814,6 +814,44 @@ test('a step continued in a terminal may read the knowledge repository, and Mark
   assert.ok(other.snapshot().entries.some(entry => entry.author === 'Implement' && entry.text === `Fixed by hand\n${uncheckedNotice(gone.kb)}`), 'the reply in the chat says it too');
 });
 
+test('one terminal takes a step, and none takes a step that started headless while the terminal was being prepared', async t => {
+  const answers = request => request.mode === 'plan'
+    ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do it' }, { role: 'Review', brief: 'Review it' }] })
+    : report({ status: 'done', summary: 'ok', files_changed: [], tests: '', memory: [] });
+  // The knowledge repository answers when the test lets it.
+  let gate = Promise.resolve();
+  const { open } = await knowledgeSetup(t, answers, () => 'same', undefined, kb => ({
+    knowledge: async () => { await gate; return { root: kb, context: `Team knowledge (read-only): ${kb}` }; }
+  }));
+  const chat = open();
+  await chat.send('Do it');
+  await settle(chat);
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  const runId = chat.snapshot().runs[0].id;
+  const said = role => chat.snapshot().entries.filter(entry => entry.text.startsWith(`${role} continues in a terminal`)).length;
+
+  // A click in the view and an MCP client at the same time: one terminal opens, the other is refused.
+  const both = await Promise.allSettled([chat.startTerminalStep(runId), chat.startTerminalStep(runId)]);
+  assert.deepEqual(both.map(result => result.status).sort(), ['fulfilled', 'rejected']);
+  assert.match(both.find(result => result.status === 'rejected').reason.message, /Implement is open in a terminal/);
+  assert.equal(said('Implement'), 1);
+  await chat.completeStep(runId);
+
+  // Review starts headless while its terminal waits for the knowledge repository: the terminal is refused.
+  let release;
+  gate = new Promise(resolve => { release = resolve; });
+  const opening = chat.startTerminalStep(runId);
+  const started = await chat.runStep(runId);
+  release();
+  await assert.rejects(opening, /Wait for the current run|changed while its terminal was being prepared/);
+  await started.finished;
+  const [run] = chat.snapshot().runs;
+  assert.equal(run.steps[1].status, 'done', 'the headless step is not taken over');
+  assert.equal(run.steps[1].summary, 'ok');
+  assert.equal(run.steps[1].knowledge, undefined);
+  assert.equal(said('Review'), 0);
+});
+
 test('a step continued in a terminal does not get a knowledge repository no rule can close, and the person reads why once', async t => {
   const answers = request => request.mode === 'plan'
     ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do it' }, { role: 'Review', brief: 'Review it' }] })

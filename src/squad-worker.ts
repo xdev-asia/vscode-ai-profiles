@@ -508,17 +508,21 @@ export function launch(
  * `systemFile`. Through cmd.exe (`script`) the task cannot be an argument either, so it joins the file and a
  * fixed sentence starts the session. Returns the arguments and the text to write to `systemFile`.
  *
- * `readDirs` are folders the session may read and not change, with the rules a headless worker gets (`readOnlyRules`).
- * The person can have any role edit, so the rules leave `cwd` open. A folder no rule can close (`cannotClose`) is
- * left out: the session does not get it. These options take several values each, so they come before the option
- * that ends with the task.
+ * `readDirs` are folders the session may read and not change, with the rules a headless worker gets (`readOnlyRules`
+ * and `gitPrintsOnly`). The person can have any role edit, so the rules leave `cwd` open. A folder no rule can close
+ * (`cannotClose`) is left out: the session does not get it. In the terminal the person approves commands, and may have
+ * allowed some for good, so no command may name such a folder at all: the session reads it with its read tools. With
+ * such a folder the permission mode is `default`, whatever the person's settings choose, so that no mode approves
+ * commands or edits there without asking. `--add-dir` and `--disallowedTools` take several values each, so they come
+ * after the option that takes one and before the option that ends with the task.
  */
 export function terminalArguments(
   step: { system: string; prompt: string; cwd?: string; readDirs?: readonly string[] }, systemFile: string, script: boolean
 ): { args: string[]; system: string } {
   const dirs = [...new Set(step.readDirs ?? [])].filter(dir => !cannotClose(dir, step.cwd));
-  const rules = readOnlyRules(dirs, step.cwd);
-  const read = [...dirs.flatMap(dir => ['--add-dir', dir]), ...(rules.length ? ['--disallowedTools', rules.join(',')] : [])];
+  const named = dirs.flatMap(dir => written(dir, process.platform).map(text => `Bash(*${text}*)`));
+  const rules = dirs.length ? [...readOnlyRules(dirs, step.cwd), ...named, gitPrintsOnly] : [];
+  const read = dirs.length ? ['--permission-mode', 'default', ...dirs.flatMap(dir => ['--add-dir', dir]), '--disallowedTools', rules.join(',')] : [];
   return script
     ? { args: [...read, '--append-system-prompt-file', systemFile, 'Start the task described in your instructions.'], system: `${step.system}\n\nYour task:\n${step.prompt}` }
     : { args: [...read, '--append-system-prompt-file', systemFile, step.prompt], system: step.system };
