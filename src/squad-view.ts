@@ -1410,7 +1410,8 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     try {
       const file = join(folder, 'system.md');
       // What a .cmd install cannot be given is refused before the step is marked as in a terminal: the task travels in
-      // the file, and startTerminalStep leaves out a knowledge repository whose path cmd.exe would read.
+      // the file, startTerminalStep leaves out a knowledge repository whose path cmd.exe would read, and the other
+      // arguments (the permission mode, the rules over that folder) are fixed text or written from its path.
       launch(executable, ['--append-system-prompt-file', file]);
       const step = await this.teamChat.startTerminalStep(id, brief, script);
       const { args, system } = terminalArguments(step, file, script);

@@ -59,7 +59,8 @@ const notUsed = {
   changed: 'The knowledge repository is not used: its include patterns or entry file differ from what was chosen.',
   unusable: 'The knowledge repository is not used: the include patterns of its setting are not usable.',
   'not-chosen': 'The knowledge repository is not used: its setting names another folder than the one chosen in this workspace.',
-  'no-folder': 'The knowledge repository is not used: the folder its setting names is not in this workspace.'
+  'no-folder': 'The knowledge repository is not used: the folder its setting names is not in this workspace.',
+  unset: 'The knowledge repository is not used: its setting was removed after a folder was chosen in this workspace.'
 };
 const sentence = /paths and titles of its documents are sent there, not their content/;
 
@@ -428,6 +429,9 @@ test('the line of the Squad view: Update for a clone that is only behind, Choose
   assert.deepEqual(window.knowledgeLine(), { text: notUsed['not-chosen'], action: 'choose' });
   window.set(setting, { ...agreed, folder: 'gone' });
   assert.deepEqual(window.knowledgeLine(), { text: notUsed['no-folder'], action: 'choose' });
+  // Or it removes the setting.
+  window.set(setting, undefined);
+  assert.deepEqual(window.knowledgeLine(), { text: notUsed.unset, action: 'choose' });
   window.set(setting, agreed);
   assert.equal(window.knowledgeLine(), undefined);
 
@@ -436,9 +440,16 @@ test('the line of the Squad view: Update for a clone that is only behind, Choose
   window.set(setting, { ...agreed, include: ['**/*'] });
   assert.equal(window.knowledgeLine(), undefined);
   window.trusted = true;
+  // Choose, then None: nothing is chosen here any more.
+  window.pick = items => items.find(item => item.label === 'None');
+  await window.choose();
+  assert.equal(window.config[setting], undefined);
+  assert.equal(window.knowledgeLine(), undefined);
   const never = open(t, [['kb', repo.kb]], { config: { [setting]: agreed } });
   assert.equal(never.knowledgeLine(), undefined);
   never.set(setting, { ...agreed, folder: 'gone' });
+  assert.equal(never.knowledgeLine(), undefined);
+  never.set(setting, undefined);
   assert.equal(never.knowledgeLine(), undefined);
 });
 

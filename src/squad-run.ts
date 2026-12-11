@@ -900,11 +900,19 @@ export async function startTerminalStep(chat: SquadChat, id: unknown, briefInput
   const open = closed ?? (knowledge && look === undefined ? 'unchecked' : undefined);
   const told = open ? undefined : knowledge;
   const key = knowledge && open ? `${open}:${knowledge.root}` : '';
-  const say = open && !chat.withheld.has(key) ? knowledgeWithheld[open] : undefined;
-  if (say) chat.withheld.add(key);
   await chat.updateRun(record.id, (saved, state) => {
-    Object.assign(saved.steps[index], { brief, status: 'terminal', knowledge: told && look !== undefined ? { root: told.root, look } : undefined });
-    if (say) state.entries.push({ author: 'Squad', text: say });
+    // While the above was awaited, another click, an MCP client, or a headless start may have taken the step.
+    chat.requireRunIdle(record.id);
+    const now = saved.steps[index];
+    if (saved.status !== 'active' || chat.currentStep(saved) !== index || now.status !== step.status) {
+      chat.requireNotInTerminal(now);
+      throw new Error(`${step.role} changed while its terminal was being prepared. Look at the run, then try again.`);
+    }
+    Object.assign(now, { brief, status: 'terminal', knowledge: told && look !== undefined ? { root: told.root, look } : undefined });
+    if (open && !chat.withheld.has(key)) {
+      chat.withheld.add(key);
+      state.entries.push({ author: 'Squad', text: knowledgeWithheld[open] });
+    }
     state.entries.push({ author: 'Squad', run: record.id, text: `${step.role} continues in a terminal with ${agent.name}. Click Mark step done when you finish.` });
   });
   const given: TerminalKnowledge = told ? { given: true, folder: told.root } : { given: false, reason: open ? knowledgeWithheld[open] : 'No knowledge repository is in use in this window.' };
