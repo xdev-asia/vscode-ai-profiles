@@ -1,48 +1,52 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
 import type { Memento } from 'vscode';
 import { Accounts, type Account } from './accounts';
 import { chat } from './core';
 import type { HolderState } from './git-bash-holder';
-import { isRole, roles, SquadStore, type Role } from './squad';
+import { roles, SquadStore, type Role } from './squad';
 import { SquadCustomizations, type Skill } from './squad-customizations';
 import { taskSkillRule, taskSkills } from './default-skills';
 import type { SquadArtifacts } from './squad-artifacts';
-import { redactSecrets } from './observe';
-import { healthy, type DeployProgress, type DeployState } from './deploy-link';
-import { deliveryCheck, overrideActions, repoName, runCheckState, shownCheck, type RunCheck } from './run-check';
+import type { DeployProgress } from './deploy-link';
+import { shownCheck, type RunCheck } from './run-check';
 import { SquadMemory } from './squad-memory';
-import { limited, maskValues, outputTail, readService, waitReady, type ServiceRead } from './squad-services';
-import { preflight, type PreflightFinding, type PreflightTask } from './squad-preflight';
-import { sessionFolder } from './squad-storage';
-import { readCodexTranscript, readTranscript, type TranscriptItem } from './squad-transcript';
-import { namedFirst, suggestRepository } from './squad-codegraph';
+import type { ServiceRead } from './squad-services';
+import type { PreflightFinding } from './squad-preflight';
+import type { TranscriptItem } from './squad-transcript';
+import { namedFirst } from './squad-codegraph';
 import {
-  cannotClose, editsFiles, limitReached, parseGateOutput, parsePlanOutput, parseWorkerOutput, sameFolder, shellProblem, shellStuck, summaryLimit, withTrailers, workerEffort,
-  workerEfforts, workerModel, type DroppedCommand, type WorkerActivity, type WorkerMode, type WorkerRequest, type WorkerResult
+  cannotClose, editsFiles, parsePlanOutput, parseWorkerOutput, sameFolder, type DroppedCommand, type WorkerActivity, type WorkerMode, type WorkerRequest
 } from './squad-worker';
 import type { FileChange, PushResult } from './squad-worktree';
 import { terminalProfileId, terminalProviders, type TerminalProfile, type TerminalProvider } from './terminal-profiles';
-import { closingReference, issueBrief, requirementsDraft, type IssueRef } from './sdlc-issues';
-import { parseSpec, specBrief, specPathOf, specRequirementsDraft, type SpecSource } from './spec-kit';
+import type { SpecSource } from './spec-kit';
+import { stagesOf, type EvidenceFile, type GateFrom, type RunGate, type StageRecord, type TraceRun, type VerifyCheck, type Workflow, type WorkflowStage } from './workflow';
 import {
-  evidenceFile, parseRequirements, releaseComment, stagesOf, verifyReport, workflowBriefLimit, workflowOutputLimit, workflowReport, workflowStage, workflowText,
-  workflowTitle, type EvidenceFile, type GateFrom, type RunGate, type StageKind, type StageRecord, type TraceRun, type VerifyCheck, type Workflow, type WorkflowStage
-} from './workflow';
-import {
-  addGate, approvers, archiveChat, chatPromptLimit, checksStopped, claudeAgent, claudeAlias, defaultSquadOptions, disposableRun, formatCost, formatTokens, gateChanges,
-  gitAnswer, heartbeatMs, historyLimit, inVsCode, limitMemoryMs, liveItems, normalizeRun, parallelLimit, poolModes, responseLimit, runLimit, runName, runTitle,
-  ServiceFailure, settledAt, shorten, sinceLead, squadMetrics, staleMs, stepLogLimit, stoppedWork, storageKey, tokensUsed, usableAccounts, venvNotes, workerCli,
-  workerProviders, workerRoles, type ActiveRun, type Agent, type AgentKind, type CliAgent, type CombinedRun, type GateOrigin, type GateVerdict, type InFlight, type Job,
-  type LeadSession, type LegacyRun, type Plan, type RunRecord, type RunService, type RunSession, type RunStep, type RunTree, type SquadChatEntry, type SquadDelivery,
-  type SquadNotion, type SquadObserve, type SquadOptions, type SquadSpecKit, type SquadTeamRequests, type StartedRun, type StepActivity, type StepGate, type StepStatus,
-  type Thread, type WorkerHost, type WorkerRole
+  approvers, archiveChat, chatPromptLimit, claudeAgent, defaultSquadOptions, disposableRun, formatCost, formatTokens, heartbeatMs, liveItems, normalizeRun, parallelLimit,
+  poolModes, responseLimit, runName, runTitle, settledAt, shorten, sinceLead, squadMetrics, staleMs, stepLogLimit, storageKey, tokensUsed, workerCli, workerProviders,
+  workerRoles, type ActiveRun, type Agent, type AgentKind, type CliAgent, type GateOrigin, type GateVerdict, type InFlight, type Job, type LeadSession, type LegacyRun,
+  type Plan, type RunRecord, type RunService, type RunSession, type RunStep, type RunTree, type SquadChatEntry, type SquadDelivery, type SquadNotion, type SquadObserve,
+  type SquadOptions, type SquadSpecKit, type SquadTeamRequests, type StartedRun, type StepActivity, type StepStatus, type Thread, type WorkerHost
 } from './squad-types';
+import { dataNote, knowledgeChanged, knowledgeWithheld, readOnlyGitNote, roleInstructions, textOnly, workerText } from './squad-prompts';
 import {
-  artifactNote, dataNote, gateEvidence, headlessFor, knowledgeChanged, knowledgeWithheld, readOnlyGitNote, roleInstructions, textOnly, withNotices, workerInstructions,
-  workerText
-} from './squad-prompts';
+  approveStage, commentOnIssue, currentStage, draftStage, evidenceFileOf, keepEvidence, linkedRuns, onDidRelease, planStage, resetWorkflow, stageBy, stageRequest,
+  startWorkflow, startWorkflowFromSpec, submitStageDraft, traceRuns, verifyStage, withIssue, workflowReportOf
+} from './squad-workflow';
+import {
+  approve, assignPool, checkJobs, checkSetup, discard, holderState, parsePlan, poolCandidates, poolProfiles, recordPlan, requirePlan, setupFor, setupOf, startSetup,
+  submitPlan, untilStopped, watchSetup
+} from './squad-plan';
+import {
+  activeRun, afterStep, briefFrom, closeRun, commitMessage, completeStep, currentStep, executeStep, finish, gateStep, noteProblem, requireNotChecking, requireNotInTerminal,
+  runStep, saveService, serviceEnv, serviceFor, serviceForChecks, setupTree, skipStep, startService, startTerminalStep, stepActivity, stepContext, stopServices, successor,
+  transcript, treeFor, updateRun, verifyRun, workerCommands
+} from './squad-run';
+import {
+  changes, combinable, combine, discardFile, gateBy, recordDeploy, recordDeployProgress, recordHealth, recordMerge, recordOverride, recordPush, recordResolved, repoFolder,
+  requestChanges, resolveConflicts, runTree, wholeMerged, worktreeRun
+} from './squad-merge';
 
 export {
   checksStopped, chatPromptLimit, approvers, poolModes, limitActions, defaultSquadOptions, parallelLimit, approvalSettings, webBy, workerProviders, workerCli, venvNotes,
@@ -55,17 +59,18 @@ export {
 export { dataNote } from './squad-prompts';
 
 export class SquadChat {
-  private readonly released = new Set<(workflowId: string) => void>();
-  /** The check of the setup for the pending plan, by plan id. Never saved: the shell fault comes and goes. */
-  private readonly setups = new Map<string, { findings?: PreflightFinding[]; work: Promise<PreflightFinding[]>; probe?: Promise<boolean> }>();
-  /** Work in flight in this window: at most one chat request (key '') and one step per run (key: the run id). */
-  private readonly working = new Map<string, ActiveRun>();
+  /** @internal */ readonly released = new Set<(workflowId: string) => void>();
+  /** The check of the setup for the pending plan, by plan id. Never saved: the shell fault comes and goes. @internal */
+  readonly setups = new Map<string, { findings?: PreflightFinding[]; work: Promise<PreflightFinding[]>; probe?: Promise<boolean> }>();
+  /** Work in flight in this window: at most one chat request (key '') and one step per run (key: the run id). @internal */
+  readonly working = new Map<string, ActiveRun>();
   /**
    * The runs whose verify commands run now, in this window. Run Checks and xdev_squad_verify keep the promise of the
    * result and what stops them; the Verify stage of a workflow holds its runs with neither, and is stopped as a chat request.
    * This, and not a flag saved on the run, says that checks are running: a window that was closed left its flag behind.
+   * @internal
    */
-  private readonly verifying = new Map<string, { controller?: AbortController; work?: Promise<VerifyCheck[]> }>();
+  readonly verifying = new Map<string, { controller?: AbortController; work?: Promise<VerifyCheck[]> }>();
   /** The work the panel shows first. */
   private get active(): ActiveRun | undefined {
     return this.working.values().next().value;
@@ -74,12 +79,12 @@ export class SquadChat {
   private heartbeat?: ReturnType<typeof setInterval>;
   /** Identifies this window, so other windows sharing the state can tell its runs apart. */
   private readonly owner = randomUUID();
-  private workflowIssue?: { id: string; step: number; text: string };
+  /** @internal */ workflowIssue?: { id: string; step: number; text: string };
   private writes = Promise.resolve();
   /** Counts Stop run presses, so an automatic start does not continue after one. */
   private stops = 0;
-  /** When each account last reached its usage limit in this window, by account id. */
-  private readonly limited = new Map<string, number>();
+  /** When each account last reached its usage limit in this window, by account id. @internal */
+  readonly limited = new Map<string, number>();
   /** The knowledge folders this window already said it kept from a worker, with the reason, so it is said once. */
   private readonly withheld = new Set<string>();
   readonly customizations: SquadCustomizations;
@@ -97,9 +102,9 @@ export class SquadChat {
   constructor(
     private readonly storage: Memento,
     private readonly accounts: Accounts,
-    private readonly squad: SquadStore,
-    private readonly changed: () => void,
-    private readonly host?: WorkerHost,
+    /** @internal */ readonly squad: SquadStore,
+    /** @internal */ readonly changed: () => void,
+    /** @internal */ readonly host?: WorkerHost,
     /** Documents shared by every account of the project. Absent in windows without a place to keep them. */
     readonly artifacts?: SquadArtifacts
   ) {
@@ -170,131 +175,6 @@ export class SquadChat {
         };
       })
     };
-  }
-
-  /**
-   * The check of the setup for the pending plan: its findings, 'running' while the host works them out, or undefined
-   * when the host cannot check. It starts once per plan, also for a plan from Lead; approving checks again.
-   */
-  setupOf(planId: string, start = true): PreflightFinding[] | 'running' | undefined {
-    if (!this.host?.preflight) return undefined;
-    let entry = this.setups.get(planId);
-    // A read starts nothing: what is in memory, or nothing.
-    if (!entry && !start) return undefined;
-    if (!entry) {
-      const plan = this.read().plan;
-      if (!plan || plan.id !== planId) return undefined;
-      void this.startSetup(plan, plan.jobs);
-      entry = this.setups.get(planId)!;
-    }
-    return entry.findings ?? 'running';
-  }
-
-  /** Starts the check of the pending plan when none has run in this window yet. The Squad view calls it before it draws the card. */
-  watchSetup(): void {
-    const plan = this.read().plan;
-    if (plan) this.setupOf(plan.id);
-  }
-
-  /** Waits for `work`, and stops waiting (not the work) when `signal` is aborted. */
-  private untilStopped<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
-    if (!signal) return work;
-    return new Promise<T>((resolve, reject) => {
-      const stop = () => reject(signal.reason instanceof Error ? signal.reason : new Error('The approval was stopped.'));
-      if (signal.aborted) return stop();
-      signal.addEventListener('abort', stop, { once: true });
-      work.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
-    });
-  }
-
-  /** The findings of the pending plan, waiting up to `waitMs` for them; 'running' when they are not in by then. */
-  async setupFor(planId: string, waitMs: number): Promise<PreflightFinding[] | 'running' | undefined> {
-    const now = this.setupOf(planId);
-    if (now !== 'running') return now;
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      return await Promise.race([
-        this.setups.get(planId)!.work,
-        new Promise<'running'>(resolve => { timer = setTimeout(() => resolve('running'), waitMs); })
-      ]);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  /**
-   * Starts the check of the pending plan on these jobs. A check of the same plan that still runs gives its probe of the
-   * shell to this one, so approving while the first check waits starts no second probe.
-   */
-  private startSetup(plan: Pick<Plan, 'id'>, jobs: readonly Job[]): Promise<PreflightFinding[]> {
-    const previous = this.setups.get(plan.id);
-    const running = previous && previous.findings === undefined ? previous.probe : undefined;
-    for (const key of [...this.setups.keys()]) if (key !== plan.id) this.setups.delete(key);
-    const entry: { findings?: PreflightFinding[]; work: Promise<PreflightFinding[]>; probe?: Promise<boolean> } = { work: undefined as unknown as Promise<PreflightFinding[]> };
-    entry.work = this.checkJobs(jobs, entry, running).then(findings => {
-      entry.findings = findings;
-      if (this.setups.get(plan.id) === entry) this.changed();
-      return findings;
-    });
-    this.setups.set(plan.id, entry);
-    return entry.work;
-  }
-
-  /**
-   * The findings for the jobs of a plan, on the repositories and accounts they will really use. The shell is probed only
-   * when some job runs on Claude Code; briefs are read only for those jobs. A host that fails to answer gives none: the
-   * check never blocks a plan by failing.
-   */
-  private async checkJobs(
-    jobs: readonly Job[], entry: { probe?: Promise<boolean> }, running?: Promise<boolean>
-  ): Promise<PreflightFinding[]> {
-    const host = this.host;
-    if (!host?.preflight) return [];
-    try {
-      // Every job that works in a repository (Claude Code or Codex) has its services and checks looked at. Only a Claude
-      // Code worker has the allowed commands in its brief's reach and the shell that is probed.
-      const tasks: PreflightTask[] = jobs.map((job, index) => ({
-        role: job.role, task: index + 1, account: job.accountId,
-        ...(job.kind === 'claude' ? { repo: job.repo ?? '.' } : {}),
-        ...(workerCli(job) === 'claude' ? { brief: job.brief } : {})
-      }));
-      const repos = [...new Set(tasks.flatMap(task => task.repo ? [task.repo] : []))];
-      const probed = jobs.find(job => workerCli(job) === 'claude');
-      // Started before anything is waited for, so that a second check can take it over. It has its own signal and its own time
-      // limit: stopping one approval only stops that approval's wait.
-      if (probed && host.shellStuck) entry.probe = running ?? host.shellStuck(probed.repo ?? '.', new AbortController().signal).catch(() => false);
-      const [facts, directory] = await Promise.all([repos.length ? host.preflight(repos) : { repos: {} }, this.directory()]);
-      const stuck = entry.probe ? await entry.probe : false;
-      return preflight({ tasks, repos: facts.repos, ...(stuck ? { shell: { stuck } } : {}), holder: this.holderState(), accountsAvailable: usableAccounts(directory) });
-    } catch {
-      return [];
-    }
-  }
-
-  /** What the host says about the Git Bash holder; nothing from a host that cannot say. Reads a state, starts nothing. */
-  private holderState(): HolderState | undefined {
-    try {
-      return this.host?.gitBashHolder?.();
-    } catch {
-      return undefined;
-    }
-  }
-
-  /** The same list for the workspace, without a plan: every repository, and the accounts of the roles instead of the tasks'. */
-  async checkSetup(signal: AbortSignal = new AbortController().signal): Promise<{ repositories: string[]; findings: PreflightFinding[] }> {
-    const host = this.host;
-    if (!host?.preflight) return { repositories: [], findings: [] };
-    const repositories = host.repositories ? await host.repositories() : ['.'];
-    if (!repositories.length) return { repositories, findings: [] };
-    const directory = await this.directory();
-    const pool = this.poolProfiles(directory, this.options());
-    const seats = (['Implement', 'Review'] as const).map(role => ({ role, agent: this.agentFor(role, directory) }));
-    // With an account pool the pool chooses each task's account, so the roles' own accounts do not say.
-    const tasks: PreflightTask[] = pool.length ? [] : seats.map(({ role, agent }) => ({ role, account: agent?.id }));
-    const claude = pool.length ? pool.some(profile => profile.provider === 'claude')
-      : [...seats.map(seat => seat.agent), this.agentFor('Tests', directory)].some(agent => agent && workerCli({ kind: agent.kind, accountId: agent.id }) === 'claude');
-    const [facts, stuck] = await Promise.all([host.preflight(repositories), claude && host.shellStuck ? host.shellStuck(repositories[0], signal).catch(() => false) : false]);
-    return { repositories, findings: preflight({ workspace: true, tasks, repos: facts.repos, ...(stuck ? { shell: { stuck } } : {}), holder: this.holderState(), accountsAvailable: usableAccounts(directory) }) };
   }
 
   /** The other window's run when its heartbeat is recent. */
@@ -509,190 +389,6 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     return (await Promise.all(steps.map(step => step.finished))).flat();
   }
 
-  /**
-   * The enabled accounts named in `poolAccounts`, Claude Code ones first. With no names: every enabled account of
-   * `provider`. A Codex account is among them only when it is named or asked for, because its commands are
-   * confined by Codex's sandbox and not by the allowed list: a name that a Claude Code account also has means
-   * that Claude Code account, and the Codex one is then named by its id.
-   */
-  private poolCandidates(directory: { terminals: TerminalProfile[] }, options: SquadOptions, provider: TerminalProvider = 'claude'): TerminalProfile[] {
-    const wanted = new Set(options.poolAccounts.map(name => name.trim()).filter(Boolean));
-    const claudeNames = new Set(directory.terminals.filter(profile => profile.provider === 'claude').map(profile => profile.name));
-    const named = (profile: TerminalProfile) => wanted.has(terminalProfileId(profile))
-      || (wanted.has(profile.name) && (profile.provider === 'claude' || !claudeNames.has(profile.name)));
-    const listed = directory.terminals.filter(profile => !profile.disabled && (wanted.size ? named(profile) : profile.provider === provider));
-    return [...listed.filter(profile => profile.provider === 'claude'), ...listed.filter(profile => profile.provider !== 'claude')];
-  }
-
-  /** The accounts in the account pool, or none when each role uses its own account. */
-  private poolProfiles(directory: { terminals: TerminalProfile[] }, options: SquadOptions): TerminalProfile[] {
-    return options.accountPool === 'role' || !this.host ? [] : this.poolCandidates(directory, options);
-  }
-
-  /**
-   * The account that takes over a worker step from `failed`, which has no usage left: an enabled account named in
-   * `poolAccounts`, or with no names another account of the same CLI. Lead's account comes after every other one,
-   * so an AI review of the step stays independent; before it, an account of the same CLI comes first, then the
-   * one with the most quota left. Undefined when the user did not ask for a switch, or when no account is left.
-   */
-  private async successor(failed: CliAgent, tried: ReadonlySet<string>): Promise<CliAgent | undefined> {
-    const options = this.options();
-    if (options.onLimit !== 'switch' || !this.host) return undefined;
-    const since = Date.now() - limitMemoryMs;
-    const candidates = this.poolCandidates(await this.directory(), options, failed.profile.provider).filter(profile => {
-      const id = terminalProfileId(profile);
-      return !tried.has(id) && (this.limited.get(id) ?? 0) < since;
-    });
-    const used = await Promise.all(candidates.map(profile => this.host?.quota?.(profile).catch(() => undefined)));
-    const leadSeat = this.squad.seat('Lead').account;
-    const other = (profile: TerminalProfile) => Number(profile.provider !== failed.profile.provider);
-    const lead = (profile: TerminalProfile) => Number(terminalProfileId(profile) === leadSeat);
-    const ranked = candidates.map((profile, index) => ({ profile, index, used: used[index] ?? 50 }))
-      // A reading of 100% means the account would stop at once too.
-      .filter(item => item.used < 100)
-      .sort((a, b) => lead(a.profile) - lead(b.profile) || other(a.profile) - other(b.profile) || a.used - b.used || a.index - b.index);
-    return ranked.length ? claudeAgent(ranked[0].profile) : undefined;
-  }
-
-  /**
-   * Spreads worker tasks over the pool: in turn ('roundRobin') or from the account with the most quota left
-   * ('quota'). Lead's account comes last when there are others, so an AI review of a step stays independent.
-   */
-  private async assignPool(jobs: Job[], pool: TerminalProfile[], options: SquadOptions): Promise<{ jobs: Job[]; cursor?: number }> {
-    const cursor = this.read().poolCursor ?? 0;
-    let order = pool.map((_, index) => pool[(cursor + index) % pool.length]);
-    if (options.accountPool === 'quota') {
-      const used = await Promise.all(pool.map(profile => this.host?.quota?.(profile).catch(() => undefined)));
-      order = pool.map((profile, index) => ({ profile, index, used: used[index] ?? 50 }))
-        .sort((a, b) => a.used - b.used || a.index - b.index).map(item => item.profile);
-    }
-    const leadSeat = this.squad.seat('Lead').account;
-    if (order.length > 1) order = [...order.filter(profile => terminalProfileId(profile) !== leadSeat), ...order.filter(profile => terminalProfileId(profile) === leadSeat)];
-    let next = 0;
-    const assigned = jobs.map(job => {
-      if (job.kind !== 'claude') return job;
-      const agent = claudeAgent(order[next++ % order.length]);
-      // A model chosen before the account was known is a Claude Code one; Codex keeps its own.
-      const { model, ...task } = job;
-      const keep = model && agent.profile.provider !== 'codex';
-      return { ...task, ...(keep ? { model } : {}), profile: agent.name, accountId: agent.id, revision: agent.revision, pooled: true };
-    });
-    return { jobs: assigned, cursor: options.accountPool === 'roundRobin' ? (cursor + next) % pool.length : undefined };
-  }
-
-  private recordPlan(
-    role: Role, agent: Agent, prompt: string, plan: ReturnType<typeof parsePlan>, fallback: string, run: ActiveRun, cost = 0,
-    planned: { repos?: string[]; code?: string; lead?: LeadSession; keepLead?: boolean; cursor?: number; tokens?: number } = {}
-  ): Promise<void> {
-    run.live = undefined;
-    return this.write(state => {
-      if (planned.keepLead) state.lead = planned.lead;
-      if (planned.cursor !== undefined) state.poolCursor = planned.cursor;
-      state.entries.push(this.reply(role, agent, plan?.reply ?? fallback, cost, planned.tokens));
-      if (plan?.jobs.length) {
-        const repos = planned.repos;
-        // Lead names a repository per task; otherwise suggest one from the task's own brief, then from the whole plan.
-        const overall = repos && suggestRepository(repos, [plan.reply, ...plan.jobs.map(job => job.brief), planned.code ?? '']);
-        const jobs = plan.jobs.map(job => job.kind !== 'claude' || !repos || job.repo ? job
-          : { ...job, repo: suggestRepository(repos, [job.brief]) ?? overall });
-        state.plan = { id: randomUUID(), prompt, jobs, repos, ...(plan.parallel ? { parallel: true } : {}) };
-        linkPlan(state);
-      }
-      if (!plan || plan.invalid) {
-        state.entries.push({ author: 'Squad', text: 'Lead did not return a valid plan. Ask again to generate tasks.' });
-      }
-    }, run);
-  }
-
-  /**
-   * Saves a plan written by a lead outside Squad, such as a Claude Code session connected through MCP.
-   * Each task runs under its own `account` when given (an enabled Claude Code account), otherwise under the
-   * account pool or the role's seat. Tasks keep the lead's order, and a role may appear more than once.
-   * Like a plan from Lead, nothing runs until the plan is approved.
-   */
-  async submitPlan(input: unknown, lead = 'External lead'): Promise<NonNullable<ReturnType<SquadChat['pendingPlan']>>> {
-    this.requireChatIdle();
-    const { request, summary, tasks, parallel, workflow: forWorkflow } = (input ?? {}) as { request?: unknown; summary?: unknown; tasks?: unknown; parallel?: unknown; workflow?: unknown };
-    if (parallel !== undefined && typeof parallel !== 'boolean') throw new Error('"parallel" is true or false.');
-    if (forWorkflow !== undefined && typeof forWorkflow !== 'boolean') throw new Error('"workflow" is true or false.');
-    if (forWorkflow && workflowStage(this.read().workflow)?.kind !== 'plan') throw new Error('The SDLC workflow is not at its Plan stage. Get the current workflow status.');
-    if (typeof request !== 'string' || !request.trim() || request.length > chatPromptLimit) throw new Error('Give the request the plan answers, up to 8,000 characters.');
-    if (typeof summary !== 'string' || !summary.trim() || summary.length > 4_000) throw new Error('Give a summary of the plan, up to 4,000 characters.');
-    if (!Array.isArray(tasks) || !tasks.length || tasks.length > 8) throw new Error('Give one to eight tasks.');
-    if (this.read().plan) throw new Error('Approve or discard the current plan first.');
-    const options = this.options();
-    const directory = await this.directory();
-    const pool = this.poolProfiles(directory, options);
-    const repositories = this.host ? await (this.host.repositories?.().catch(() => []) ?? Promise.resolve([])) : [];
-    const multiple = repositories.length > 1;
-    let jobs: Job[] = [];
-    for (const [index, raw] of tasks.entries()) {
-      const label = `Task ${index + 1}`;
-      const task = (raw && typeof raw === 'object' ? raw : {}) as { role?: unknown; brief?: unknown; repo?: unknown; account?: unknown };
-      const role = workerRoles.find(candidate => candidate === task.role);
-      if (!role) throw new Error(`${label}: choose a role from ${workerRoles.join(', ')}.`);
-      const brief = typeof task.brief === 'string' ? task.brief.trim() : '';
-      if (!brief || brief.length > 4_000) throw new Error(`${label}: write a brief of up to 4,000 characters.`);
-      let agent: Agent | undefined;
-      let pooled = false;
-      if (task.account !== undefined && task.account !== null && task.account !== '') {
-        const profile = directory.terminals.find(candidate => terminalProfileId(candidate) === task.account || candidate.name === task.account);
-        if (!profile) throw new Error(`${label}: ${shorten(String(task.account), 80)} is not a Claude Code or Codex account here. Call xdev_accounts_list.`);
-        if (profile.disabled) throw new Error(`${label}: the account ${profile.name} is disabled.`);
-        agent = claudeAgent(profile);
-        pooled = true;
-      } else agent = pool.length ? claudeAgent(pool[0]) : this.agentFor(role, directory);
-      if (!agent) throw new Error(`${label}: ${role} has no account. Give the task an "account", or the user assigns one under Roles or sets an account pool.`);
-      if (agent.kind === 'claude' && !this.host?.folder()) throw new Error('Open a workspace folder to use a Claude Code account in Squad.');
-      let repo: string | undefined;
-      if (agent.kind === 'claude' && repositories.length) {
-        const named = typeof task.repo === 'string' ? task.repo.trim().replace(/\/+$/, '') : '';
-        if (named && !repositories.includes(named)) throw new Error(`${label}: unknown repository ${shorten(named, 80)}. Choose from: ${repositories.slice(0, 40).join(', ')}.`);
-        repo = named || suggestRepository(repositories, [brief]);
-      }
-      const wanted = (task as { model?: unknown }).model;
-      const model = wanted === undefined || wanted === null || wanted === '' ? undefined : workerModel(wanted);
-      if (wanted !== undefined && wanted !== null && wanted !== '' && !model) throw new Error(`${label}: the model is an alias such as haiku, sonnet, or opus, or a model id.`);
-      if (model && agent.kind !== 'claude') throw new Error(`${label}: a model can be chosen only for a Claude Code or Codex account; ${agent.name} is an API profile with its own model.`);
-      if (model && agent.kind === 'claude' && agent.profile.provider === 'codex' && claudeAlias.test(model)) {
-        throw new Error(`${label}: ${model} is a Claude Code model, and ${agent.name} is a Codex account. Leave the model out, or name a Codex model.`);
-      }
-      const asked = (task as { effort?: unknown }).effort;
-      const effort = asked === undefined || asked === null || asked === '' ? undefined : workerEffort(asked);
-      if (asked !== undefined && asked !== null && asked !== '' && !effort) throw new Error(`${label}: the effort is one of ${workerEfforts.join(', ')}.`);
-      if (effort && agent.kind !== 'claude') throw new Error(`${label}: an effort can be chosen only for a Claude Code or Codex account; ${agent.name} is an API profile.`);
-      jobs.push({
-        role, brief, profile: agent.name, kind: agent.kind, accountId: agent.id, revision: agent.revision,
-        ...(repo ? { repo } : {}), ...(pooled ? { pooled } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {})
-      });
-    }
-    // Tasks without their own account share the pool, in turn or by quota, like a plan from Lead.
-    let cursor: number | undefined;
-    const open = jobs.filter(job => job.kind === 'claude' && !job.pooled);
-    if (open.length && pool.length) {
-      const assigned = await this.assignPool(open, pool, options);
-      cursor = assigned.cursor;
-      let next = 0;
-      jobs = jobs.map(job => job.kind === 'claude' && !job.pooled ? assigned.jobs[next++] : job);
-    }
-    await this.write(state => {
-      if (state.plan) throw new Error('Approve or discard the current plan first.');
-      if (cursor !== undefined) state.poolCursor = cursor;
-      state.chatId ??= randomUUID();
-      state.chatTime ??= Date.now();
-      state.chatTitle ??= runTitle(request);
-      state.entries.push({ author: 'You', text: request.trim(), to: 'Lead' });
-      state.entries.push({ author: 'Lead', profile: shorten(lead, 80), text: shorten(summary.trim(), responseLimit) });
-      state.plan = { id: randomUUID(), prompt: request.trim(), jobs, repos: multiple ? repositories : undefined, ...(parallel && jobs.length > 1 ? { parallel: true } : {}) };
-      if (forWorkflow && state.workflow && workflowStage(state.workflow)?.kind === 'plan') state.workflow.planning = true;
-      linkPlan(state);
-    });
-    this.changed();
-    // The plan is saved first; the findings come when the host has them.
-    this.setupOf(this.read().plan!.id);
-    return this.pendingPlan()!;
-  }
-
   /** Worker roles and the account each would use, for a lead that plans outside Squad. */
   async roster(): Promise<{ role: Role; account?: string; kind?: AgentKind }[]> {
     const directory = await this.directory();
@@ -700,1485 +396,6 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       const agent = this.agentFor(role, directory);
       return { role, ...(agent ? { account: agent.name, kind: agent.kind } : {}) };
     });
-  }
-
-  /**
-   * Approving a plan only prepares a run: its steps and, for Claude Code steps, one git worktree per
-   * repository the steps work in. No agent starts until the user runs a step.
-   * `repoInput` is one repository for every Claude Code step, or one entry per step (empty keeps the plan's).
-   * `origin` is where the yes was given; each run keeps it as the gate of its plan.
-   */
-  async approve(id: unknown, signal?: AbortSignal, approverInput: unknown = 'human', repoInput?: unknown, origin: GateOrigin = inVsCode): Promise<StartedRun> {
-    this.requireChatIdle();
-    const plan = this.requirePlan(id);
-    const approver = approvers.find(candidate => candidate === approverInput);
-    if (!approver) throw new Error('Choose who approves each step: human, ai+human, or ai.');
-    const directory = await this.directory();
-    for (const job of plan.jobs) this.verify(job, directory);
-    const headlessJobs = plan.jobs.some(job => job.kind === 'claude');
-    const folder = this.host?.folder();
-    if (headlessJobs && (!this.host || !folder)) throw new Error('Open a workspace folder to run Claude Code workers.');
-    const jobs = plan.jobs.map(job => ({ ...job }));
-    if (headlessJobs && this.host?.repositories) {
-      const repositories = await this.host.repositories();
-      if (!repositories.length) throw new Error('Claude Code workers need a git repository in this workspace.');
-      if (Array.isArray(repoInput) && repoInput.length > jobs.length) throw new Error('Choose a repository for each step.');
-      for (const [index, job] of jobs.entries()) {
-        if (job.kind !== 'claude') { delete job.repo; continue; }
-        const input = Array.isArray(repoInput) ? repoInput[index] : repoInput;
-        const chosen = typeof input === 'string' && input ? input : job.repo ?? (repositories.length === 1 ? repositories[0] : undefined);
-        if (!chosen || !repositories.includes(chosen)) {
-          throw new Error(jobs.filter(item => item.kind === 'claude').length > 1 ? `Choose the repository for ${job.role}.` : 'Choose the repository this run works in.');
-        }
-        job.repo = chosen;
-      }
-    }
-    // The shell fault comes and goes, so the setup is checked again now, on the repositories the person chose: a worker that
-    // cannot run a command is not paid for. Nothing is created before this refusal.
-    if (this.host?.preflight) {
-      const stops = (await this.untilStopped(this.startSetup(plan, jobs), signal)).filter(finding => finding.level === 'stop');
-      if (stops.length) throw new Error(`${stops.map(finding => finding.text).join(' ')} The plan stays pending.`);
-    }
-    // A parallel plan becomes one run per task, so each task has its own worktree and branch.
-    const groups = plan.parallel && jobs.length > 1 ? jobs.map(job => [job]) : [jobs];
-    const targetsOf = (group: Job[]) => [...new Set(group.flatMap(job => job.kind === 'claude' ? [job.repo ?? '.'] : []))];
-    // Squad keeps a fixed number of runs. The oldest runs make room only when their work is merged or pushed.
-    const overflow = (this.read().runs ?? []).slice(Math.max(0, runLimit - groups.length));
-    if (groups.length > runLimit || overflow.some(old => !disposableRun(old))) {
-      throw new Error(`Squad keeps ${runLimit} runs per project. Push, merge, or remove an older run before approving ${groups.length > 1 ? `a plan with ${groups.length} parallel tasks` : 'another plan'}.`);
-    }
-    if (groups.some(group => targetsOf(group).length)) await this.host?.checkDisk?.();
-
-    return this.launch('Preparing the run…', signal, state => {
-      if (state.plan?.id !== plan.id) throw new Error('This plan is no longer available.');
-      state.plan = undefined;
-      state.entries.push({ author: 'Squad', text: 'Plan approved.' });
-    }, async run => {
-      const linkRuns = (state: Thread, ids: string[]) => {
-        const workflow = state.workflow;
-        if (!workflow || workflow.planId !== plan.id || workflowStage(workflow)?.kind !== 'plan') return;
-        workflow.planId = undefined;
-        workflow.runs = ids;
-        completeStage(state, workflow, planResult(plan, jobs), 'auto');
-      };
-      for (const old of overflow) await this.disposeRun(old);
-      const records: RunRecord[] = [];
-      const batch = groups.length > 1 ? randomUUID() : undefined;
-      const made: RunTree[] = [];
-      const setupNotes: string[] = [];
-      let ready = false;
-      try {
-        for (const group of groups) {
-          const targets = targetsOf(group);
-          const runId = randomUUID();
-          const trees: RunTree[] = [];
-          if (targets.length) {
-            run.status = groups.length > 1 ? `Preparing git worktrees for ${groups.length} runs…`
-              : targets.length > 1 ? `Preparing ${targets.length} git worktrees…` : 'Preparing a git worktree…';
-            this.changed();
-            if (!ready) await this.host!.prepare?.();
-            ready = true;
-            for (const [index, target] of targets.entries()) {
-              const source = this.host!.repositoryPath ? this.host!.repositoryPath(target) : target !== '.' ? join(folder!, target) : folder!;
-              if (!source) throw new Error(`The repository ${shorten(target, 80)} is no longer in this workspace.`);
-              const worktree = await this.host!.worktrees.create(source, runId,
-                targets.length > 1 ? `${index + 1}-${target.split('/').at(-1)}` : undefined, this.host!.baseBranch?.(target));
-              made.push({ ...worktree, target });
-              if (worktree.fallbackFrom) {
-                setupNotes.push(`${targets.length > 1 ? `${repoName(target)}: ` : ''}${worktree.fallbackFrom} does not exist; started from ${worktree.source ?? 'the remote default branch'}`);
-              }
-              const prepared = await this.host!.worktrees.setup?.(worktree, this.host!.worktreeLinks?.() ?? [])
-                .catch((error: Error) => ({ notes: [error.message], linked: [] as string[] }));
-              trees.push({ ...worktree, target, ...(prepared?.linked.length ? { linked: prepared.linked } : {}) });
-              setupNotes.push(...[...prepared?.notes ?? [], ...venvNotes(prepared?.linked ?? [])].map(note => targets.length > 1 ? `${repoName(target)}: ${note}` : note));
-            }
-          }
-          records.push({
-            id: runId, request: plan.prompt, prompt: shorten(groups.length > 1 ? `${group[0].role}: ${group[0].brief}` : plan.prompt, 500),
-            time: Date.now(), status: 'active', approver, costUsd: 0, ...(batch ? { title: group[0].brief, batch } : {}),
-            sessions: [], steps: group.map(job => ({ ...job, status: 'pending' })), ...(trees.length ? { trees } : {})
-          });
-        }
-      } catch (error) {
-        for (const tree of made) await this.host!.worktrees.remove(tree).catch(() => undefined);
-        throw error;
-      }
-      const runId = records[0].id;
-      const trees = records[0].trees ?? [];
-      // The person is the one git names where the run works; a run without a worktree is asked in the workspace folder.
-      const names = new Map<string, Promise<string | undefined>>();
-      for (const record of records) addGate(record, 'plan', await this.gateBy(origin, record.trees?.[0]?.repo ?? folder, names));
-      await this.write(state => {
-        state.runs = [...records, ...(state.runs ?? [])].slice(0, runLimit);
-        linkRuns(state, records.map(record => record.id));
-        if (records.length > 1) {
-          const branches = records.flatMap(record => (record.trees ?? []).slice(0, 1).map(tree => tree.branch));
-          state.entries.push({
-            author: 'Squad', run: runId,
-            text: `${records.length} runs are ready, one for each task${branches.length ? `, each on its own branch in a separate worktree (${branches.join(', ')}); your checkout is not changed` : ''}. Nothing has run yet. Start them under Worker runs; up to ${this.options().maxParallel} work at the same time, and each run is reviewed and merged on its own.${setupNotes.length ? ` Setup: ${[...new Set(setupNotes)].join('; ')}.` : ''}`
-          });
-          return;
-        }
-        const branch = trees[0]?.branch;
-        const from = trees[0]?.source ? ` from ${trees[0].source}` : '';
-        state.entries.push({
-          author: 'Squad', run: runId,
-          text: `${!branch ? '' : trees.length > 1
-            ? `Branch ${branch} is ready${from} in ${trees.length} repositories (${trees.map(tree => repoName(tree.target)).join(', ')}), each in a separate worktree; your checkouts are not changed. `
-            : `Branch ${branch} is ready${from} in a separate worktree; your checkout is not changed. `}Nothing has run yet. Start each step under Worker runs: run it, open it in a terminal, or skip it.${setupNotes.length ? ` Setup: ${setupNotes.join('; ')}` : ''}`
-        });
-      }, run);
-    });
-  }
-
-  /**
-   * What a worker did in one headless session of a run: the newest session when none is named. Read from the
-   * session file Claude Code or Codex keeps in the account's folder; nothing else of that folder is read.
-   */
-  async transcript(id: unknown, sessionInput?: unknown): Promise<{ session: RunSession; items: TranscriptItem[] }> {
-    const record = this.run(id);
-    if (!record) throw new Error('This run is no longer available.');
-    const session = sessionInput === undefined || sessionInput === null || sessionInput === ''
-      ? record.sessions.at(-1) : record.sessions.find(candidate => candidate.sessionId === sessionInput);
-    if (!session) throw new Error(record.sessions.length ? 'This run has no session with that id.' : 'This run has no headless session yet.');
-    if (!/^[\w-]{1,80}$/.test(session.sessionId)) throw new Error('This session id cannot be read.');
-    const tree = record.trees?.find(candidate => candidate.target === session.repo) ?? record.trees?.[0];
-    const profile = (await this.host?.profiles() ?? []).find(candidate => terminalProfileId(candidate) === session.profileId);
-    if (!tree || !profile) throw new Error('The worktree or the account of this session was removed.');
-    if (profile.provider === 'codex') return { session, items: await readCodexTranscript(profile.configDir, session.sessionId, tree.path) };
-    if (profile.provider !== 'claude') throw new Error(`A transcript can be shown for Claude Code and Codex sessions only. Resume this ${terminalProviders[profile.provider].name} session in a terminal to read it.`);
-    return { session, items: await readTranscript(join(sessionFolder(profile.configDir, tree.path), `${session.sessionId}.jsonl`), tree.path) };
-  }
-
-  /**
-   * What a step of a run is doing or did, for watching it: the tool calls of the step while it works in this
-   * window, else the transcript of the last session of its role. Without a step: the current one, or the last.
-   */
-  async stepActivity(id: unknown, stepInput?: unknown): Promise<StepActivity> {
-    const record = this.run(id);
-    if (!record) throw new Error('This run is no longer available.');
-    const current = record.status === 'active' ? this.currentStep(record) : -1;
-    const index = typeof stepInput === 'number' && Number.isInteger(stepInput) ? stepInput : current >= 0 ? current : record.steps.length - 1;
-    const step = record.steps[index];
-    if (!step) throw new Error('This run has no such step.');
-    const job = this.working.get(record.id);
-    const working = Boolean(job) && index === current;
-    const base = {
-      runId: record.id, step: index, title: runName(record), role: step.role, account: step.profile, status: step.status, working, brief: step.brief,
-      ...(step.summary ? { summary: step.summary } : {}), ...(step.status === 'blocked' && step.question ? { question: step.question } : {})
-    };
-    if (working && job?.live) {
-      const { since, reads, edits, commands, problems } = job.live;
-      return { ...base, source: 'live', since, counts: { reads, edits, commands, problems: problems ?? 0 }, total: job.logged ?? 0, items: job.log ?? [] };
-    }
-    const session = [...record.sessions].reverse().find(candidate => candidate.role === step.role && (!step.repo || !candidate.repo || candidate.repo === step.repo));
-    if (!session) return { ...base, source: 'none', total: 0, items: [] };
-    try {
-      const { items } = await this.transcript(record.id, session.sessionId);
-      return {
-        ...base, source: 'session', sessionId: session.sessionId, total: items.length,
-        items: items.map((item, at) => ({ n: at + 1, kind: item.kind, text: item.text, ...(item.time ? { time: item.time } : {}) })).slice(-stepLogLimit)
-      };
-    } catch (error) {
-      return { ...base, source: 'none', total: 0, items: [], note: error instanceof Error ? error.message : 'The session could not be read.' };
-    }
-  }
-
-  /** The finished, committed runs that can be combined with this one: the other tasks of its parallel plan. */
-  combinable(id: unknown): RunRecord[] {
-    const record = this.run(id);
-    if (!record?.batch) return [];
-    const ready = (this.read().runs ?? []).filter(candidate => candidate.batch === record.batch && candidate.status !== 'active'
-      && !candidate.combined && !candidate.combinedInto && (candidate.trees ?? []).some(tree => tree.commit && !tree.merged));
-    // The runs of a plan are kept in the order of its tasks, which is the order they are merged in.
-    return ready.length > 1 && ready.some(candidate => candidate.id === record.id) ? ready : [];
-  }
-
-  /**
-   * Combines finished runs into a new run: one worktree per repository on a new branch, into which each run's
-   * branch is merged in turn. A run whose changes conflict with those merged before it is left out, with the
-   * files named, and nothing of it stays in the new branch. The new run gets a Review and a Tests step when
-   * those roles have an account, so the changes are checked together; like every run, nothing is merged into
-   * your checkout or pushed.
-   */
-  async combine(input: unknown, signal?: AbortSignal): Promise<StartedRun> {
-    this.requireChatIdle();
-    const ids = Array.isArray(input) ? [...new Set(input.map(String))] : this.combinable(input).map(record => record.id);
-    if (ids.length < 2) throw new Error('Choose at least two finished runs to combine.');
-    if (ids.length > 8) throw new Error('Combine at most eight runs at a time.');
-    const sources = ids.map(id => {
-      const record = this.run(id);
-      if (!record) throw new Error('One of the runs is no longer available.');
-      if (record.status === 'active' || this.busyRun(record.id)) throw new Error(`Finish the run “${runName(record)}” before combining it.`);
-      if (record.combined) throw new Error(`“${runName(record)}” is itself a combined run.`);
-      if (!(record.trees ?? []).some(tree => tree.commit)) throw new Error(`The run “${runName(record)}” has no committed changes.`);
-      return record;
-    });
-    const mergeBranch = this.host?.worktrees.mergeBranch?.bind(this.host.worktrees);
-    if (!this.host || !mergeBranch) throw new Error('This window cannot combine runs.');
-    const host = this.host;
-    const targets = [...new Set(sources.flatMap(record => (record.trees ?? []).filter(tree => tree.commit).map(tree => tree.target)))];
-    // The combined run is one more run. When the list is full, the oldest run whose work is merged or pushed makes room.
-    const kept = this.read().runs ?? [];
-    const spare = kept.length >= runLimit ? [...kept].reverse().find(old => !ids.includes(old.id) && disposableRun(old)) : undefined;
-    if (kept.length >= runLimit && !spare) {
-      throw new Error(`Squad keeps ${runLimit} runs per project. Push, merge, or remove an older run before combining.`);
-    }
-    await host.checkDisk?.();
-    const directory = await this.directory();
-
-    return this.launch(`Combining ${sources.length} runs…`, signal, () => undefined, async run => {
-      if (spare) await this.disposeRun(spare);
-      const runId = randomUUID();
-      const trees: RunTree[] = [];
-      const results: CombinedRun[] = sources.map(record => ({ run: record.id, title: runName(record), branch: record.trees?.find(tree => tree.commit)?.branch ?? '', merged: false }));
-      try {
-        await host.prepare?.();
-        for (const [index, target] of targets.entries()) {
-          const first = sources.flatMap(record => record.trees ?? []).find(tree => tree.target === target && tree.commit)!;
-          // The new branch starts where the runs started, so each merge brings in exactly that run's changes.
-          const worktree = await host.worktrees.create(first.repo, runId, targets.length > 1 ? `${index + 1}-${target.split('/').at(-1)}` : undefined, first.base);
-          trees.push({ ...worktree, target });
-          for (const [position, record] of sources.entries()) {
-            const tree = (record.trees ?? []).find(candidate => candidate.target === target && candidate.commit);
-            if (!tree) continue;
-            run.status = `Merging ${results[position].title.slice(0, 60)}…`;
-            this.changed();
-            const outcome = await mergeBranch(worktree, tree.branch, `Merge ${results[position].title}`);
-            // A run counts as merged only when it merged in every repository it changed.
-            if (outcome.merged) results[position].merged = !results[position].conflicts;
-            else {
-              const files = outcome.conflicts.map(file => targets.length > 1 ? `${repoName(target)}/${file}` : file);
-              results[position] = { ...results[position], merged: false, conflicts: [...(results[position].conflicts ?? []), ...files] };
-            }
-          }
-          const prepared = await host.worktrees.setup?.(worktree, host.worktreeLinks?.() ?? []).catch(() => undefined);
-          if (prepared?.linked.length) trees[trees.length - 1] = { ...trees[trees.length - 1], linked: prepared.linked };
-        }
-        if (!results.some(result => result.merged)) throw new Error('None of the runs could be merged.');
-      } catch (error) {
-        for (const tree of trees) await host.worktrees.remove(tree).catch(() => undefined);
-        throw error;
-      }
-      const merged = results.filter(result => result.merged);
-      const left = results.filter(result => !result.merged);
-      const summary = merged.map(result => result.title).join('; ');
-      // Review and Tests look at the changes together, which no single run did.
-      const steps: RunStep[] = [];
-      for (const role of ['Review', 'Tests'] as const) {
-        const agent = this.agentFor(role, directory);
-        if (!agent) continue;
-        const brief = role === 'Review'
-          ? `These changes were made separately and are now merged into one branch: ${summary}. Review them together: do they fit each other, and does anything one of them changed break another?`
-          : `These changes were made separately and are now merged into one branch: ${summary}. Run the tests on the combined code and add tests where the changes meet.`;
-        steps.push({
-          role, brief: shorten(brief, 4_000), profile: agent.name, kind: agent.kind, accountId: agent.id, revision: agent.revision,
-          ...(agent.kind === 'claude' ? { repo: targets[0] } : {}),
-          status: 'pending'
-        });
-      }
-      const request = `Combine: ${results.map(result => result.title).join('; ')}`;
-      const record: RunRecord = {
-        id: runId, request, title: `Combine ${merged.length} changes`, prompt: shorten(`Combined: ${summary}`, 500), time: Date.now(), status: 'active',
-        approver: sources[0].approver ?? 'human', costUsd: 0, sessions: [], steps, trees, combined: results
-      };
-      await this.write(state => {
-        state.runs = [record, ...(state.runs ?? [])].slice(0, runLimit);
-        for (const saved of state.runs) if (merged.some(result => result.run === saved.id)) saved.combinedInto = runId;
-        state.entries.push({
-          author: 'Squad', run: runId,
-          text: `Combined ${merged.length} of ${results.length} runs on branch ${trees[0].branch}, in a separate worktree; your checkout is not changed.${left.length
-            ? ` Left out because they change the same lines as a run merged before them: ${left.map(result => `“${result.title}” (${(result.conflicts ?? []).slice(0, 5).join(', ')})`).join('; ')}. Use Resolve conflicts on the combined run to have Implement merge them, or ask for those changes again with Request changes.`
-            : ''} ${steps.length ? `Run ${steps.map(step => step.role).join(' and ')} under Worker runs to check the changes together, or finish the run.` : 'Finish the run to keep the branch.'}`
-        });
-      }, run);
-    });
-  }
-
-  /** The worktree a step works in: its repository's, or the run's only one. */
-  /**
-   * Adds a step to a combined run for each run it left out: Implement merges that run's branch and resolves the
-   * conflicts. The steps go before the checks that are still to run. `sourceInput` names one left-out run, and
-   * `accountInput` the Claude Code account that merges. Without it: Implement's account, else the first account of
-   * the pool, else the account that implemented the run that was left out.
-   */
-  async resolveConflicts(id: unknown, sourceInput?: unknown, accountInput?: unknown): Promise<RunRecord> {
-    this.requireRunIdle(id);
-    const record = this.run(id);
-    if (!record?.combined) throw new Error('Only a combined run can merge the runs it left out.');
-    const worktrees = this.host?.worktrees;
-    if (!worktrees?.mergedInto || !worktrees.startMerge) throw new Error('This window cannot resolve conflicts.');
-    const one = typeof sourceInput === 'string' && sourceInput ? sourceInput : undefined;
-    const open = new Set(record.steps.filter(step => step.resolves && step.status !== 'done' && step.status !== 'skipped').map(step => step.resolves));
-    const left = record.combined.filter(part => !part.merged && !open.has(part.run) && (!one || part.run === one));
-    if (!left.length) throw new Error(one ? 'That run is not left out of this combined run, or a step already merges it.' : 'No run is left out of this combined run, or steps already merge them.');
-    const merged = (record.trees ?? []).find(tree => tree.merged);
-    if (merged) throw new Error(`${merged.branch} is already merged. Start a new request in chat instead.`);
-    const directory = await this.directory();
-    const enabled = directory.terminals.filter(profile => !profile.disabled);
-    const hasAccount = accountInput !== undefined && accountInput !== null && accountInput !== '';
-    const named = hasAccount ? enabled.find(profile => terminalProfileId(profile) === accountInput || profile.name === accountInput) : undefined;
-    if (hasAccount && !named) throw new Error('That is not an enabled Claude Code account here.');
-    const seat = this.agentFor('Implement', directory);
-    const preferred = named ?? (seat?.kind === 'claude' ? undefined : this.poolProfiles(directory, this.options())[0]);
-    const steps: RunStep[] = [];
-    for (const part of left) {
-      const source = this.run(part.run);
-      if (!source) throw new Error(`The run “${part.title}” was removed, so its branch can no longer be merged.`);
-      if (source.status === 'active' || this.busyRun(source.id)) throw new Error(`Finish the run “${runName(source)}” before merging it.`);
-      // A run planned with its own accounts may have no Implement seat: the account that made the change merges it.
-      const author = [...source.steps].reverse().find(step => step.role === 'Implement' && step.kind === 'claude');
-      const pooled = preferred ?? (seat?.kind === 'claude' ? undefined : author && enabled.find(profile => terminalProfileId(profile) === author.accountId));
-      const agent = pooled ? claudeAgent(pooled) : seat;
-      if (agent?.kind !== 'claude') throw new Error('Assign a Claude Code account to Implement under Roles to resolve conflicts.');
-      for (const tree of record.trees ?? []) {
-        const theirs = (source.trees ?? []).find(candidate => candidate.target === tree.target && candidate.commit);
-        if (!theirs || await worktrees.mergedInto(tree, theirs.branch)) continue;
-        const files = (part.conflicts ?? []).slice(0, 10).join(', ');
-        steps.push({
-          role: 'Implement', profile: agent.name, kind: 'claude', accountId: agent.id, revision: agent.revision, repo: tree.target, status: 'pending',
-          brief: `Merge the change “${part.title}” into this branch. It was left out because it and a change merged before it edit the same lines${files ? ` (${files})` : ''}. Resolve each conflict so that what both changes intend is kept.`,
-          resolves: part.run, ...(pooled ? { pooled: true } : {})
-        });
-      }
-    }
-    if (!steps.length) throw new Error('The branches of those runs are already merged into this run.');
-    await this.updateRun(record.id, (saved, state) => {
-      // A step of this run may have started while git was asked about the branches.
-      this.requireRunIdle(record.id);
-      const next = saved.status === 'active' ? this.currentStep(saved) : -1;
-      saved.steps.splice(next < 0 ? saved.steps.length : next, 0, ...steps);
-      saved.status = 'active';
-      state.entries.push({ author: 'You', to: 'Implement', run: record.id, text: `Merge what was left out and resolve the conflicts: ${left.map(part => `“${part.title}”`).join(', ')}` });
-    });
-    return this.run(record.id)!;
-  }
-
-  /** Whether the branch of a left-out run is now merged in every repository of the combined run that it changed. */
-  private async wholeMerged(record: RunRecord, source: string): Promise<boolean> {
-    const theirs = (this.run(source)?.trees ?? []).filter(tree => tree.commit);
-    for (const tree of record.trees ?? []) {
-      const branch = theirs.find(candidate => candidate.target === tree.target)?.branch;
-      if (branch && !(await this.host!.worktrees.mergedInto!(tree, branch))) return false;
-    }
-    return true;
-  }
-
-  /** Records that a step merged a left-out run. `whole` says that no repository still lacks it, so the run counts as merged. */
-  private recordResolved(saved: RunRecord, state: Thread, index: number, files: readonly string[], whole: boolean): void {
-    const source = saved.steps[index].resolves;
-    const part = saved.combined?.find(candidate => candidate.run === source);
-    if (!part) return;
-    if (files.length) part.resolved = [...new Set([...(part.resolved ?? []), ...files])].slice(0, 50);
-    if (!whole) return;
-    part.merged = true;
-    delete part.conflicts;
-    const done = saved.combined!.filter(candidate => candidate.merged);
-    saved.title = `Combine ${done.length} changes`;
-    saved.prompt = shorten(`Combined: ${done.map(candidate => candidate.title).join('; ')}`, 500);
-    const origin = state.runs?.find(candidate => candidate.id === source);
-    if (origin) origin.combinedInto = saved.id;
-  }
-
-  treeFor(record: RunRecord, step: Pick<Job, 'repo'>): RunTree | undefined {
-    const trees = record.trees ?? [];
-    return trees.find(tree => tree.target === step.repo) ?? (trees.length === 1 ? trees[0] : undefined);
-  }
-
-  /**
-   * The shell commands a headless Claude Code worker of this job is given in "allowed_commands", and the configured
-   * entries that were left out with the reason. Undefined for workers that get no command list: reviewers, Codex, and API agents.
-   */
-  workerCommands(job: { role: Role; kind?: AgentKind; accountId: string; repo?: string }): { allowed: string[]; dropped: DroppedCommand[] } | undefined {
-    if (!this.host || job.role === 'Review' || workerCli(job) !== 'claude') return undefined;
-    const settings = this.host.settings(job.role, job.repo ?? '.');
-    return { allowed: [...settings.allowedCommands], dropped: [...settings.droppedCommands ?? []] };
-  }
-
-  /**
-   * Runs the quality-gate commands (xdevAi.sdlc.verifyCommands) in every worktree of a run, keeps the results on the
-   * run, and resolves with them. A second call while the checks run returns the same promise. Stop of the run ends
-   * them: the promise is then rejected and nothing of them is kept.
-   */
-  verifyRun(id: unknown): Promise<VerifyCheck[]> {
-    const record = this.run(id);
-    if (!record) return Promise.reject(new Error('Unknown run id.'));
-    const running = this.verifying.get(record.id);
-    if (running) return running.work ?? Promise.reject(new Error('The Verify stage of the workflow is running the checks of this run. Wait for it to end.'));
-    const host = this.host;
-    if (!host?.check) return Promise.reject(new Error('Checks run only in a VS Code window with a workspace folder.'));
-    // A run is busy also while no step is marked as working: Lead reviews a step in the worktree, or the next step is being started.
-    if (this.busyRun(record.id) || record.steps.some(step => step.status === 'running')) return Promise.reject(new Error('A step of this run is working. Run the checks when it ends.'));
-    const trees = (record.trees ?? []).filter(tree => existsSync(tree.path));
-    if (!trees.length) return Promise.reject(new Error(record.trees?.length ? 'The worktrees of this run were removed.' : 'This run has no worktree to check.'));
-    const plan = trees.map(tree => ({ repo: tree.target, cwd: tree.path, commands: [...(host.verifyCommands?.(tree.target === '.' ? undefined : tree.target) ?? [])] }));
-    if (!plan.some(target => target.commands.length)) {
-      return Promise.reject(new Error('Set the checks to run in xdevAi.sdlc.verifyCommands, such as "npm test" and "npm run lint".'));
-    }
-    const controller = new AbortController();
-    // The commands read the files as they are from now on, so what changes after this is not checked.
-    const started = Date.now();
-    const save = (checks: VerifyCheck[], running: boolean) => this.write(state => {
-      const saved = state.runs?.find(candidate => candidate.id === record.id);
-      if (!saved) return;
-      // Checks that another window started later read newer files; theirs stay.
-      if (saved.verify && !saved.verify.running && (saved.verify.started ?? saved.verify.time) > started) return;
-      // Checks that were stopped decided nothing, so nothing of them is kept.
-      if (!running && controller.signal.aborted) saved.verify = undefined;
-      else saved.verify = { started, time: Date.now(), ...(running ? { running } : {}), checks };
-    });
-    const work = (async () => {
-      const checks: VerifyCheck[] = [];
-      try {
-        await save(checks, true);
-        for (const target of plan) {
-          if (controller.signal.aborted) break;
-          const service = target.commands.length ? await this.serviceForChecks(record.id, target.repo, target.cwd, controller.signal) : undefined;
-          try {
-            if (service?.failed) checks.push(service.failed);
-            for (const command of service?.failed ? [] : target.commands) {
-              if (controller.signal.aborted) break;
-              const result = await host.check!(target.cwd, command, controller.signal, service?.env);
-              checks.push({ repo: target.repo, command, ok: result.code === 0, code: result.code, ms: result.ms, output: maskValues(result.output, service?.env) });
-            }
-          } finally {
-            await service?.release();
-          }
-        }
-      } finally {
-        // Steps of the run wait for this, so it ends also when the result cannot be saved.
-        await save(checks, false).finally(() => {
-          this.verifying.delete(record.id);
-          this.changed();
-        });
-      }
-      if (controller.signal.aborted) throw new Error(checksStopped);
-      return checks;
-    })();
-    // A caller that stopped waiting must not leave a rejection nobody reads; those who wait still get it.
-    work.catch(() => undefined);
-    this.verifying.set(record.id, { controller, work });
-    return work;
-  }
-
-  /** The next step the user can act on: the first one not done or skipped. */
-  currentStep(record: RunRecord): number {
-    return record.steps.findIndex(step => step.status !== 'done' && step.status !== 'skipped');
-  }
-
-  private activeRun(id: unknown): { record: RunRecord; index: number; step: RunStep } {
-    const record = this.run(id);
-    if (!record || record.status !== 'active') throw new Error('This run is no longer active.');
-    const index = this.currentStep(record);
-    if (index < 0) throw new Error('This run has no remaining steps. Finish it to commit the changes.');
-    return { record, index, step: record.steps[index] };
-  }
-
-  private requireNotInTerminal(step: RunStep): void {
-    if (step.status === 'terminal') throw new Error(`${step.role} is open in a terminal. Mark the step done or skip it.`);
-  }
-
-  /** A step changes the files the verify commands are reading, so it waits for them; the commands refuse the other way round. */
-  private requireNotChecking(id: string, then = 'Start the step'): void {
-    if (this.verifying.has(id)) throw new Error(`The checks of this run are running. ${then} when they end.`);
-  }
-
-  private stepContext(record: RunRecord, index: number) {
-    const done = record.steps.slice(0, index).filter(step => step.status === 'done');
-    const memory = this.memory.context();
-    return {
-      previous: done.map(step => ({
-        role: step.role, status: 'done', summary: shorten(step.summary ?? '', 1_000), files: step.files?.length ? step.files : undefined,
-        ...((record.trees?.length ?? 0) > 1 && step.repo ? { repository: step.repo } : {})
-      })),
-      implementation: done.find(step => step.role === 'Implement' && step.kind !== 'claude')?.summary,
-      memory: memory.length ? memory : undefined
-    };
-  }
-
-  private briefFrom(input: unknown, fallback: string): string {
-    if (input === undefined || input === null || input === '') return fallback;
-    if (typeof input !== 'string' || !input.trim() || input.length > 4_000) throw new Error('Enter a step brief up to 4,000 characters.');
-    return input.trim();
-  }
-
-  /**
-   * Runs xdevAi.squad.worktreeSetupCommands in a worktree before its first worker, such as installing the Python
-   * environment of api/ so that tests import the worktree's code and not the checkout's. Commands that passed are not
-   * run again. A failed command fails the step with its exit code and output.
-   */
-  private async setupTree(id: string, tree: RunTree, run: ActiveRun): Promise<void> {
-    const host = this.host!;
-    if (tree.setup?.done || !host.check) return;
-    const commands = [...(host.setupCommands?.(tree.target) ?? [])];
-    if (!commands.length) return;
-    const status = run.status;
-    const passed = new Set(tree.setup?.checks.filter(check => check.ok).map(check => check.command));
-    const checks = (tree.setup?.checks ?? []).filter(check => check.ok && commands.includes(check.command));
-    const save = (done: boolean) => this.updateRun(id, saved => {
-      const target = saved.trees?.find(candidate => candidate.target === tree.target);
-      if (target) target.setup = { done, checks: [...checks] };
-    }, run);
-    for (const command of commands.filter(candidate => !passed.has(candidate))) {
-      run.status = `Setting up the worktree: ${command.slice(0, 80)}…`;
-      this.changed();
-      const result = await host.check(tree.path, command, run.signal);
-      run.signal.throwIfAborted();
-      const check: VerifyCheck = { repo: tree.target, command, ok: result.code === 0, code: result.code, ms: result.ms, output: result.output };
-      checks.push(check);
-      if (!check.ok) {
-        await save(false);
-        const tail = result.output.trim().slice(-400);
-        throw new Error(`Worktree setup failed: "${command}"${tree.target !== '.' ? ` in ${repoName(tree.target)}` : ''} ${result.code === null ? 'was stopped' : `exited with ${result.code}`}.${tail ? ` Output: ${tail}` : ''} Fix the command in xdevAi.squad.worktreeSetupCommands, or the project, and run the step again.`);
-      }
-    }
-    await save(true);
-    run.status = status;
-    this.changed();
-  }
-
-  /** Replaces the record of a repository's service in a run; nothing else of the run changes. */
-  private saveService(id: string, item: RunService, run?: ActiveRun, text?: string): Promise<void> {
-    return this.updateRun(id, (saved, state) => {
-      const list = saved.services ??= [];
-      const at = list.findIndex(candidate => candidate.repo === item.repo);
-      if (at < 0) list.push(item);
-      else list[at] = item;
-      if (text) state.entries.push({ author: 'Squad', run: id, text });
-    }, run);
-  }
-
-  /**
-   * Notes why a service is not in use or failed. The record of a start that still needs its stop, and of a stop that
-   * ran, is kept: a problem never erases `started` or `stopped`.
-   */
-  private noteProblem(id: string, repo: string, problem: string, run?: ActiveRun, text?: string): Promise<void> {
-    return this.updateRun(id, (saved, state) => {
-      const list = saved.services ??= [];
-      const item = list.find(candidate => candidate.repo === repo);
-      if (item) item.problem = problem;
-      else list.push({ repo, problem });
-      if (text) state.entries.push({ author: 'Squad', run: id, text });
-    }, run);
-  }
-
-  private static commandEnd(command: string, result: { code: number | null; output: string }): string {
-    const tail = outputTail(result.output);
-    return `"${command}" ${result.code === null ? 'was stopped' : `exited with ${result.code}`}.${tail ? ` Output: ${tail}` : ''}`;
-  }
-
-  /** The service a run's repository has now: from xdevAi.squad.services, with the run's id in it. */
-  private serviceFor(id: string, repo: string): ServiceRead & { trusted: boolean } {
-    const config = this.host?.services?.();
-    return config ? { trusted: config.trusted, ...readService(config.setting, repo, id) } : { trusted: true };
-  }
-
-  /** The variables of the service of a repository while it runs. Never read from the setting for a service that is not running. */
-  private serviceEnv(id: string, repo: string): Record<string, string> {
-    const item = this.run(id)?.services?.find(candidate => candidate.repo === repo);
-    if (!item?.started || item.stopped) return {};
-    const { service, trusted } = this.serviceFor(id, repo);
-    return trusted && service ? service.env : {};
-  }
-
-  /**
-   * Starts the service xdevAi.squad.services declares for a tree's repository, once, before the first worker of the
-   * run in it: the start command in the worktree, then the ready command every 2 seconds until it passes or
-   * readySeconds are over. A service that fails to start, or never gets ready, fails the step, and is stopped when
-   * it had started. One that a window reload left running, and one that is refused or untrusted, is not started.
-   */
-  private async startService(id: string, tree: Pick<RunTree, 'target' | 'path'>, run?: ActiveRun, signal: AbortSignal = run!.signal): Promise<void> {
-    const host = this.host!;
-    if (!host.services || !host.check) return;
-    const repo = tree.target;
-    const where = repoName(repo);
-    const own = this.run(id)?.services?.find(candidate => candidate.repo === repo);
-    const read = this.serviceFor(id, repo);
-    if (own?.started && !own.stopped) {
-      // Recorded as running: it may have died since, so its ready command is asked once. Without one, it is taken as running.
-      if (!read.trusted || !read.service?.ready) return;
-      const before = run?.status;
-      if (run) run.status = `Checking the service of ${where}…`;
-      this.changed();
-      const limit = limited(signal, read.service.readySeconds * 1000);
-      const answer = await host.check(tree.path, read.service.ready, limit.signal, read.service.env).finally(limit.done);
-      signal.throwIfAborted();
-      if (run) run.status = before!;
-      if (answer.code === 0) return;
-      await this.write(state => { state.entries.push({ author: 'Squad', run: id, text: `The service of ${where} did not answer its ready check; starting it again.` }); }, run);
-      // The first start gets its stop before the next one, so that no two services exist and every start has its stop.
-      await this.stopServices(id, run, repo);
-    }
-    if (!read.service && !read.problem) return;
-    const problem = !read.trusted ? `Trust this workspace to start the service of ${where}; no service command ran.` : read.problem;
-    if (!read.trusted || !read.service) {
-      // Said once: the same reason is not repeated at every step.
-      if (own?.problem !== problem) await this.noteProblem(id, repo, problem!, run, problem);
-      return;
-    }
-    const { service } = read;
-    /** What a command printed, without the values of the service's variables. */
-    const shown = (result: { code: number | null; output: string; ms: number }) => ({ ...result, output: maskValues(result.output, service.env) });
-    const status = run?.status;
-    if (run) run.status = `Starting the service of ${where}…`;
-    this.changed();
-    let recorded = false;
-    try {
-      const result = shown(await host.check(tree.path, service.start, signal, service.env));
-      signal.throwIfAborted();
-      if (result.code !== 0) {
-        const message = `The service of ${where} did not start: ${SquadChat.commandEnd(service.start, result)} Fix "start" in xdevAi.squad.services, or the project, and run the step again.`;
-        if (result.code === null) {
-          // Ended by its time limit: it may have left something running, so it gets its stop, as when Stop ends it.
-          await this.saveService(id, { repo, started: Date.now() }, run);
-          recorded = true;
-          await this.stopServices(id, run, repo);
-        }
-        await this.noteProblem(id, repo, message, run);
-        throw new ServiceFailure(message, service.start, result);
-      }
-      const started = Date.now();
-      await this.saveService(id, { repo, started }, run);
-      recorded = true;
-      if (service.ready) {
-        if (run) run.status = `Waiting for the service of ${where}…`;
-        this.changed();
-        const ready = service.ready;
-        // One try is limited by what is left of readySeconds, not by the time limit of a check.
-        const waited = await waitReady(async remaining => {
-          const limit = limited(signal, remaining);
-          return host.check!(tree.path, ready, limit.signal, service.env).finally(limit.done);
-        }, { timeoutMs: service.readySeconds * 1000, signal });
-        if (!waited.ok) {
-          const message = `The service of ${where} was not ready after ${service.readySeconds} seconds: ${SquadChat.commandEnd(ready, shown(waited.last))} Fix "ready" or "readySeconds" in xdevAi.squad.services, or the project, and run the step again.`;
-          await this.stopServices(id, run, repo);
-          await this.updateRun(id, saved => {
-            const item = saved.services?.find(candidate => candidate.repo === repo);
-            if (item) item.problem = message;
-          }, run);
-          throw new ServiceFailure(message, ready, shown(waited.last));
-        }
-      }
-      await this.saveService(id, { repo, started, ready: true }, run, `Started the service of ${where}.`);
-    } catch (error) {
-      if (error instanceof ServiceFailure) throw error;
-      // Stop or an error after the start command was launched: the service may be running, so its stop runs once before the error goes on.
-      if (!recorded) await this.saveService(id, { repo, started: Date.now() }, run).catch(() => undefined);
-      await this.stopServices(id, run, repo).catch(() => undefined);
-      throw error;
-    }
-    if (run) run.status = status!;
-    this.changed();
-  }
-
-  /**
-   * The service for the checks of one repository of a run. A service the run already has running is used and left
-   * running; otherwise it is started, and `release` stops it again, also when a command fails or the checks are
-   * stopped. A service that cannot start gives `failed`, a check to record in place of the commands. A refused or
-   * untrusted entry gives no service, with the reason said once, as for a step.
-   */
-  private async serviceForChecks(id: string, repo: string, cwd: string, signal: AbortSignal): Promise<{ env: Record<string, string>; failed?: VerifyCheck; release(): Promise<void> }> {
-    const none = { env: {}, release: async () => undefined };
-    if (!this.host?.services || !this.host.check) return none;
-    const running = () => this.run(id)?.services?.find(item => item.repo === repo && item.started && !item.stopped);
-    // A service the run has running is used and left running, also when it had died and was started again for the checks.
-    const was = Boolean(running());
-    try {
-      await this.startService(id, { target: repo, path: cwd }, undefined, signal);
-    } catch (error) {
-      if (!was && running()) await this.stopServices(id, undefined, repo).catch(() => undefined);
-      if (!(error instanceof ServiceFailure)) throw error;
-      const check: VerifyCheck = { repo, command: error.command, ok: false, code: error.result.code, ms: error.result.ms, output: outputTail(error.result.output, 2_000) };
-      await this.write(state => { state.entries.push({ author: 'Squad', run: id, text: `${error.message} The checks of ${repoName(repo)} did not run.` }); });
-      return { ...none, failed: check };
-    }
-    return {
-      env: this.serviceEnv(id, repo),
-      // A failure to stop must not replace what the commands came to.
-      release: was ? async () => undefined : () => this.stopServices(id, undefined, repo).catch((error: unknown) => {
-        console.error('xDev AI could not stop the service of the checks:', error instanceof Error ? error.message : error);
-      })
-    };
-  }
-
-  /**
-   * Runs the stop command of every service of a run that started and was not stopped, or of one repository, and marks
-   * it stopped whatever the result: a stop runs at most once per start. A failure is reported in the chat and stops nothing else.
-   */
-  private async stopServices(id: string, run?: ActiveRun, only?: string): Promise<void> {
-    const host = this.host;
-    const record = this.run(id);
-    const open = (record?.services ?? []).filter(item => item.started && !item.stopped && (only === undefined || item.repo === only));
-    if (!record || !host?.check || !open.length) return;
-    const trusted = host.services?.().trusted ?? true;
-    const done: { repo: string; text: string; problem?: boolean }[] = [];
-    for (const item of open) {
-      const where = repoName(item.repo);
-      const tree = record.trees?.find(candidate => candidate.target === item.repo);
-      if (!trusted) {
-        done.push({ repo: '', text: `The service of ${where} was left running: trust this workspace to run its stop command.` });
-        continue;
-      }
-      const stop = this.serviceFor(id, item.repo).service?.stop;
-      if (!stop || !tree) {
-        done.push({ repo: item.repo, problem: true, text: `The service of ${where} was left running: ${!stop ? 'xdevAi.squad.services has no stop command for it' : 'its worktree is gone'}.` });
-        continue;
-      }
-      try {
-        const env = this.serviceFor(id, item.repo).service?.env;
-        const result = await host.check(tree.path, stop, new AbortController().signal, env);
-        done.push({ repo: item.repo, problem: result.code !== 0, text: result.code === 0 ? `Stopped the service of ${where}.` : `Could not stop the service of ${where}: ${SquadChat.commandEnd(stop, { ...result, output: maskValues(result.output, env) })}` });
-      } catch (error) {
-        done.push({ repo: item.repo, problem: true, text: `Could not stop the service of ${where}: ${error instanceof Error ? maskValues(error.message, this.serviceFor(id, item.repo).service?.env).slice(0, 300) : 'the command failed'}` });
-      }
-    }
-    const now = Date.now();
-    await this.updateRun(id, (saved, state) => {
-      for (const { repo, text, problem } of done) {
-        const item = saved.services?.find(candidate => candidate.repo === repo);
-        if (item) item.stopped = now;
-        // Kept on the run, so that it is read after the chat scrolled away.
-        if (item && problem) item.problem = text;
-        state.entries.push({ author: 'Squad', run: id, text });
-      }
-    }, run);
-  }
-
-  private updateRun(id: string, change: (record: RunRecord, state: Thread) => void, run?: ActiveRun): Promise<void> {
-    return this.write(state => {
-      const record = state.runs?.find(candidate => candidate.id === id);
-      if (!record) throw new Error('This run is no longer available.');
-      change(record, state);
-    }, run);
-  }
-
-  /**
-   * Runs the current step once, headless or through its text API. With an AI approver the step is then
-   * reviewed by a different account; in "ai" mode a passing review starts the next step, and anything
-   * else pauses the run for the user. Merging always stays with the user.
-   */
-  async runStep(id: unknown, briefInput?: unknown, signal?: AbortSignal, answerInput?: unknown): Promise<StartedRun> {
-    const { record, index, step } = this.activeRun(id);
-    this.requireFree(record.id);
-    this.requireNotInTerminal(step);
-    this.requireNotChecking(record.id);
-    // An answer continues the session in which the worker asked, so it keeps what it had found.
-    let answer: string | undefined;
-    let asked: RunSession | undefined;
-    if (answerInput !== undefined) {
-      if (typeof answerInput !== 'string' || !answerInput.trim() || answerInput.length > 4_000) throw new Error('Write the answer, up to 4,000 characters.');
-      if (step.status !== 'blocked') throw new Error('Only a blocked step takes an answer. Edit the brief and run the step instead.');
-      const tree = this.treeFor(record, step);
-      asked = [...record.sessions].reverse().find(session => session.role === step.role && session.profileId === step.accountId && (!tree || session.repo === tree.target));
-      if (!asked) throw new Error('This step kept no session to continue. Edit the brief and run it again.');
-      answer = answerInput.trim();
-    }
-    const brief = answer ? step.brief : this.briefFrom(briefInput, step.brief);
-    const agent = this.verify(step, await this.directory());
-    if (agent.kind === 'claude' && !this.treeFor(record, step)) throw new Error('This run has no worktree for Claude Code steps.');
-
-    return this.launch(`${step.role} is ${agent.kind === 'claude' ? 'working' : 'responding'}…`, signal, state => {
-      const saved = state.runs?.find(candidate => candidate.id === record.id);
-      if (!saved || saved.status !== 'active' || this.currentStep(saved) !== index) throw new Error('This step has changed. Check Worker runs.');
-      if (answer && asked) Object.assign(saved.steps[index], { resume: asked.sessionId, answer });
-      state.entries.push({ author: 'You', to: step.role, run: record.id, text: answer ?? brief });
-    }, async run => {
-      let current = { index, brief, agent };
-      for (;;) {
-        const status = await this.executeStep(record.id, current.index, current.brief, current.agent, run);
-        if (status !== 'done') break;
-        const approver = this.run(record.id)?.approver ?? 'human';
-        if (approver === 'human') break;
-        const verdict = await this.gateStep(record.id, current.index, run);
-        if (approver !== 'ai' || verdict !== 'pass') break;
-        const saved = this.run(record.id);
-        const next = saved ? this.currentStep(saved) : -1;
-        if (!saved || next < 0) break;
-        const nextStep = saved.steps[next];
-        const nextAgent = this.verify(nextStep, await this.directory());
-        if (nextAgent.kind === 'claude' && !this.treeFor(saved, nextStep)) break;
-        run.status = `${nextStep.role} is ${nextAgent.kind === 'claude' ? 'working' : 'responding'} (approved by AI)…`;
-        this.changed();
-        current = { index: next, brief: nextStep.brief, agent: nextAgent };
-      }
-      await this.afterStep(record.id, run);
-    }, record.id);
-  }
-
-  private async executeStep(id: string, index: number, brief: string, agent: Agent, run: ActiveRun): Promise<StepStatus> {
-    run.claims.add(id);
-    const record = this.run(id)!;
-    const step = record.steps[index];
-    const started = Date.now();
-    await this.updateRun(id, saved => Object.assign(saved.steps[index], { brief, status: 'running', gate: undefined, attempts: (saved.steps[index].attempts ?? 0) + 1 }), run);
-    const context = this.stepContext(record, index);
-    const elapsed = (saved: RunStep) => (saved.ms ?? 0) + Date.now() - started;
-    /** The step's account as planned. A step that fails after another account took it over goes back to it. */
-    const planned = { profile: step.profile, accountId: step.accountId, revision: step.revision, pooled: step.pooled, model: step.model, resume: step.resume };
-    let moved = false;
-    /** What Squad saw while the step's workers ran, such as a change in the knowledge repository. It goes on the step, after the summary. */
-    const notices: string[] = [];
-    /** The merge this step has open in its worktree, until it is committed or undone. */
-    let merging: { tree: RunTree; change: string; branch: string; conflicts: string[] } | undefined;
-    /** Undoes the open merge. Returns what to tell the user when that fails; the next run of the step, or finishing the run, tries again. */
-    const undoMerge = async (): Promise<string> => {
-      const open = merging;
-      merging = undefined;
-      if (!open) return '';
-      return this.host!.worktrees.abortMerge!(open.tree).then(() => '', (error: unknown) =>
-        ` The merge could not be undone (${error instanceof Error ? error.message.slice(0, 200) : 'unknown error'}); run the step again or finish the run to retry.`);
-    };
-    try {
-      if (agent.kind === 'claude') {
-        await this.host!.checkDisk?.();
-        await this.host!.prepare?.();
-        const tree = this.treeFor(record, step)!;
-        await this.setupTree(id, tree, run);
-        await this.startService(id, tree, run);
-        if (step.resolves) {
-          const part = record.combined?.find(candidate => candidate.run === step.resolves);
-          const theirs = this.run(step.resolves)?.trees?.find(candidate => candidate.target === tree.target && candidate.commit);
-          const worktrees = this.host!.worktrees;
-          if (!part || !theirs || !worktrees.startMerge || !worktrees.finishMerge || !worktrees.abortMerge) throw new Error('The run this step merges is no longer available. Skip the step.');
-          run.status = `Merging ${part.title.slice(0, 60)}…`;
-          this.changed();
-          const { conflicts } = await worktrees.startMerge(tree, theirs.branch, `Merge ${part.title}`, `Changes before merging ${part.title}`);
-          if (!conflicts.length) {
-            const whole = await this.wholeMerged(record, step.resolves);
-            await this.updateRun(id, (saved, state) => {
-              Object.assign(saved.steps[index], { status: 'done', summary: 'Merged without conflicts; no worker was needed.', question: undefined, answer: undefined, ms: elapsed(saved.steps[index]), ended: Date.now() });
-              this.recordResolved(saved, state, index, [], whole);
-              state.entries.push({ author: 'Squad', run: id, text: `Merged “${part.title}” without conflicts.` });
-            }, run);
-            return 'done';
-          }
-          merging = { tree, change: part.title, branch: theirs.branch, conflicts };
-          run.status = `${step.role} is working…`;
-        }
-        const mergeNote = merging && {
-          change: merging.change, branch: merging.branch, conflicting_files: merging.conflicts.slice(0, 50),
-          more_conflicting_files: merging.conflicts.length > 50 ? `${merging.conflicts.length - 50} more; "git diff --name-only --diff-filter=U" lists them all` : undefined,
-          note: 'A merge of this branch is open in your working directory and stopped on these files. Edit them so that no conflict marker (<<<<<<<, =======, >>>>>>>) is left and what both sides intend is kept; "git diff" shows both sides. Do not run git merge, commit, add, checkout, reset, restore, or stash: the merge is committed for you when you report "done". If you cannot tell what is right, report "blocked" with your question; the merge is then undone and opened again when you continue, with the conflict markers back.'
-        };
-        const target = tree.target !== '.' ? tree.target : undefined;
-        const others = (record.trees ?? []).filter(other => other !== tree).map(other => repoName(other.target));
-        const changed = step.role !== 'Implement'
-          ? await this.host!.worktrees.changedFiles?.(tree).catch(() => []) ?? [] : [];
-        const graph = await this.host!.codegraphRoot?.(tree.target).catch(() => undefined);
-        const shared = await this.artifacts?.context().catch(() => []) ?? [];
-        /** The account doing the step; another one takes over when this one has no usage left. */
-        let worker = agent;
-        let model = step.model;
-        /** The account the step was taken over from. */
-        let stopped: string | undefined;
-        const tried = new Set([agent.id]);
-        let problems = 0;
-        /** Commands the worker tried, and those of them that did not run because Git Bash could not start. */
-        let ranCommands = 0;
-        let crashed = 0;
-        let result: WorkerResult;
-        for (;;) {
-          const own = this.host!.settings(step.role, tree.target);
-          // The variables of the service this run started: they win over the project's .env values.
-          const serviceEnv = this.serviceEnv(id, tree.target);
-          const serviceNames = Object.keys(serviceEnv);
-          const configured = serviceNames.length ? { ...own, env: { ...own.env, ...serviceEnv } } : own;
-          const codex = worker.profile.provider === 'codex';
-          const chosen = !model ? configured : codex ? { ...configured, codexModel: model } : { ...configured, model };
-          const settings = step.effort ? { ...chosen, effort: step.effort } : chosen;
-          const commands = step.role === 'Review' || codex ? undefined : settings.allowedCommands;
-          // A Codex reviewer that cannot run "git diff" gets the changes as the extension measured them.
-          const blind = step.role === 'Review' ? readOnlyGitNote(worker.profile) : '';
-          const measured = blind ? gateChanges(await this.host!.worktrees.changes(tree).catch(() => [])) : undefined;
-          const environment = own.env && Object.keys(own.env).length
-            ? { note: 'Already set for your commands from the project\'s .env files. Do not look for, read, or print .env files.', names: Object.keys(own.env).slice(0, 100) }
-            : undefined;
-          const takenOver = !stopped ? undefined
-            : step.role === 'Review' ? 'Another worker started this review under an account that then had no usage left, and stopped without a report. Do the review from the start.'
-              : 'Another worker started this task under an account that then had no usage left, and stopped. What it changed so far may be in your working directory: look at the uncommitted changes first, keep what is right, and finish the task.';
-          const request: WorkerRequest = {
-            executable: await this.host!.executable(worker.profile.provider), profile: worker.profile, cwd: tree.path, role: step.role, mode: 'work',
-            prompt: JSON.stringify({
-              request: record.request, task: brief, repository: target, other_repositories: others.length ? others : undefined,
-              taken_over: takenOver,
-              // The step was blocked on a question; this is the answer.
-              your_question: step.answer ? step.question : undefined, answer: step.answer, merge: mergeNote || undefined,
-              allowed_commands: commands,
-              commit_convention: step.role === 'Implement' ? this.host!.commitOptions?.().convention || undefined : undefined,
-              // Names only: the values reach the worker's commands as environment variables, never the prompt.
-              environment_variables: environment,
-              previous: context.previous.length ? context.previous : undefined, changed_files: changed.length ? changed : undefined,
-              changes: measured?.files.length ? measured : undefined, memory: context.memory,
-              artifacts: shared.length ? shared : undefined
-            }),
-            system: `${headlessFor(worker.profile)}${dataNote}${this.artifacts ? artifactNote : ''} You are ${step.role}. ${workerInstructions[step.role]}${target ? ` Your working directory is the root of the repository "${target}"; read a leading "${target}/" in a path as this directory.` : ''}${others.length ? ' Other steps of this run work in the other repositories; change only this one, and read "previous" for what they did.' : ''}${serviceNames.length ? ` A service for this repository's tests runs for this run; the environment variables ${serviceNames.slice(0, 30).join(', ')} are already set for your commands and point to it. Do not start or stop it yourself.` : ''}${graph ? ` A CodeGraph index of the workspace is at ${graph}: run \`codegraph explore -p ${graph} "<symbols or question>"\` to locate code before searching files. Its paths point to the main checkout; edit the matching files in this worktree.` : ''}${blind}${blind && measured?.files.length ? ` "changes" holds the uncommitted changes of this worktree as measured with git${measured.truncated ? '; it is cut short, so read the changed files themselves as well' : ''}.` : ''} Reply in the user's language.`,
-            settings: graph ? { ...settings, codegraph: true } : settings, signal: run.signal, onActivity: this.track(run, step.role, worker.name)
-          };
-          try {
-            let stdout: string | undefined;
-            // A session belongs to one account: the account that takes over starts a new one.
-            if (step.resume && !stopped) {
-              // The earlier session already holds the request and the context; send only the new task.
-              try {
-                stdout = await this.work({
-                  ...request, resume: step.resume,
-                  prompt: JSON.stringify({
-                    ...(step.answer
-                      ? { answer: step.answer, note: 'This answers the question you reported as "blocked". Continue your earlier session in this worktree and finish the task.' }
-                      : { task: brief, note: 'Continue your earlier session in this worktree.' }),
-                    merge: mergeNote || undefined,
-                    allowed_commands: commands, environment_variables: environment,
-                    changed_files: changed.length ? changed : undefined
-                  })
-                }, [tree.repo], notices);
-              } catch (error) {
-                run.signal.throwIfAborted();
-                // The shell was probed until the step was refused; a start without the session would only probe again.
-                if (shellStuck(error)) throw error;
-                request.onActivity = this.track(run, step.role, worker.name);
-              }
-            }
-            stdout ??= await this.work(request, [tree.repo], notices);
-            run.signal.throwIfAborted();
-            problems += run.live?.denied ?? 0;
-            ranCommands += run.live?.commands ?? 0;
-            crashed += run.live?.shellCrashed ?? 0;
-            result = parseWorkerOutput(stdout);
-            break;
-          } catch (error) {
-            run.signal.throwIfAborted();
-            if (!limitReached(error)) throw error;
-            const from = worker;
-            this.limited.set(from.id, Date.now());
-            const next = await this.successor(from, tried).catch(() => undefined);
-            // A stop while the next account was chosen: the step stays where it is.
-            run.signal.throwIfAborted();
-            if (!next) {
-              const advice = this.options().onLimit === 'switch'
-                ? 'No other account is free to take the step over (xdevAi.squad.poolAccounts).'
-                : 'Set xdevAi.squad.onUsageLimit to "switch" to continue such a step under another account.';
-              throw new Error(`${error instanceof Error ? error.message : 'The account has no usage left.'} ${advice}`, { cause: error });
-            }
-            tried.add(next.id);
-            moved = true;
-            // A model is chosen for one CLI; the other CLI keeps its own.
-            if (next.profile.provider !== from.profile.provider) model = undefined;
-            const kept = model;
-            await this.updateRun(id, (saved, state) => {
-              const current = saved.steps[index];
-              Object.assign(current, { profile: next.name, accountId: next.id, revision: next.revision, pooled: true, resume: undefined, model: kept });
-              current.tookOver = [...(current.tookOver ?? []), from.name].slice(-5);
-              state.entries.push({
-                author: 'Squad', run: id,
-                text: `${from.name} reached its usage limit. ${step.role} continues under ${next.name} (${terminalProviders[next.profile.provider].name}).`
-              });
-            }, run);
-            worker = next;
-            stopped = from.name;
-            run.status = `${step.role} is working under ${next.name}…`;
-            this.changed();
-          }
-        }
-        run.live = undefined;
-        let resolved: string[] | undefined;
-        let whole = false;
-        if (merging) {
-          const open = merging;
-          const remaining = result.status === 'done' ? await this.host!.worktrees.finishMerge!(open.tree, open) : undefined;
-          if (remaining && !remaining.length) {
-            merging = undefined;
-            resolved = open.conflicts;
-            whole = await this.wholeMerged(record, step.resolves!);
-          } else {
-            // Not resolved: the worktree goes back to before the merge, and the run stays left out.
-            const trouble = await undoMerge();
-            result = remaining ? {
-              ...result, status: 'blocked', question: undefined,
-              summary: shorten(`Conflict markers remain in ${remaining.slice(0, 10).join(', ')}${trouble ? '.' : ', so the merge was undone.'}${trouble} ${result.summary}`, summaryLimit)
-            } : { ...result, summary: shorten(`${result.summary}${trouble || ' The merge was undone until the step continues.'}`, summaryLimit) };
-          }
-        }
-        if (notices.length) result = { ...result, summary: withNotices(result.summary, notices) };
-        await this.memory.add(result.memory, step.role);
-        // Saved under the account that wrote them, so every other account can read them later.
-        const documents = result.artifacts.length ? await this.artifacts?.saveAll(result.artifacts, worker.name, id).catch(() => []) ?? [] : [];
-        // The worker's own status stays; the line says what its report could not rest on.
-        const told = [workerText(result), shellProblem(crashed, ranCommands)].filter(Boolean).join('\n');
-        const reported = documents.length ? `${told}\nArtifacts: ${documents.map(item => item.name).join(', ')}` : told;
-        await this.updateRun(id, (saved, state) => {
-          saved.costUsd += result.costUsd;
-          // A resumed session reports its total again; only what this run added counts.
-          const before = result.sessionId ? Math.max(0, ...saved.sessions.filter(session => session.sessionId === result.sessionId).map(session => session.tokens ?? 0)) : 0;
-          const tokens = result.usedTokens ?? tokensUsed(result.tokens, before);
-          if (tokens) saved.tokens = (saved.tokens ?? 0) + tokens;
-          if (result.sessionId) {
-            saved.sessions.push({
-              role: step.role, profileId: worker.id, profile: worker.name, sessionId: result.sessionId, repo: tree.target,
-              ...(result.tokens ? { tokens: result.tokens } : {})
-            });
-          }
-          const current = saved.steps[index];
-          if (current.resume && result.sessionId) current.resume = result.sessionId;
-          Object.assign(current, {
-            question: result.question, answer: undefined,
-            status: result.status, summary: result.summary, files: result.filesChanged, ms: elapsed(current),
-            tests: result.tests, ended: Date.now(),
-            ...(step.role === 'Implement' && result.commitMessage ? { commitMessage: result.commitMessage } : {}),
-            costUsd: (current.costUsd ?? 0) + result.costUsd, problems: (current.problems ?? 0) + problems,
-            ...(crashed ? { shellCrashed: (current.shellCrashed ?? 0) + crashed } : {}),
-            ...(tokens ? { tokens: (current.tokens ?? 0) + tokens } : {})
-          });
-          state.entries.push({ ...this.reply(step.role, worker, reported, result.costUsd, tokens), run: id });
-          if (resolved) {
-            this.recordResolved(saved, state, index, resolved, whole);
-            state.entries.push({ author: 'Squad', run: id, text: `Merged “${saved.combined?.find(part => part.run === step.resolves)?.title ?? 'the run'}”: ${step.role} resolved the conflicts in ${resolved.slice(0, 5).join(', ')}. Review the result with Changes.` });
-          }
-          if (result.status === 'blocked') {
-            state.entries.push({ author: 'Squad', run: id, text: `${step.role} is blocked${result.question ? ` and asks: ${result.question}` : ''}. Answer it to continue its session, edit the brief and run the step again, continue it in a terminal, skip it, or finish the run.` });
-          }
-        }, run);
-        return result.status;
-      }
-      const answer = await chat(agent.account, [
-        { role: 'system', content: `You are ${step.role}. ${roleInstructions[step.role]} ${textOnly} Reply in the user's language.` },
-        {
-          role: 'user',
-          content: JSON.stringify({
-            request: record.request, task: brief,
-            implementation: context.implementation && shorten(context.implementation, 8_000),
-            previous: context.previous.some(item => item.files) ? context.previous : undefined,
-            memory: context.memory
-          })
-        }
-      ], { signal: run.signal });
-      run.signal.throwIfAborted();
-      await this.updateRun(id, (saved, state) => {
-        Object.assign(saved.steps[index], { status: 'done', summary: shorten(answer, 8_000), ms: elapsed(saved.steps[index]), ended: Date.now() });
-        state.entries.push({ ...this.reply(step.role, agent, answer), run: id });
-      }, run);
-      return 'done';
-    } catch (error) {
-      run.live = undefined;
-      const trouble = await undoMerge();
-      // The account that took the step over did not finish it, so the next run starts with the planned account again.
-      const back = moved ? ` The step is back with ${planned.profile}.` : '';
-      const detail = `${run.signal.aborted ? 'Step stopped.' : error instanceof Error ? error.message : 'The step failed.'}${trouble}${back}${[...new Set(notices)].map(notice => ` ${notice}`).join('')}`;
-      // The reason replaces the summary of an earlier attempt, which no longer describes the step.
-      await this.updateRun(id, saved => {
-        Object.assign(saved.steps[index], { status: 'failed', summary: shorten(detail, 600), ms: elapsed(saved.steps[index]), ended: Date.now() }, moved ? { ...planned, tookOver: undefined } : {});
-      }).catch(() => undefined);
-      throw new Error(`${step.role}: ${detail}`, { cause: error });
-    }
-  }
-
-  /**
-   * AI review of a finished step by the Lead's account, which must differ from the step's account.
-   * Returns undefined when no independent reviewer is available, so the user decides.
-   */
-  private async gateStep(id: string, index: number, run: ActiveRun): Promise<GateVerdict | undefined> {
-    const record = this.run(id)!;
-    const step = record.steps[index];
-    const reviewer = this.agentFor('Lead', await this.directory());
-    if (!reviewer || reviewer.id === step.accountId) {
-      await this.write(state => state.entries.push({
-        author: 'Squad', run: id,
-        text: `No independent AI reviewer for ${step.role}: assign Lead an account different from ${step.profile}. Review the step yourself.`
-      }), run);
-      return undefined;
-    }
-    run.status = `Lead is reviewing ${step.role}…`;
-    this.changed();
-    const criteria = 'Pass only if the step did what its brief asked, consistently with the request, without obvious regressions or missing pieces. Otherwise answer changes and say what is missing. Reply in the user\'s language.';
-    const tree = this.treeFor(record, step);
-    let gate: StepGate;
-    try {
-      // The reviewer judges what the extension measured in the worktree, not only what the worker says it did.
-      const changes = tree ? gateChanges(await this.host!.worktrees.changes(tree)) : undefined;
-      const evidence = { request: record.request, step: { role: step.role, brief: step.brief, summary: step.summary, files: step.files }, changes };
-      if (reviewer.kind === 'claude') {
-        const stdout = await this.work({
-          executable: await this.host!.executable(reviewer.profile.provider), profile: reviewer.profile, cwd: tree?.path ?? this.host!.folder()!, role: 'Lead', mode: 'gate',
-          prompt: JSON.stringify(evidence),
-          system: `You review one step of an xDev Squad run. ${gateEvidence} ${!tree ? '' : readOnlyGitNote(reviewer.profile)
-            ? `When "changes" is marked truncated, read the changed files themselves as well.${readOnlyGitNote(reviewer.profile)} `
-            : 'Inspect the uncommitted changes yourself with git diff as well, always when "changes" is marked truncated. '}Do not edit files. ${criteria}`,
-          settings: this.host!.settings('Lead'), signal: run.signal, onActivity: this.track(run, 'Lead', reviewer.name)
-        });
-        const verdict = parseGateOutput(stdout);
-        gate = { verdict: verdict.verdict, reason: verdict.reason, by: reviewer.name };
-        await this.updateRun(id, saved => {
-          saved.costUsd += verdict.costUsd;
-          const used = verdict.usedTokens ?? verdict.tokens;
-          if (used) saved.tokens = (saved.tokens ?? 0) + used;
-        }, run);
-      } else if (changes?.truncated) {
-        // A text reviewer sees only what it is sent, so it cannot answer for the part that was cut.
-        gate = { verdict: 'changes', reason: 'The changes are too large for a text-only reviewer to see in full. Review the step yourself.', by: reviewer.name };
-      } else {
-        const answer = await chat(reviewer.account, [
-          { role: 'system', content: `You review one step of an xDev Squad run. ${textOnly} ${gateEvidence} ${criteria} Return only a JSON object {"verdict": "pass" | "changes", "reason": string}.` },
-          { role: 'user', content: JSON.stringify(evidence) }
-        ], { signal: run.signal });
-        gate = { ...readGate(answer), by: reviewer.name };
-      }
-    } catch (error) {
-      run.live = undefined;
-      run.signal.throwIfAborted();
-      gate = { verdict: 'changes', reason: `The AI review failed: ${error instanceof Error ? error.message : 'unknown error'}`, by: reviewer.name };
-    }
-    run.live = undefined;
-    run.signal.throwIfAborted();
-    await this.updateRun(id, (saved, state) => {
-      saved.steps[index].gate = gate;
-      state.entries.push({
-        author: 'Lead', run: id, profile: `${reviewer.name} · AI review`,
-        text: `${step.role}: ${gate.verdict === 'pass' ? 'pass' : 'changes requested'}. ${gate.reason}`
-      });
-    }, run);
-    return gate.verdict;
-  }
-
-  /** Marks the current Claude Code step as handed to an interactive terminal and returns what to open. */
-  async startTerminalStep(id: unknown, briefInput?: unknown) {
-    this.requireRunIdle(id);
-    const { record, index, step } = this.activeRun(id);
-    this.requireNotInTerminal(step);
-    this.requireNotChecking(record.id);
-    const brief = this.briefFrom(briefInput, step.brief);
-    const agent = this.verify(step, await this.directory());
-    const tree = this.treeFor(record, step);
-    if (agent.kind !== 'claude' || agent.profile.provider !== 'claude' || !tree) throw new Error('Only Claude Code steps can continue in a terminal.');
-    if (step.resolves) throw new Error('A step that merges a left-out run works headless, because Squad opens and commits its merge. Run it headless, or skip it and merge the branch by hand.');
-    await this.host?.prepare?.();
-    const context = this.stepContext(record, index);
-    const prompt = [
-      `Task for ${step.role}: ${brief}`,
-      `Original request: ${record.request}`,
-      context.previous.length ? `Earlier steps:\n${context.previous.map(item => `- ${item.role}: ${item.summary}`).join('\n')}` : '',
-      context.memory ? `Team memory:\n${context.memory.map(note => `- ${note}`).join('\n')}` : '',
-      'Work in this git worktree. Do not commit or push; xDev commits when the run finishes.'
-    ].filter(Boolean).join('\n\n');
-    await this.updateRun(record.id, (saved, state) => {
-      Object.assign(saved.steps[index], { brief, status: 'terminal' });
-      state.entries.push({ author: 'Squad', run: record.id, text: `${step.role} continues in a terminal with ${agent.name}. Click Mark step done when you finish.` });
-    });
-    return { profile: agent.profile, cwd: tree.path, prompt, system: workerInstructions[step.role], role: step.role, name: agent.name };
-  }
-
-  /** Completes a step the user worked on in a terminal. */
-  async completeStep(id: unknown, summaryInput?: unknown): Promise<void> {
-    this.requireRunIdle(id);
-    this.requireNotChecking(String(id), 'Mark the step done');
-    const { record, index, step } = this.activeRun(id);
-    if (step.status !== 'terminal') throw new Error('Mark a step done only after continuing it in a terminal.');
-    const summary = typeof summaryInput === 'string' && summaryInput.trim() ? summaryInput.trim().slice(0, 2_000) : 'Done in the terminal.';
-    await this.updateRun(record.id, (saved, state) => {
-      Object.assign(saved.steps[index], { status: 'done', summary, ended: Date.now() });
-      state.entries.push({ author: step.role, run: record.id, profile: `${step.profile} · terminal`, text: summary });
-    });
-    await this.afterStep(record.id);
-  }
-
-  async skipStep(id: unknown): Promise<void> {
-    this.requireRunIdle(id);
-    this.requireNotChecking(String(id), 'Skip the step');
-    const { record, index, step } = this.activeRun(id);
-    await this.updateRun(record.id, (saved, state) => {
-      Object.assign(saved.steps[index], { status: 'skipped', ...stoppedWork(saved.steps[index]) });
-      state.entries.push({ author: 'Squad', run: record.id, text: `Skipped ${step.role}.` });
-    });
-    await this.afterStep(record.id);
-  }
-
-  /** Ends the run now: remaining steps are skipped and the worktree is committed locally. */
-  async finish(id: unknown): Promise<void> {
-    this.requireRunIdle(id);
-    this.requireNotChecking(String(id), 'Finish the run');
-    const record = this.run(id);
-    if (!record || record.status !== 'active') throw new Error('This run is no longer active.');
-    await this.closeRun(record.id, 'stopped');
-  }
-
-  private async afterStep(id: string, run?: ActiveRun): Promise<void> {
-    const record = this.run(id);
-    if (record && this.currentStep(record) < 0) await this.closeRun(id, 'done', run);
-  }
-
-  /**
-   * The message of a run's commit in one repository: the one the last Implement step there wrote, else the run's name,
-   * followed by the configured trailers.
-   */
-  commitMessage(record: RunRecord, tree: Pick<RunTree, 'target'>): string {
-    const written = record.steps.filter(step => step.role === 'Implement' && step.status === 'done' && step.commitMessage
-      && this.treeFor(record, step)?.target === tree.target).pop()?.commitMessage;
-    return withTrailers(written ?? runName(record), this.host?.commitOptions?.().trailers ?? []);
-  }
-
-  private async closeRun(id: string, status: 'done' | 'stopped', run?: ActiveRun): Promise<void> {
-    const record = this.run(id);
-    if (!record) return;
-    const results = new Map<string, Awaited<ReturnType<WorkerHost['worktrees']['commit']>>>();
-    const issues: string[] = [];
-    const interrupted = record.steps.some(step => step.resolves);
-    for (const tree of record.trees ?? []) {
-      try {
-        // A step that merges a left-out run closes or undoes its merge; one left open was interrupted.
-        if (interrupted) await this.host!.worktrees.abortMerge?.(tree);
-        results.set(tree.target, await this.host!.worktrees.commit(tree, this.commitMessage(record, tree)));
-      } catch (error) {
-        issues.push(`${(record.trees?.length ?? 0) > 1 ? `${repoName(tree.target)}: ` : ''}${error instanceof Error ? error.message : 'Could not commit the worktree.'}`);
-      }
-    }
-    await this.stopServices(id, run);
-    await this.updateRun(id, (saved, state) => {
-      const remaining = saved.steps.some(step => step.status !== 'done' && step.status !== 'skipped');
-      for (const step of saved.steps) if (step.status !== 'done' && step.status !== 'skipped') Object.assign(step, { status: 'skipped', ...stoppedWork(step) });
-      for (const tree of saved.trees ?? []) {
-        const changes = results.get(tree.target);
-        if (changes) Object.assign(tree, { commit: changes.commit, stat: changes.stat, files: changes.files });
-      }
-      const wasFinished = saved.finished;
-      Object.assign(saved, { status: remaining ? 'stopped' : status, finished: Date.now() });
-      const files = (saved.trees ?? []).reduce((sum, tree) => sum + (tree.files ?? 0), 0);
-      if (!wasFinished) {
-        const ran = saved.steps.filter(step => step.attempts);
-        state.history = [{
-          time: saved.time, ms: Date.now() - saved.time, costUsd: saved.costUsd, steps: ran.length,
-          attempts: ran.reduce((sum, step) => sum + (step.attempts ?? 0), 0),
-          blocked: ran.filter(step => (step.problems ?? 0) > 0).length, files, repos: saved.trees?.length ?? 0
-        }, ...(state.history ?? [])].slice(0, historyLimit);
-      }
-      const cost = [formatCost(saved.costUsd), formatTokens(saved.tokens ?? 0)].filter(Boolean).join(' · ');
-      const trees = saved.trees ?? [];
-      const committed = trees.filter(tree => tree.commit);
-      const branch = trees[0]?.branch;
-      const text = !branch ? `Run finished${cost ? ` · ${cost}` : ''}.`
-        : issues.length && !committed.length ? `Could not commit the worktree: ${issues.join('; ')}`
-          : committed.length
-            ? `Committed ${files} changed file${files === 1 ? '' : 's'} to ${branch}${trees.length > 1 ? ` in ${committed.map(tree => repoName(tree.target)).join(', ')}` : ''}${cost ? ` · ${cost}` : ''}.${issues.length ? ` Not committed: ${issues.join('; ')}.` : ''} Review the run below, then merge, push, or remove it.`
-            : `No file changes on ${branch}${cost ? ` · ${cost}` : ''}.`;
-      state.entries.push({ author: 'Squad', run: id, text });
-      completeBuild(state);
-    }, run);
-  }
-
-  private worktreeRun(id: unknown): RunRecord & { trees: RunTree[] } {
-    const record = this.run(id);
-    if (!record) throw new Error('This run is no longer available.');
-    if (!record.trees?.length || !this.host) throw new Error('This run has no git worktree.');
-    return record as RunRecord & { trees: RunTree[] };
-  }
-
-  /** The worktree of a run for a repository, or its only one when `repo` is not given. */
-  runTree(id: unknown, repo?: unknown): { record: RunRecord & { trees: RunTree[] }; tree: RunTree } {
-    const record = this.worktreeRun(id);
-    const tree = typeof repo === 'string' && repo ? record.trees.find(candidate => candidate.target === repo)
-      : record.trees.length === 1 ? record.trees[0] : undefined;
-    if (!tree) throw new Error('Choose a repository of this run.');
-    return { record, tree };
-  }
-
-  /** The run's file changes against each worktree's base commit, including work not yet committed. */
-  async changes(id: unknown): Promise<(FileChange & { repo: string })[]> {
-    const record = this.worktreeRun(id);
-    const lists = await Promise.all(record.trees.map(async tree =>
-      (await this.host!.worktrees.changes(tree)).map(change => ({ ...change, repo: tree.target }))));
-    return lists.flat();
-  }
-
-  /** Reverts one file of a run. A finished run gets a new local commit so merging matches what you see. */
-  async discardFile(id: unknown, file: unknown, repo?: unknown): Promise<void> {
-    this.requireRunIdle(id);
-    const { record, tree } = this.runTree(id, repo);
-    if (typeof file !== 'string' || !file || file.length > 1_000) throw new Error('Choose a changed file.');
-    await this.host!.worktrees.discard(tree, file);
-    let changes: Awaited<ReturnType<WorkerHost['worktrees']['commit']>> | undefined;
-    if (record.status !== 'active' && record.finished) changes = await this.host!.worktrees.commit(tree, `xDev Squad: discard ${file}`);
-    await this.updateRun(record.id, (saved, state) => {
-      const target = saved.trees?.find(candidate => candidate.target === tree.target);
-      if (changes && target) Object.assign(target, { commit: changes.files ? changes.commit : undefined, stat: changes.stat, files: changes.files });
-      // The files are no longer the ones the verify commands read.
-      saved.touched = Date.now();
-      state.entries.push({ author: 'Squad', run: record.id, text: `Discarded the changes to ${file}${changes ? ` and committed the result to ${tree.branch}` : ''}.` });
-    });
-  }
-
-  /**
-   * Sends review feedback on the changes back to Implement as a new step in the same worktree.
-   * A finished run becomes active again; its next commit lands on the same branch.
-   */
-  async requestChanges(id: unknown, textInput: unknown, repo?: unknown, accountInput?: unknown): Promise<void> {
-    this.requireRunIdle(id);
-    const { record, tree } = this.runTree(id, repo);
-    if (typeof textInput !== 'string' || !textInput.trim() || textInput.length > 4_000) throw new Error('Describe the changes you want, up to 4,000 characters.');
-    if (tree.merged) throw new Error(`${tree.branch} is already merged. Start a new request in chat instead.`);
-    const options = this.options();
-    const directory = await this.directory();
-    // Continue the last Implement session in this repository, with its account, when one is kept.
-    const session = options.resumeFeedback
-      ? [...record.sessions].reverse().find(item => item.role === 'Implement' && (item.repo ?? '.') === tree.target) : undefined;
-    const sessionProfile = session && directory.terminals.find(profile => terminalProfileId(profile) === session.profileId);
-    const pool = this.poolProfiles(directory, options);
-    const hasAccount = accountInput !== undefined && accountInput !== null && accountInput !== '';
-    const named = hasAccount
-      ? directory.terminals.find(profile => !profile.disabled && (terminalProfileId(profile) === accountInput || profile.name === accountInput)) : undefined;
-    if (hasAccount && !named) throw new Error('That is not an enabled Claude Code account here.');
-    const seat = this.agentFor('Implement', directory);
-    // A run planned with its own accounts may have no Implement seat: keep the account that did the work.
-    const earlier = seat?.kind === 'claude' ? undefined
-      : [...record.steps].reverse().find(step => step.role === 'Implement' && step.pooled && (step.repo ?? tree.target) === tree.target);
-    const pooled = named ?? sessionProfile ?? pool[0]
-      ?? (earlier && directory.terminals.find(profile => !profile.disabled && terminalProfileId(profile) === earlier.accountId));
-    const agent = pooled ? claudeAgent(pooled) : seat;
-    if (agent?.kind !== 'claude') throw new Error('Assign a Claude Code account to Implement under Roles to apply review feedback.');
-    const brief = `Apply this review feedback to the changes already made in this worktree (see git diff ${tree.base.slice(0, 12)}):\n${textInput.trim()}`;
-    await this.updateRun(record.id, (saved, state) => {
-      const step: RunStep = {
-        role: 'Implement', brief, profile: agent.name, kind: 'claude', accountId: agent.id, revision: agent.revision,
-        repo: tree.target, status: 'pending', feedback: true,
-        // A session belongs to one account and one CLI: another account starts fresh.
-        ...(pooled ? { pooled: true } : {}), ...(sessionProfile && session!.profileId === agent.id ? { resume: session!.sessionId } : {})
-      };
-      const next = saved.status === 'active' ? this.currentStep(saved) : -1;
-      saved.steps.splice(next < 0 ? saved.steps.length : next, 0, step);
-      saved.status = 'active';
-      state.entries.push({ author: 'You', to: 'Implement', run: record.id, text: `Requested changes${(saved.trees?.length ?? 0) > 1 ? ` in ${repoName(tree.target)}` : ''}: ${textInput.trim()}` });
-    });
-  }
-
-  /**
-   * Who said yes to a gate, and where, read before the run is written. The person is the one the caller names, else
-   * the one git names in the repository's folder now. `names` keeps git's answer for each folder during one approval,
-   * so an approval asks git once per folder.
-   */
-  private async gateBy(
-    origin: GateOrigin, folder: string | undefined, names?: Map<string, Promise<string | undefined>>
-  ): Promise<Pick<RunGate, 'by' | 'from' | 'client' | 'auto'>> {
-    const host = this.host;
-    const asked = origin.auto || origin.by || !folder || !host?.gitUser ? undefined
-      : names?.get(folder) ?? gitAnswer(() => host.gitUser!(folder));
-    if (asked && folder) names?.set(folder, asked);
-    const read = await asked;
-    const by = origin.auto ? '' : (origin.by ?? read ?? '').replace(/\s+/g, ' ').trim().slice(0, 100);
-    return { from: origin.from, ...(origin.client ? { client: origin.client.slice(0, 100) } : {}), ...(origin.auto ? { auto: true } : {}), ...(by ? { by } : {}) };
-  }
-
-  /**
-   * Who approved a stage, and where, read as for a gate of a run, with the workspace's first folder as the
-   * repository. A teammate's yes names the teammate (`team: <name>`), as `by` does.
-   */
-  private async stageBy(by: string | undefined, from: GateFrom): Promise<Pick<StageRecord, 'person' | 'from'>> {
-    const named = by && by !== 'human' && by !== 'auto' ? by : undefined;
-    const who = await this.gateBy({ from, ...(named ? { by: named } : {}) }, this.host?.folder());
-    return { ...(who.by ? { person: who.by } : {}), from: who.from };
-  }
-
-  /** The folder of a run's repository, where git is asked who the person is. */
-  private repoFolder(id: string, repo: string): string | undefined {
-    return this.run(id)?.trees?.find(candidate => candidate.target === repo)?.repo;
-  }
-
-  /** Records a push of one repository's branch, with the merge request link the remote returned. */
-  async recordPush(id: string, repo: string, result: PushResult, origin: GateOrigin = inVsCode): Promise<void> {
-    const who = await this.gateBy(origin, this.repoFolder(id, repo));
-    await this.updateRun(id, (saved, state) => {
-      const tree = saved.trees?.find(candidate => candidate.target === repo);
-      if (!tree) throw new Error('This run has no such repository.');
-      tree.pushed = { ...result, time: Date.now() };
-      addGate(saved, 'push', who, repo);
-      state.entries.push({
-        author: 'Squad', run: id,
-        text: `Pushed ${tree.branch}${(saved.trees?.length ?? 0) > 1 ? ` (${repoName(repo)})` : ''} to ${result.remote}${result.mergeRequest ? `, merge request into ${result.target}` : ''}${result.url ? `: ${result.url}` : '.'}`
-      });
-    });
-    // The issue of a workflow that this run builds learns where its change is reviewed.
-    const workflow = this.read().workflow;
-    if (result.url && workflow?.issue && workflow.runs?.includes(id)) {
-      const branch = this.run(id)?.trees?.find(candidate => candidate.target === repo)?.branch;
-      await this.commentOnIssue(workflow.id, 'mergeRequest', `**xDev SDLC** · ${result.mergeRequest ? 'Merge request' : 'Branch pushed'}${branch ? ` for \`${branch}\`` : ''}: ${result.url}`);
-    }
-  }
-
-  async recordDeploy(id: string, repo: string, deploy: { from: string; to?: string; url?: string; open?: string }, origin: GateOrigin = inVsCode): Promise<void> {
-    const who = await this.gateBy(origin, this.repoFolder(id, repo));
-    return this.updateRun(id, (saved, state) => {
-      const tree = saved.trees?.find(candidate => candidate.target === repo);
-      if (!tree) throw new Error('This run has no such repository.');
-      tree.deploy = { ...deploy, time: Date.now(), health: tree.deploy?.health };
-      addGate(saved, 'deploy', who, repo);
-      state.entries.push({
-        author: 'Squad', run: id,
-        text: deploy.to
-          ? `Opened a deploy merge request ${deploy.from} → ${deploy.to}${(saved.trees?.length ?? 0) > 1 ? ` (${repoName(repo)})` : ''}${deploy.url ? `: ${deploy.url}` : '.'} Merging it starts the deploy.`
-          : `${repoName(repo)} deploys when ${deploy.from} changes; no merge request needed.`
-      });
-    });
-  }
-
-  /**
-   * Records a health check. Once GitLab said this run's version is live, the answer is its state too: up for a 2xx, else
-   * down. Before, it is about the version before this run and changes no state.
-   */
-  recordHealth(id: string, repo: string, health: { url: string; status: number }): Promise<void> {
-    return this.updateRun(id, saved => {
-      const tree = saved.trees?.find(candidate => candidate.target === repo);
-      if (!tree) return;
-      const deploy = tree.deploy ?? { from: '', time: Date.now() };
-      const state: DeployState | undefined = deploy.liveAt === undefined ? deploy.state : healthy(health.status) ? 'up' : 'down';
-      tree.deploy = { ...deploy, health: { ...health, time: Date.now() }, ...(state ? { state } : {}) };
-    });
-  }
-
-  /**
-   * Records what the watch of a deploy learned, replacing what it learned before; a health answer in it is the last
-   * health check. False, and nothing recorded, when the run is gone or the repository was deployed again since `since`.
-   */
-  async recordDeployProgress(id: string, repo: string, since: number, progress: DeployProgress): Promise<boolean> {
-    const current = (record?: RunRecord) => record?.trees?.find(candidate => candidate.target === repo && candidate.deploy?.time === since);
-    const found = current(this.run(id))?.deploy;
-    if (!found) return false;
-    const { health, ...learned } = progress;
-    const { state, mergedAt, liveAt, pipeline, reason } = found;
-    // Nothing new: the record is not written again each minute.
-    if (!health && JSON.stringify({ state, mergedAt, liveAt, pipeline, reason }) === JSON.stringify({ state: learned.state, mergedAt: learned.mergedAt, liveAt: learned.liveAt, pipeline: learned.pipeline, reason: learned.reason })) return true;
-    let recorded = false;
-    await this.updateRun(id, saved => {
-      const tree = current(saved);
-      if (!tree?.deploy) return;
-      const { state: _state, mergedAt: _merged, liveAt: _live, pipeline: _pipeline, reason: _reason, ...deploy } = tree.deploy;
-      tree.deploy = { ...deploy, ...learned, ...(health ? { health: { ...health, time: Date.now() } } : {}) };
-      recorded = true;
-    }).catch(() => undefined);
-    return recorded;
-  }
-
-  async recordMerge(id: string, repo: string, into: string, origin: GateOrigin = inVsCode): Promise<void> {
-    const who = await this.gateBy(origin, this.repoFolder(id, repo));
-    return this.updateRun(id, (saved, state) => {
-      const tree = saved.trees?.find(candidate => candidate.target === repo);
-      if (!tree) return;
-      tree.merged = Date.now();
-      addGate(saved, 'merge', who, repo);
-      state.entries.push({ author: 'Squad', run: id, text: `Merged ${tree.branch}${(saved.trees?.length ?? 0) > 1 ? ` (${repoName(repo)})` : ''} into ${into} locally.` });
-    });
-  }
-
-  /**
-   * Records that a merge or push went ahead on a run that is unchecked or failed; returns the check from before, or
-   * undefined when nothing needed overriding. A yes covers one action; the override keeps each action confirmed for
-   * the work as it is, and which was the latest.
-   */
-  async recordOverride(id: unknown, action: 'merge' | 'push'): Promise<RunCheck | undefined> {
-    const record = this.run(id);
-    if (!record) return undefined;
-    const check = deliveryCheck(record, action);
-    if (check.state !== 'unchecked' && check.state !== 'failed') return undefined;
-    await this.updateRun(record.id, saved => {
-      // A yes for the same work joins the ones before it. Work or checks that came after those start again.
-      const earlier = runCheckState(saved).state === 'overridden' ? overrideActions(saved.override).filter(done => done !== action) : [];
-      saved.override = { time: Date.now(), action, actions: [...earlier, action], state: check.state as 'unchecked' | 'failed', reasons: check.reasons };
-    });
-    return check;
   }
 
   async removeRun(id: unknown): Promise<void> {
@@ -2199,8 +416,8 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     });
   }
 
-  /** Removes a run whose work is merged or pushed, with its worktrees, local branches, and worker transcripts. */
-  private async disposeRun(stale: RunRecord, reason = 'to make room for a new run'): Promise<void> {
+  /** Removes a run whose work is merged or pushed, with its worktrees, local branches, and worker transcripts. @internal */
+  async disposeRun(stale: RunRecord, reason = 'to make room for a new run'): Promise<void> {
     // The caller may hold an old copy; the run may have been reopened or started meanwhile.
     const record = this.run(stale.id);
     if (!record || !disposableRun(record) || this.busyRun(record.id) || this.verifying.has(record.id)) return;
@@ -2239,499 +456,6 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     return stale.length;
   }
 
-  async discard(id: unknown): Promise<void> {
-    this.requireChatIdle();
-    const plan = this.requirePlan(id);
-    await this.write(state => {
-      if (state.plan?.id !== plan.id) throw new Error('This plan is no longer available.');
-      state.plan = undefined;
-      if (state.workflow?.planId === plan.id) state.workflow.planId = undefined;
-      state.entries.push({ author: 'Squad', text: 'Plan discarded.' });
-    });
-  }
-
-  /**
-   * Starts a workflow from a brief, an issue, or both. An issue's title, link, and body become the brief, and its
-   * task list or acceptance criteria become the first Requirements draft.
-   */
-  async startWorkflow(input: unknown, issueInput?: unknown): Promise<void> {
-    this.requireIdle();
-    const reference = typeof issueInput === 'string' ? issueInput.trim() : '';
-    const own = typeof input === 'string' ? input.trim() : '';
-    if (!reference) {
-      const brief = workflowText(input, workflowBriefLimit, 'a project brief');
-      return this.write(state => {
-        if (state.workflow) throw new Error('A workflow is already open in this workspace.');
-        state.workflow = { id: randomUUID(), brief, approved: [], version: 2, time: Date.now() };
-        state.entries.push({ author: 'Squad', text: `SDLC workflow started · ${shorten(brief, 120)}` });
-      });
-    }
-    if (own.length > workflowBriefLimit) throw new Error(`Enter a project brief up to ${workflowBriefLimit.toLocaleString('en')} characters.`);
-    if (this.read().workflow) throw new Error('A workflow is already open in this workspace.');
-    if (!this.host?.issue) throw new Error('Issues can be read only in a VS Code window with a workspace folder.');
-    const issue = await this.host.issue(reference);
-    const fromIssue = issueBrief(issue, workflowBriefLimit - (own ? own.length + 2 : 0));
-    const brief = (own ? `${own}\n\n${fromIssue}` : fromIssue).slice(0, workflowBriefLimit);
-    const draft = requirementsDraft(issue);
-    const { provider, host, repo, number, url, title } = issue;
-    await this.write(state => {
-      if (state.workflow) throw new Error('A workflow is already open in this workspace.');
-      state.workflow = {
-        id: randomUUID(), brief, approved: [], version: 2, time: Date.now(),
-        issue: { provider, host, repo, number, url, title }, ...(draft ? { draft } : {})
-      };
-      state.entries.push({ author: 'Squad', text: `SDLC workflow started from ${repo}#${number}${issue.state !== 'open' && issue.state !== 'opened' ? ` (${issue.state})` : ''} · ${shorten(title, 120)}` });
-    });
-  }
-
-  /**
-   * Starts a workflow from a GitHub Spec Kit spec, given as its text or as a path the host reads. The spec becomes the
-   * brief, after the user's own words if any, and its FR and SC items become the first Requirements draft.
-   */
-  async startWorkflowFromSpec(source: SpecSource | string, input?: unknown): Promise<void> {
-    this.requireIdle();
-    const own = typeof input === 'string' ? input.trim() : '';
-    if (own.length > workflowBriefLimit) throw new Error(`Enter a project brief up to ${workflowBriefLimit.toLocaleString('en')} characters.`);
-    if (this.read().workflow) throw new Error('A workflow is already open in this workspace.');
-    let spec: SpecSource;
-    if (typeof source === 'string') {
-      if (!this.host?.readSpec) throw new Error('Specs can be read only in a VS Code window with a workspace folder.');
-      spec = await this.host.readSpec(specPathOf(source));
-    } else {
-      spec = source;
-    }
-    const path = specPathOf(spec.path);
-    if (typeof spec.text !== 'string' || !spec.text.trim()) throw new Error(`${path} is empty. Write the spec first (Spec Kit: /speckit.specify).`);
-    const parsed = parseSpec(spec.text, path);
-    const files = (spec.files ?? []).filter(name => typeof name === 'string').slice(0, 20);
-    const fromSpec = specBrief(parsed, path, spec.text, files, workflowBriefLimit - (own ? own.length + 2 : 0));
-    const brief = (own ? `${own}
-
-${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
-    const draft = specRequirementsDraft(parsed, path);
-    await this.write(state => {
-      if (state.workflow) throw new Error('A workflow is already open in this workspace.');
-      state.workflow = {
-        id: randomUUID(), brief, approved: [], version: 2, time: Date.now(),
-        spec: { path, title: parsed.title }, ...(draft ? { draft } : {})
-      };
-      state.entries.push({ author: 'Squad', text: `SDLC workflow started from ${path} · ${shorten(parsed.title, 120)}` });
-    });
-  }
-
-  submitStageDraft(id: unknown, step: unknown, input: unknown): Promise<void> {
-    this.requireIdle();
-    const output = workflowText(input, workflowOutputLimit, 'a stage draft');
-    return this.write(state => {
-      const { workflow, stage } = this.currentStage(state, id, step);
-      if (stage.kind === 'plan' || stage.kind === 'build' || stage.kind === 'verify') {
-        throw new Error(`The ${stage.name} stage completes in Squad, not from a draft. ${stageHint(stage.kind)}`);
-      }
-      if (workflow.draft) throw new Error('There is already a draft for this stage. Review it in Workflow.');
-      this.workflowIssue = undefined;
-      workflow.draft = output;
-      state.entries.push({ author: 'Squad', text: `SDLC stage draft submitted · ${stage.name}` });
-    });
-  }
-
-  /**
-   * Approves the current stage. Plan and Build stages normally complete by themselves from Squad; approving
-   * them by hand records a result made outside Squad. Verify needs every check to pass, or `override`.
-   * Release writes the entry to CHANGELOG.md in every worktree of the workflow's runs and commits it.
-   * The stage keeps who said yes and where (`from`, VS Code unless the caller says otherwise), as a gate of a run does.
-   */
-  async approveStage(
-    id: unknown, step: unknown, input: unknown, approval?: { draft: string; signal: AbortSignal },
-    options: { override?: boolean; by?: string; from?: GateFrom } = {}
-  ): Promise<void> {
-    this.requireIdle();
-    const output = workflowText(input, workflowOutputLimit, 'a stage result');
-    const current = this.currentStage(this.read(), id, step);
-    const linked = this.linkedRuns(current.workflow);
-    if (current.stage.kind === 'plan' && current.workflow.planId && this.read().plan?.id === current.workflow.planId) {
-      throw new Error('Lead\'s plan for this workflow is waiting in Chat. Approve or discard it there.');
-    }
-    if (current.stage.kind === 'build' && linked.some(record => record.status === 'active')) {
-      throw new Error('A run of this workflow is still active. Run or skip its steps under Worker runs, or finish it.');
-    }
-    if (current.stage.kind === 'verify' && !options.override) {
-      const checks = current.workflow.checks ?? [];
-      if (!checks.length) throw new Error('Run the checks first, or approve with failing checks.');
-      const failed = checks.filter(check => !check.ok).length;
-      if (failed) throw new Error(`${failed} of ${checks.length} checks failed. Fix them and run the checks again, or approve with failing checks.`);
-    }
-    const who = await this.stageBy(options.by, options.from ?? 'vscode');
-    let released: Workflow['released'];
-    const commits = new Map<string, { target: string; commit?: string; stat?: string; files?: number }[]>();
-    if (current.stage.kind === 'release' && this.host?.writeChangelog) {
-      released = [];
-      for (const record of linked) {
-        this.requireRunIdle(record.id);
-        for (const tree of record.trees ?? []) {
-          try {
-            await this.host.writeChangelog(tree.path, output);
-            const result = await this.host.worktrees.commit(tree, withTrailers(
-              releaseMessage(runName(record), current.workflow.issue, this.host.issueSettings?.().closeOnMerge ?? true), this.host.commitOptions?.().trailers ?? []));
-            commits.set(record.id, [...(commits.get(record.id) ?? []), { target: tree.target, ...result }]);
-            released.push({ repo: tree.target, ...(result.commit ? { commit: result.commit } : {}) });
-          } catch (error) {
-            released.push({ repo: tree.target, error: error instanceof Error ? error.message.slice(0, 300) : 'Could not write the changelog.' });
-          }
-        }
-      }
-    }
-    await this.write(state => {
-      const { workflow, stage } = this.currentStage(state, id, step);
-      approval?.signal.throwIfAborted();
-      if (approval && workflow.draft !== approval.draft) throw new Error('The stage draft has changed.');
-      if (stage.kind === 'text' && stage.name === 'Requirements' && workflow.version === 2) workflow.requirements = parseRequirements(output);
-      if (stage.kind === 'plan') workflow.planning = undefined;
-      for (const [runId, trees] of commits) {
-        const record = state.runs?.find(candidate => candidate.id === runId);
-        for (const result of trees) {
-          const tree = record?.trees?.find(candidate => candidate.target === result.target);
-          if (tree && result.commit) Object.assign(tree, { commit: result.commit, stat: result.stat, files: result.files });
-        }
-        // A push from before the release commit no longer covers the branch, so the run is not removed to make room.
-        if (record && trees.some(result => result.commit)) record.finished = Date.now();
-      }
-      if (released) workflow.released = released;
-      const failing = stage.kind === 'verify' && (!workflow.checks?.length || workflow.checks.some(check => !check.ok));
-      completeStage(state, workflow, output, options.by ?? 'human', failing, who);
-      if (released?.length) {
-        const done = released.filter(item => item.commit).length;
-        if (done && workflow.issue && (this.host?.issueSettings?.().closeOnMerge ?? true)) {
-          state.entries.push({ author: 'Squad', text: `The release commit says "${closingReference(workflow.issue)}": merging the branch closes the issue.` });
-        }
-        state.entries.push({
-          author: 'Squad', text: `Release notes committed to CHANGELOG.md in ${done} of ${released.length} worktree${released.length === 1 ? '' : 's'}.${released.some(item => item.error) ? ` Not committed: ${released.filter(item => item.error).map(item => `${repoName(item.repo)}: ${item.error}`).join('; ')}.` : ''} Use Push & MR on the run to open the merge request.`
-        });
-      }
-    });
-    if (current.stage.kind === 'release') {
-      const workflow = this.read().workflow;
-      if (workflow?.id === current.workflow.id) await this.commentOnIssue(workflow.id, 'release', releaseComment(workflow, this.traceRuns(workflow)));
-      await this.keepEvidence(current.workflow.id);
-      for (const listener of this.released) {
-        try {
-          listener(current.workflow.id);
-        } catch {
-          // A listener never fails the approval.
-        }
-      }
-    }
-  }
-
-  /** Comments on the workflow's issue, when it has one and comments are on. A failure is recorded, not thrown. */
-  private async commentOnIssue(workflowId: string, kind: 'release' | 'mergeRequest', body: string): Promise<void> {
-    const workflow = this.read().workflow;
-    if (!workflow?.issue || workflow.id !== workflowId || !this.host?.commentIssue || !(this.host.issueSettings?.().comments ?? true)) return;
-    let error: string | undefined;
-    try {
-      await this.host.commentIssue(workflow.issue, body);
-    } catch (failure) {
-      error = failure instanceof Error ? failure.message.slice(0, 300) : 'Could not comment on the issue.';
-    }
-    await this.write(state => {
-      if (state.workflow?.id !== workflowId) return;
-      state.workflow.issueComments = [...(state.workflow.issueComments ?? []), { time: Date.now(), kind, ...(error ? { error } : {}) }].slice(-20);
-      const name = `${state.workflow.issue!.repo}#${state.workflow.issue!.number}`;
-      state.entries.push({ author: 'Squad', text: error ? `Could not comment on ${name}: ${error}` : `Commented on ${name}${kind === 'mergeRequest' ? ' with the merge request' : ' with the release summary'}.` });
-    }).catch(() => undefined);
-  }
-
-  resetWorkflow(id: unknown): Promise<void> {
-    this.requireIdle();
-    return this.write(state => {
-      if (!state.workflow || state.workflow.id !== id) throw new Error('The workflow has changed.');
-      state.workflow = undefined;
-    });
-  }
-
-  stageRequest(id: unknown, step: unknown): {
-    instruction: string;
-    brief: string;
-    approved: { stage: string; result: string }[];
-    skills: Pick<Skill, 'name' | 'instructions'>[];
-    memory?: string[];
-    requirements?: { id: string; text: string }[];
-    runs?: TraceRun[];
-    checks?: VerifyCheck[];
-  } {
-    const { workflow, stage } = this.currentStage(this.read(), id, step);
-    const memory = this.memory.context();
-    const stages = stagesOf(workflow);
-    const runs = stage.kind === 'release' ? this.traceRuns(workflow) : [];
-    return {
-      instruction: stage.instruction,
-      brief: workflow.brief,
-      approved: workflow.approved.map((result, index) => ({
-        stage: stages[index].name, result: shorten(result, 2_000)
-      })),
-      skills: this.customizations.activeSkills(),
-      ...(memory.length ? { memory } : {}),
-      ...(workflow.requirements?.length ? { requirements: workflow.requirements } : {}),
-      ...(runs.length ? { runs } : {}),
-      ...(stage.kind === 'release' && workflow.checks?.length ? { checks: workflow.checks.map(check => ({ ...check, output: shorten(check.output, 300) })) } : {})
-    };
-  }
-
-  /**
-   * Drafts the current stage. A text or Release stage is drafted by its role's API profile or Claude Code
-   * account; Plan asks Lead for a Squad plan; Verify runs the checks. Build has no draft.
-   */
-  async draftStage(id: unknown, step: unknown, signal?: AbortSignal): Promise<StartedRun> {
-    this.requireIdle();
-    const { workflow, stage } = this.currentStage(this.read(), id, step);
-    if (stage.kind === 'plan') return this.planStage(id, step, signal);
-    if (stage.kind === 'verify') return this.verifyStage(id, step, signal);
-    if (stage.kind === 'build') throw new Error(stageHint('build'));
-    const request = this.stageRequest(id, step);
-    const agent = this.agentFor(stage.role, await this.directory());
-    if (!agent && stage.kind === 'release') {
-      await this.write(state => {
-        this.currentStage(state, id, step).workflow.draft = releaseDraft(workflow, this.traceRuns(workflow));
-      });
-      return { finished: Promise.resolve([]) };
-    }
-    if (!agent) throw new Error(`Assign an API profile or Claude Code account to ${stage.role} under Roles, or copy the stage brief to a terminal.`);
-    if (agent.kind === 'claude' && (!this.host || !this.host.folder())) throw new Error('Open a workspace folder to draft with a Claude Code account.');
-    const run = await this.launch(`Drafting ${stage.name}…`, signal, state => {
-      this.currentStage(state, id, step);
-      if (state.plan) throw new Error('Approve or discard the pending Squad plan before drafting a stage.');
-      this.workflowIssue = undefined;
-      state.entries.push({ author: 'You', to: stage.role, text: `Draft the SDLC ${stage.name} stage.` });
-    }, async run => {
-      let answer: string;
-      let cost = 0;
-      if (agent.kind === 'claude') {
-        await this.host!.prepare?.();
-        const stdout = await this.work({
-          executable: await this.host!.executable(agent.profile.provider), profile: agent.profile, cwd: this.host!.folder()!, role: stage.role,
-          mode: 'ask', prompt: JSON.stringify(request),
-          system: `You are ${stage.role} in xDev Squad, drafting the ${stage.name} stage of an SDLC workflow. ${stage.instruction} You may read the repository (read-only) to make the document concrete; do not change files. Return status "done", a one-line "summary", and the complete stage document in Markdown as one artifact named "${stage.name}" of kind "markdown".${dataNote} Reply in the user's language.${readOnlyGitNote(agent.profile)}`,
-          settings: this.host!.settings(stage.role), signal: run.signal, onActivity: this.track(run, stage.role, agent.name)
-        });
-        const result = parseWorkerOutput(stdout);
-        const document = result.artifacts.find(item => typeof item.content === 'string' && item.content.trim())?.content;
-        answer = typeof document === 'string' ? document : result.summary;
-        cost = result.costUsd;
-      } else {
-        answer = await chat(agent.account, [
-          { role: 'system', content: `You are ${stage.role}, drafting the ${stage.name} stage. ${stage.instruction} ${textOnly} Use the provided project brief, approved results, and workspace skill instructions. Reply in the user's language.` },
-          { role: 'user', content: JSON.stringify(request) }
-        ], { signal: run.signal });
-      }
-      run.signal.throwIfAborted();
-      const draft = answer.trim().slice(0, workflowOutputLimit);
-      if (!draft) throw new Error('The AI returned an empty draft.');
-      await this.write(state => {
-        run.signal.throwIfAborted();
-        this.currentStage(state, id, step).workflow.draft = draft;
-        state.entries.push(this.reply(stage.role, agent, draft, cost));
-      }, run);
-    });
-    return this.withIssue(run, workflow);
-  }
-
-  /** Asks Lead for a Squad plan built from the approved requirements and design. The plan is linked to the workflow. */
-  async planStage(id: unknown, step: unknown, signal?: AbortSignal): Promise<StartedRun> {
-    this.requireIdle();
-    const { workflow, stage } = this.currentStage(this.read(), id, step);
-    if (stage.kind !== 'plan') throw new Error('This workflow stage is not a Plan stage.');
-    if (this.read().plan) throw new Error('Approve or discard the pending Squad plan in Chat first.');
-    const stages = stagesOf(workflow);
-    const section = (name: string) => workflow.approved[stages.findIndex(candidate => candidate.name === name)];
-    const requirements = workflow.requirements?.map(item => `${item.id}: ${item.text}`).join('\n') || section('Requirements') || '';
-    const prompt = shorten([
-      'SDLC workflow · Plan stage. Turn the approved requirements and design into tasks for the workers.',
-      'Start each task brief with the requirement ids it covers, such as "REQ-1, REQ-2:". Include Implement, Review, and Tests tasks unless the design says otherwise. Each brief states its acceptance criteria.',
-      `Project brief:\n${shorten(workflow.brief, 1_500)}`,
-      requirements && `Requirements:\n${shorten(requirements, 2_500)}`,
-      section('Design') && `Design:\n${shorten(section('Design')!, 3_000)}`
-    ].filter(Boolean).join('\n\n'), chatPromptLimit);
-    await this.write(state => {
-      const current = this.currentStage(state, id, step).workflow;
-      this.workflowIssue = undefined;
-      current.planning = true;
-      current.planId = undefined;
-    });
-    try {
-      return this.withIssue(await this.send(prompt, signal), workflow);
-    } catch (error) {
-      await this.write(state => {
-        if (state.workflow?.id === workflow.id) state.workflow.planning = undefined;
-      }).catch(() => undefined);
-      throw error;
-    }
-  }
-
-  /**
-   * Runs the quality-gate commands in every worktree of the workflow's runs, or in the workspace folder when
-   * the workflow has no run with a worktree that is still there. The results become the Verify draft, and the checks
-   * of each run whose worktree they ran in. While the commands run, those runs are held as by their own checks.
-   */
-  async verifyStage(id: unknown, step: unknown, signal?: AbortSignal): Promise<StartedRun> {
-    this.requireIdle();
-    const { workflow, stage } = this.currentStage(this.read(), id, step);
-    if (stage.kind !== 'verify') throw new Error('This workflow stage is not a Verify stage.');
-    const host = this.host;
-    if (!host?.check) throw new Error('Checks run only in a VS Code window with a workspace folder.');
-    const linked = this.linkedRuns(workflow);
-    if (linked.some(record => record.status === 'active')) throw new Error('A run of this workflow is still active. Finish it before running the checks.');
-    const folder = host.folder();
-    // A target that is a run's worktree keeps the run, so that its checks are the run's checks too. A worktree that
-    // was cleaned up is left out: a command that cannot start there is not a check that failed.
-    const targets: { repo: string; cwd: string; run?: string }[] = linked.flatMap(record =>
-      (record.trees ?? []).filter(tree => existsSync(tree.path)).map(tree => ({ repo: tree.target, cwd: tree.path, run: record.id })));
-    if (!targets.length && folder) targets.push({ repo: '.', cwd: folder });
-    if (!targets.length) throw new Error('Open a workspace folder to run the checks.');
-    const plan = targets.map(target => ({
-      ...target,
-      commands: [...(host.verifyCommands?.(target.repo === '.' ? undefined : target.repo) ?? [])]
-    }));
-    if (!plan.some(target => target.commands.length)) {
-      throw new Error('Set the checks to run in xdevAi.sdlc.verifyCommands, such as "npm test" and "npm run lint".');
-    }
-    /** The runs in whose worktrees commands will run. */
-    const held = [...new Set(plan.flatMap(target => target.run && target.commands.length ? [target.run] : []))];
-    const requireNoneChecking = () => {
-      if (held.some(runId => this.verifying.has(runId))) throw new Error('The checks of a run of this workflow are running. Run the Verify stage when they end.');
-    };
-    requireNoneChecking();
-    const run = await this.launch('Running checks…', signal, state => {
-      this.currentStage(state, id, step);
-      this.workflowIssue = undefined;
-    }, async run => {
-      // No step of these runs starts while the commands read their files, and Stop of such a run stops the stage.
-      requireNoneChecking();
-      for (const runId of held) this.verifying.set(runId, { controller: run.controller });
-      try {
-        const checks: VerifyCheck[] = [];
-        /** The checks that ran in the worktrees of each run. */
-        const ofRun = new Map<string, VerifyCheck[]>();
-        const started = Date.now();
-        for (const target of plan) {
-          const add = (check: VerifyCheck) => {
-            checks.push(check);
-            if (target.run) ofRun.set(target.run, [...(ofRun.get(target.run) ?? []), check]);
-          };
-          const service = target.run && target.commands.length ? await this.serviceForChecks(target.run, target.repo, target.cwd, run.signal) : undefined;
-          try {
-            if (service?.failed) add(service.failed);
-            for (const command of service?.failed ? [] : target.commands) {
-              run.status = `Checking ${targets.length > 1 ? `${repoName(target.repo)}: ` : ''}${command}…`;
-              this.changed();
-              const result = await host.check!(target.cwd, command, run.signal, service?.env);
-              run.signal.throwIfAborted();
-              add({ repo: target.repo, command, ok: result.code === 0, code: result.code, ms: result.ms, output: maskValues(result.output, service?.env) });
-            }
-          } finally {
-            await service?.release();
-          }
-        }
-        await this.write(state => {
-          run.signal.throwIfAborted();
-          const current = this.currentStage(state, id, step).workflow;
-          current.checks = checks;
-          current.draft = verifyReport(checks);
-          // The same commands in the same worktrees as xdev_squad_verify: the run is checked by them too. Checks of the
-          // run that started after these did, in another window, read newer files and stay.
-          for (const [runId, own] of ofRun) {
-            const record = state.runs?.find(candidate => candidate.id === runId);
-            if (!record || (record.verify && (record.verify.started ?? record.verify.time) > started)) continue;
-            record.verify = { started, time: Date.now(), checks: own };
-          }
-          const passed = checks.filter(check => check.ok).length;
-          state.entries.push({ author: 'Squad', text: `Verify · ${passed} of ${checks.length} checks passed.${passed < checks.length ? ` Failed: ${checks.filter(check => !check.ok).map(check => check.command).join(', ')}.` : ''}` });
-        }, run);
-      } finally {
-        for (const runId of held) this.verifying.delete(runId);
-        this.changed();
-      }
-    });
-    return this.withIssue(run, workflow);
-  }
-
-  /** Calls the listener after the user approves the Release stage of a workflow in this window. */
-  onDidRelease(listener: (workflowId: string) => void): { dispose(): void } {
-    this.released.add(listener);
-    return { dispose: () => this.released.delete(listener) };
-  }
-
-  /** A Markdown report of the current workflow with requirement traceability. */
-  workflowReport(id?: unknown): string {
-    const workflow = this.read().workflow;
-    if (!workflow || (id !== undefined && workflow.id !== id)) throw new Error('Start a workflow in xDev Squad → Workflow.');
-    return workflowReport(workflow, this.traceRuns(workflow));
-  }
-
-  /**
-   * The evidence file of the current workflow, at any stage: Markdown for a person and JSON for a tool, written from
-   * the records of the workflow and its runs. Before Release is approved it is a draft and says so.
-   */
-  evidenceFile(id?: unknown): EvidenceFile {
-    const workflow = this.read().workflow;
-    if (!workflow || (id !== undefined && workflow.id !== id)) throw new Error('Start a workflow in xDev Squad → Workflow.');
-    return evidenceFile(workflow, this.linkedRuns(workflow).map(evidenceRun));
-  }
-
-  /**
-   * Keeps the evidence file of a workflow whose Release was just approved, as a shared artifact, and writes its hash
-   * to the audit log. The release is done by then, so a failure is said in the chat and not thrown. A window without
-   * a place for artifacts keeps none.
-   */
-  private async keepEvidence(workflowId: string): Promise<void> {
-    if (!this.artifacts) return;
-    let text: string;
-    try {
-      const workflow = this.read().workflow;
-      if (workflow?.id !== workflowId) return;
-      const file = this.evidenceFile(workflowId);
-      const released = workflow.log?.[stagesOf(workflow).length - 1]?.time ?? Date.now();
-      const artifact = await this.artifacts.save({
-        name: evidenceName(workflow, released), kind: 'markdown', content: file.markdown,
-        description: `Evidence file of the release: requirements, gates, and checks. SHA-256 of its JSON form: ${file.sha256}`
-      }, 'xDev AI');
-      this.host?.audit?.('evidence_written', true, { workflowId, artifact: artifact.name, sha256: file.sha256 });
-      text = `Evidence file saved as the shared artifact “${artifact.name}”.`;
-    } catch (error) {
-      this.host?.audit?.('evidence_written', false, { workflowId }, error);
-      text = `The evidence file was not saved: ${(error instanceof Error ? error.message : 'unknown error').slice(0, 300)} The release is not affected. Save the file with “xDev AI: Export Evidence File”.`;
-    }
-    await this.write(state => { state.entries.push({ author: 'Squad', text }); }).catch(() => undefined);
-  }
-
-  private linkedRuns(workflow: Workflow): RunRecord[] {
-    const runs = this.read().runs ?? [];
-    return (workflow.runs ?? []).flatMap(runId => runs.filter(record => record.id === runId));
-  }
-
-  private traceRuns(workflow: Workflow): TraceRun[] {
-    return this.linkedRuns(workflow).map(traceRun);
-  }
-
-  private withIssue(run: StartedRun, workflow: Workflow): StartedRun {
-    return { finished: run.finished.then(entries => {
-      const issue = entries.find(entry => entry.author === 'Squad' && !/^Verify ·|^Plan approved|^SDLC/.test(entry.text));
-      const current = this.read().workflow;
-      if (issue && current?.id === workflow.id && current.approved.length === workflow.approved.length && !current.planId && !current.draft) {
-        this.workflowIssue = { id: workflow.id, step: workflow.approved.length, text: issue.text };
-        this.changed();
-      }
-      return entries;
-    }) };
-  }
-
-  private currentStage(state: Thread, id: unknown, step: unknown) {
-    const workflow = state.workflow;
-    const stage = workflowStage(workflow);
-    if (!workflow || !stage || workflow.id !== id || workflow.approved.length !== step) {
-      throw new Error('This workflow stage is no longer current.');
-    }
-    return { workflow, stage };
-  }
-
   /** Stops the work on one run, or everything in flight when no run is named. */
   cancel(id?: unknown): void {
     // The checks of a run are work on it too, though no step: a command that will not end is stopped here.
@@ -2766,26 +490,26 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
     if (this.remoteRun(this.read().inFlight)) throw new Error('Another VS Code window is running a Squad step for this workspace. Wait for it to finish.');
   }
 
-  /** Nothing at all is in flight: for changes to the chat sessions or the workflow. */
-  private requireIdle(): void {
+  /** Nothing at all is in flight: for changes to the chat sessions or the workflow. @internal */
+  requireIdle(): void {
     if (this.active) throw new Error('Wait for the current run or stop it first.');
     this.requireLocal();
   }
 
-  /** No chat request, plan approval, or draft is in flight. Steps of runs may be working. */
-  private requireChatIdle(): void {
+  /** No chat request, plan approval, or draft is in flight. Steps of runs may be working. @internal */
+  requireChatIdle(): void {
     if (this.working.has('')) throw new Error('Wait for the current run or stop it first.');
     this.requireLocal();
   }
 
-  /** No step of this run is working. Other runs may be. */
-  private requireRunIdle(id: unknown): void {
+  /** No step of this run is working. Other runs may be. @internal */
+  requireRunIdle(id: unknown): void {
     if (this.busyRun(id)) throw new Error('Wait for the current run or stop it first.');
     this.requireLocal();
   }
 
-  /** A step of this run may start: the run is idle and fewer runs than the limit are working. */
-  private requireFree(id: string): void {
+  /** A step of this run may start: the run is idle and fewer runs than the limit are working. @internal */
+  requireFree(id: string): void {
     this.requireRunIdle(id);
     const limit = this.options().maxParallel;
     const steps = [...this.working.keys()].filter(Boolean).length;
@@ -2795,13 +519,7 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
     }
   }
 
-  private requirePlan(id: unknown): Plan {
-    const plan = this.read().plan;
-    if (!plan || id !== plan.id) throw new Error('This plan is no longer available.');
-    return plan;
-  }
-
-  private async directory(): Promise<{ accounts: Account[]; terminals: TerminalProfile[] }> {
+  /** @internal */ async directory(): Promise<{ accounts: Account[]; terminals: TerminalProfile[] }> {
     const [{ accounts }, terminals] = await Promise.all([
       this.accounts.read(),
       this.host ? this.host.profiles().then(list => list.filter(profile => workerProviders.includes(profile.provider))) : Promise.resolve([])
@@ -2809,7 +527,7 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
     return { accounts, terminals };
   }
 
-  private agentFor(role: Role, { accounts, terminals }: { accounts: Account[]; terminals: TerminalProfile[] }): Agent | undefined {
+  /** @internal */ agentFor(role: Role, { accounts, terminals }: { accounts: Account[]; terminals: TerminalProfile[] }): Agent | undefined {
     const seat = this.squad.seat(role).account;
     const account = accounts.find(candidate => `api:${candidate.id}` === seat);
     if (account) return { kind: 'api', id: account.id, name: account.name, revision: account.revision, account };
@@ -2817,7 +535,7 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
     return profile && { kind: 'claude', id: terminalProfileId(profile), name: profile.name, revision: profile.configDir, profile };
   }
 
-  private verify(job: Job, directory: { accounts: Account[]; terminals: TerminalProfile[] }): Agent {
+  /** @internal */ verify(job: Job, directory: { accounts: Account[]; terminals: TerminalProfile[] }): Agent {
     if (job.pooled) {
       const profile = directory.terminals.find(candidate => terminalProfileId(candidate) === job.accountId);
       if (!profile || profile.configDir !== job.revision) {
@@ -2832,7 +550,7 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
     return agent;
   }
 
-  private reply(role: Role, agent: Agent, answer: string, cost = 0, tokens = 0): SquadChatEntry {
+  /** @internal */ reply(role: Role, agent: Agent, answer: string, cost = 0, tokens = 0): SquadChatEntry {
     const label = agent.kind === 'claude' ? `${agent.name} · ${terminalProviders[agent.profile.provider].name}` : agent.name;
     const price = formatCost(cost) || formatTokens(tokens);
     return { author: role, profile: price ? `${label} · ${price}` : label, text: shorten(answer, responseLimit) };
@@ -2852,8 +570,9 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
    * before and after the run, also when the run fails. When the two looks differ, one notice goes to `notices`, or
    * to the chat when the caller keeps none. Nothing is failed and nothing is put back. The notice names the run
    * during which the change was seen, not who made it: steps of other runs work at the same time, and so does the user.
+   * @internal
    */
-  private async work(request: WorkerRequest, readDirs: readonly string[] = [], notices?: string[]): Promise<string> {
+  async work(request: WorkerRequest, readDirs: readonly string[] = [], notices?: string[]): Promise<string> {
     const listed = await this.host!.profiles().catch(() => undefined);
     const codex = request.profile.provider === 'codex';
     // Claude Code reads only its working directory. For Codex the list is what keeps it out of the other accounts.
@@ -2888,7 +607,7 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
     }
   }
 
-  private track(run: ActiveRun, role: Role, profile: string): (activity: WorkerActivity) => void {
+  /** @internal */ track(run: ActiveRun, role: Role, profile: string): (activity: WorkerActivity) => void {
     run.live = { role, profile, since: Date.now(), items: [], reads: 0, edits: 0, commands: 0 };
     run.log = [];
     run.logged = 0;
@@ -2916,7 +635,7 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
     }, 250);
   }
 
-  private options(): SquadOptions {
+  /** @internal */ options(): SquadOptions {
     const configured = this.host?.options?.() ?? {};
     const options = { ...defaultSquadOptions, ...configured };
     return {
@@ -2974,7 +693,7 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
     });
   }
 
-  private read(): Thread {
+  /** @internal */ read(): Thread {
     const state = this.storage.get<Thread>(storageKey) ?? { entries: [] };
     // Checks that are saved as running and do not run here were left by a window that was closed or reloaded, or
     // could not save their end. They never finished, so they decided nothing: neither the flag nor what they had is read,
@@ -2992,7 +711,7 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
     };
   }
 
-  private write(update: (state: Thread) => void, run?: ActiveRun): Promise<void> {
+  /** @internal */ write(update: (state: Thread) => void, run?: ActiveRun): Promise<void> {
     const pending = this.writes.then(async () => {
       const state = structuredClone(this.read());
       const count = state.entries.length;
@@ -3007,7 +726,7 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
     return pending;
   }
 
-  private async launch(
+  /** @internal */ async launch(
     status: string, externalSignal: AbortSignal | undefined, setup: (state: Thread) => void,
     task: (run: ActiveRun) => Promise<void>,
     /** The run whose step this is, or '' for a chat request. */
@@ -3088,188 +807,100 @@ ${fromSpec}` : fromSpec).slice(0, workflowBriefLimit);
     }
     return run.entries;
   }
-}
 
-/** Links the plan just proposed to the workflow that asked Lead for it. */
-function linkPlan(state: Thread): void {
-  const workflow = state.workflow;
-  if (!state.plan || !workflow?.planning || workflowStage(workflow)?.kind !== 'plan') return;
-  workflow.planning = undefined;
-  workflow.planId = state.plan.id;
-  state.entries.push({ author: 'Squad', text: 'This plan is for the SDLC workflow. Approving it completes the Plan stage and starts Build.' });
-}
+  // Plans: squad-plan.ts.
+  setupOf(planId: string, start?: boolean): PreflightFinding[] | 'running' | undefined { return setupOf(this, planId, start); }
+  watchSetup(): void { return watchSetup(this); }
+  /** @internal */ untilStopped<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> { return untilStopped(this, work, signal); }
+  setupFor(planId: string, waitMs: number): Promise<PreflightFinding[] | 'running' | undefined> { return setupFor(this, planId, waitMs); }
+  /** @internal */ startSetup(plan: Pick<Plan, 'id'>, jobs: readonly Job[]): Promise<PreflightFinding[]> { return startSetup(this, plan, jobs); }
+  /** @internal */ checkJobs(jobs: readonly Job[], entry: { probe?: Promise<boolean> }, running?: Promise<boolean>): Promise<PreflightFinding[]> { return checkJobs(this, jobs, entry, running); }
+  /** @internal */ holderState(): HolderState | undefined { return holderState(this); }
+  checkSetup(signal?: AbortSignal): Promise<{ repositories: string[]; findings: PreflightFinding[] }> { return checkSetup(this, signal); }
+  /** @internal */ poolCandidates(directory: { terminals: TerminalProfile[] }, options: SquadOptions, provider?: TerminalProvider): TerminalProfile[] { return poolCandidates(this, directory, options, provider); }
+  /** @internal */ poolProfiles(directory: { terminals: TerminalProfile[] }, options: SquadOptions): TerminalProfile[] { return poolProfiles(this, directory, options); }
+  /** @internal */ assignPool(jobs: Job[], pool: TerminalProfile[], options: SquadOptions): Promise<{ jobs: Job[]; cursor?: number }> { return assignPool(this, jobs, pool, options); }
+  /** @internal */ recordPlan(role: Role, agent: Agent, prompt: string, plan: ReturnType<typeof parsePlan>, fallback: string, run: ActiveRun, cost?: number, planned?: { repos?: string[]; code?: string; lead?: LeadSession; keepLead?: boolean; cursor?: number; tokens?: number }): Promise<void> { return recordPlan(this, role, agent, prompt, plan, fallback, run, cost, planned); }
+  submitPlan(input: unknown, lead?: string): Promise<NonNullable<ReturnType<SquadChat['pendingPlan']>>> { return submitPlan(this, input, lead); }
+  approve(id: unknown, signal?: AbortSignal, approverInput?: unknown, repoInput?: unknown, origin?: GateOrigin): Promise<StartedRun> { return approve(this, id, signal, approverInput, repoInput, origin); }
+  discard(id: unknown): Promise<void> { return discard(this, id); }
+  /** @internal */ requirePlan(id: unknown): Plan { return requirePlan(this, id); }
 
-/** Records an approved stage result and moves the workflow to the next stage. `who` is the person and the place of a yes. */
-function completeStage(state: Thread, workflow: Workflow, output: string, by: string, override = false, who: Pick<StageRecord, 'person' | 'from'> = {}): void {
-  const stage = workflowStage(workflow);
-  if (!stage) return;
-  const index = workflow.approved.length;
-  workflow.approved.push(output.slice(0, workflowOutputLimit));
-  workflow.draft = undefined;
-  const log = workflow.log ?? [];
-  log[index] = { stage: stage.name, time: Date.now(), ...(by ? { by } : {}), ...(override ? { override } : {}), ...who };
-  workflow.log = log;
-  state.entries.push({ author: 'Squad', text: `SDLC stage ${by === 'auto' ? 'completed' : 'approved'} · ${stage.name}${override ? ' (with failing checks)' : ''}` });
-}
+  // Runs, their steps, workers, services, and checks: squad-run.ts.
+  /** @internal */ successor(failed: CliAgent, tried: ReadonlySet<string>): Promise<CliAgent | undefined> { return successor(this, failed, tried); }
+  transcript(id: unknown, sessionInput?: unknown): Promise<{ session: RunSession; items: TranscriptItem[] }> { return transcript(this, id, sessionInput); }
+  stepActivity(id: unknown, stepInput?: unknown): Promise<StepActivity> { return stepActivity(this, id, stepInput); }
+  treeFor(record: RunRecord, step: Pick<Job, 'repo'>): RunTree | undefined { return treeFor(this, record, step); }
+  workerCommands(job: { role: Role; kind?: AgentKind; accountId: string; repo?: string }): { allowed: string[]; dropped: DroppedCommand[] } | undefined { return workerCommands(this, job); }
+  verifyRun(id: unknown): Promise<VerifyCheck[]> { return verifyRun(this, id); }
+  currentStep(record: RunRecord): number { return currentStep(this, record); }
+  /** @internal */ activeRun(id: unknown): { record: RunRecord; index: number; step: RunStep } { return activeRun(this, id); }
+  /** @internal */ requireNotInTerminal(step: RunStep): void { return requireNotInTerminal(this, step); }
+  /** @internal */ requireNotChecking(id: string, then?: string): void { return requireNotChecking(this, id, then); }
+  /** @internal */ stepContext(record: RunRecord, index: number) { return stepContext(this, record, index); }
+  /** @internal */ briefFrom(input: unknown, fallback: string): string { return briefFrom(this, input, fallback); }
+  /** @internal */ setupTree(id: string, tree: RunTree, run: ActiveRun): Promise<void> { return setupTree(this, id, tree, run); }
+  /** @internal */ saveService(id: string, item: RunService, run?: ActiveRun, text?: string): Promise<void> { return saveService(this, id, item, run, text); }
+  /** @internal */ noteProblem(id: string, repo: string, problem: string, run?: ActiveRun, text?: string): Promise<void> { return noteProblem(this, id, repo, problem, run, text); }
+  /** @internal */ serviceFor(id: string, repo: string): ServiceRead & { trusted: boolean } { return serviceFor(this, id, repo); }
+  /** @internal */ serviceEnv(id: string, repo: string): Record<string, string> { return serviceEnv(this, id, repo); }
+  /** @internal */ startService(id: string, tree: Pick<RunTree, 'target' | 'path'>, run?: ActiveRun, signal?: AbortSignal): Promise<void> { return startService(this, id, tree, run, signal); }
+  /** @internal */ serviceForChecks(id: string, repo: string, cwd: string, signal: AbortSignal): Promise<{ env: Record<string, string>; failed?: VerifyCheck; release(): Promise<void> }> { return serviceForChecks(this, id, repo, cwd, signal); }
+  /** @internal */ stopServices(id: string, run?: ActiveRun, only?: string): Promise<void> { return stopServices(this, id, run, only); }
+  /** @internal */ updateRun(id: string, change: (record: RunRecord, state: Thread) => void, run?: ActiveRun): Promise<void> { return updateRun(this, id, change, run); }
+  runStep(id: unknown, briefInput?: unknown, signal?: AbortSignal, answerInput?: unknown): Promise<StartedRun> { return runStep(this, id, briefInput, signal, answerInput); }
+  /** @internal */ executeStep(id: string, index: number, brief: string, agent: Agent, run: ActiveRun): Promise<StepStatus> { return executeStep(this, id, index, brief, agent, run); }
+  /** @internal */ gateStep(id: string, index: number, run: ActiveRun): Promise<GateVerdict | undefined> { return gateStep(this, id, index, run); }
+  startTerminalStep(id: unknown, briefInput?: unknown) { return startTerminalStep(this, id, briefInput); }
+  completeStep(id: unknown, summaryInput?: unknown): Promise<void> { return completeStep(this, id, summaryInput); }
+  skipStep(id: unknown): Promise<void> { return skipStep(this, id); }
+  finish(id: unknown): Promise<void> { return finish(this, id); }
+  /** @internal */ afterStep(id: string, run?: ActiveRun): Promise<void> { return afterStep(this, id, run); }
+  commitMessage(record: RunRecord, tree: Pick<RunTree, 'target'>): string { return commitMessage(this, record, tree); }
+  /** @internal */ closeRun(id: string, status: 'done' | 'stopped', run?: ActiveRun): Promise<void> { return closeRun(this, id, status, run); }
 
-function planResult(plan: Plan, jobs: readonly Job[]): string {
-  return [
-    `Squad plan · ${jobs.length} task${jobs.length === 1 ? '' : 's'}${plan.parallel && jobs.length > 1 ? ', in parallel' : ''}`,
-    ...jobs.map(job => `- ${job.role} (${job.profile}${job.repo && job.repo !== '.' ? ` · ${job.repo}` : ''}): ${shorten(job.brief.replace(/\s+/g, ' '), 600)}`)
-  ].join('\n');
-}
+  // A finished run's changes, combining, merging, pushing, and deploying: squad-merge.ts.
+  combinable(id: unknown): RunRecord[] { return combinable(this, id); }
+  combine(input: unknown, signal?: AbortSignal): Promise<StartedRun> { return combine(this, input, signal); }
+  resolveConflicts(id: unknown, sourceInput?: unknown, accountInput?: unknown): Promise<RunRecord> { return resolveConflicts(this, id, sourceInput, accountInput); }
+  /** @internal */ wholeMerged(record: RunRecord, source: string): Promise<boolean> { return wholeMerged(this, record, source); }
+  /** @internal */ recordResolved(saved: RunRecord, state: Thread, index: number, files: readonly string[], whole: boolean): void { return recordResolved(this, saved, state, index, files, whole); }
+  /** @internal */ worktreeRun(id: unknown): RunRecord & { trees: RunTree[] } { return worktreeRun(this, id); }
+  runTree(id: unknown, repo?: unknown): { record: RunRecord & { trees: RunTree[] }; tree: RunTree } { return runTree(this, id, repo); }
+  changes(id: unknown): Promise<(FileChange & { repo: string })[]> { return changes(this, id); }
+  discardFile(id: unknown, file: unknown, repo?: unknown): Promise<void> { return discardFile(this, id, file, repo); }
+  requestChanges(id: unknown, textInput: unknown, repo?: unknown, accountInput?: unknown): Promise<void> { return requestChanges(this, id, textInput, repo, accountInput); }
+  /** @internal */ gateBy(origin: GateOrigin, folder: string | undefined, names?: Map<string, Promise<string | undefined>>): Promise<Pick<RunGate, 'by' | 'from' | 'client' | 'auto'>> { return gateBy(this, origin, folder, names); }
+  /** @internal */ repoFolder(id: string, repo: string): string | undefined { return repoFolder(this, id, repo); }
+  recordPush(id: string, repo: string, result: PushResult, origin?: GateOrigin): Promise<void> { return recordPush(this, id, repo, result, origin); }
+  recordDeploy(id: string, repo: string, deploy: { from: string; to?: string; url?: string; open?: string }, origin?: GateOrigin): Promise<void> { return recordDeploy(this, id, repo, deploy, origin); }
+  recordHealth(id: string, repo: string, health: { url: string; status: number }): Promise<void> { return recordHealth(this, id, repo, health); }
+  recordDeployProgress(id: string, repo: string, since: number, progress: DeployProgress): Promise<boolean> { return recordDeployProgress(this, id, repo, since, progress); }
+  recordMerge(id: string, repo: string, into: string, origin?: GateOrigin): Promise<void> { return recordMerge(this, id, repo, into, origin); }
+  recordOverride(id: unknown, action: 'merge' | 'push'): Promise<RunCheck | undefined> { return recordOverride(this, id, action); }
 
-/** Completes the Build stage once every linked run that still exists has finished. */
-function completeBuild(state: Thread): void {
-  const workflow = state.workflow;
-  if (!workflow || workflowStage(workflow)?.kind !== 'build' || !workflow.runs?.length) return;
-  const linked = (state.runs ?? []).filter(record => workflow.runs!.includes(record.id));
-  if (!linked.length || linked.some(record => record.status === 'active')) return;
-  const lines = linked.flatMap(record => {
-    const trace = traceRun(record);
-    return [
-      `${trace.title} · ${record.status}${record.costUsd ? ` · ${formatCost(record.costUsd)}` : ''}`,
-      ...trace.steps.map(step => `- ${step.role} (${step.status}): ${shorten((step.summary || step.brief).replace(/\s+/g, ' '), 500)}`),
-      ...trace.branches.map(branch => `- Branch ${branch.branch}${branch.repo !== '.' ? ` (${branch.repo})` : ''}${branch.commit ? ` · ${branch.commit.slice(0, 10)}` : ' · no commit'}`)
-    ];
-  });
-  completeStage(state, workflow, lines.join('\n'), 'auto');
-}
-
-function traceRun(record: RunRecord): TraceRun {
-  return {
-    id: record.id, title: runName(record), status: record.status, costUsd: record.costUsd,
-    steps: record.steps.map(step => ({ role: step.role, brief: step.brief, status: step.status, ...(step.summary ? { summary: step.summary } : {}) })),
-    branches: (record.trees ?? []).map(tree => ({
-      repo: tree.target, branch: tree.branch, ...(tree.commit ? { commit: tree.commit } : {}),
-      ...(tree.pushed ? { pushed: `${tree.pushed.remote}/${tree.pushed.target}` } : {}),
-      ...(tree.pushed?.url ? { mergeRequest: tree.pushed.url } : {})
-    }))
-  };
-}
-
-/**
- * The reasons of a check as the evidence file gives them. The file is shared and can be sent to the operations
- * web, and a verify command can hold a secret in a shape the redaction does not know: failed commands are counted,
- * as on the web, and the Checks part of the file names them as the SDLC report does.
- */
-function evidenceReasons(state: string, reasons: readonly string[]): string[] {
-  return state === 'failed' ? [`${reasons.length} verify command${reasons.length === 1 ? '' : 's'} failed.`] : reasons.map(redactSecrets);
-}
-
-/**
- * A run as the evidence file reads it: with its gates, its check state, and how often its steps ran. A time that
- * the run keeps without a gate, as a run from before gates does, gives a gate without who and where.
- */
-function evidenceRun(record: RunRecord): TraceRun {
-  const kept = record.gates ?? [];
-  const has = (kind: RunGate['kind'], repo?: string) => kept.some(gate => gate.kind === kind && gate.repo === repo);
-  const old: NonNullable<TraceRun['gates']> = [];
-  // A run that combines others was made by Combine, not from a plan.
-  if (!has('plan') && !record.combined) old.push({ kind: 'plan', time: record.time });
-  for (const tree of record.trees ?? []) {
-    if (tree.merged && !has('merge', tree.target)) old.push({ kind: 'merge', repo: tree.target, time: tree.merged });
-    if (tree.pushed && !has('push', tree.target)) old.push({ kind: 'push', repo: tree.target, time: tree.pushed.time });
-    // A health check alone leaves a deploy without the branch it came from: that is no gate.
-    if (tree.deploy?.from && !has('deploy', tree.target)) old.push({ kind: 'deploy', repo: tree.target, time: tree.deploy.time });
-  }
-  const check = shownCheck(record);
-  // The reasons of an overridden run are those of the state the person confirmed past.
-  const reasoned = check?.state === 'overridden' && record.override ? record.override.state : check?.state ?? '';
-  return {
-    ...traceRun(record),
-    attempts: record.steps.reduce((sum, step) => sum + (step.attempts ?? 0), 0),
-    gates: [...old, ...kept.map(gate => gate.override ? { ...gate, override: { state: gate.override.state, reasons: evidenceReasons(gate.override.state, gate.override.reasons) } } : gate)]
-      .sort((a, b) => a.time - b.time),
-    ...(check ? { check: { state: check.state, reasons: evidenceReasons(reasoned, check.reasons) } } : {})
-  };
-}
-
-/** The name of the artifact that keeps the evidence file of a release: at most 80 characters, with the day of the release. */
-function evidenceName(workflow: Workflow, released: number): string {
-  const title = workflowTitle(workflow);
-  return `Evidence · ${title.length > 50 ? `${title.slice(0, 49)}…` : title} · ${new Date(released).toISOString().slice(0, 10)}`;
-}
-
-/** A changelog entry built from the workflow's results, for a Release stage without an AI to draft it. */
-function releaseDraft(workflow: Workflow, runs: readonly TraceRun[]): string {
-  const date = new Date().toISOString().slice(0, 10);
-  const changes = runs.flatMap(run => run.steps.filter(step => step.role === 'Implement' && step.status === 'done')
-    .map(step => `- ${shorten((step.summary || step.brief).replace(/\s+/g, ' '), 300)}`));
-  const requirements = (workflow.requirements ?? []).map(item => `- ${item.id}: ${shorten(item.text, 200)}`);
-  return [
-    `## [Unreleased] - ${date}`,
-    '',
-    '### Added',
-    '',
-    ...(changes.length ? changes : [`- ${shorten(workflow.brief.replace(/\s+/g, ' '), 300)}`]),
-    ...(requirements.length ? ['', '### Requirements covered', '', ...requirements] : [])
-  ].join('\n').slice(0, workflowOutputLimit);
-}
-
-/** The release commit's message, with a reference that closes the workflow's issue when the branch is merged. */
-function releaseMessage(title: string, issue: IssueRef | undefined, close: boolean): string {
-  const reference = issue && close ? `\n\n${closingReference(issue)}` : '';
-  return `Release notes: ${shorten(title, Math.max(20, 200 - 15 - reference.length))}${reference}`;
-}
-
-function stageHint(kind: StageKind): string {
-  return kind === 'plan' ? 'Click Plan with Lead, then approve Lead\'s plan in Chat.'
-    : kind === 'build' ? 'Run the steps of the workflow\'s run under Chat → Worker runs; Build completes when the run finishes.'
-      : kind === 'verify' ? 'Click Run checks.' : '';
+  // The SDLC workflow: squad-workflow.ts.
+  /** @internal */ stageBy(by: string | undefined, from: GateFrom): Promise<Pick<StageRecord, 'person' | 'from'>> { return stageBy(this, by, from); }
+  startWorkflow(input: unknown, issueInput?: unknown): Promise<void> { return startWorkflow(this, input, issueInput); }
+  startWorkflowFromSpec(source: SpecSource | string, input?: unknown): Promise<void> { return startWorkflowFromSpec(this, source, input); }
+  submitStageDraft(id: unknown, step: unknown, input: unknown): Promise<void> { return submitStageDraft(this, id, step, input); }
+  approveStage(id: unknown, step: unknown, input: unknown, approval?: { draft: string; signal: AbortSignal }, options?: { override?: boolean; by?: string; from?: GateFrom }): Promise<void> { return approveStage(this, id, step, input, approval, options); }
+  /** @internal */ commentOnIssue(workflowId: string, kind: 'release' | 'mergeRequest', body: string): Promise<void> { return commentOnIssue(this, workflowId, kind, body); }
+  resetWorkflow(id: unknown): Promise<void> { return resetWorkflow(this, id); }
+  stageRequest(id: unknown, step: unknown): { instruction: string; brief: string; approved: { stage: string; result: string }[]; skills: Pick<Skill, 'name' | 'instructions'>[]; memory?: string[]; requirements?: { id: string; text: string }[]; runs?: TraceRun[]; checks?: VerifyCheck[] } { return stageRequest(this, id, step); }
+  draftStage(id: unknown, step: unknown, signal?: AbortSignal): Promise<StartedRun> { return draftStage(this, id, step, signal); }
+  planStage(id: unknown, step: unknown, signal?: AbortSignal): Promise<StartedRun> { return planStage(this, id, step, signal); }
+  verifyStage(id: unknown, step: unknown, signal?: AbortSignal): Promise<StartedRun> { return verifyStage(this, id, step, signal); }
+  onDidRelease(listener: (workflowId: string) => void): { dispose(): void } { return onDidRelease(this, listener); }
+  workflowReport(id?: unknown): string { return workflowReportOf(this, id); }
+  evidenceFile(id?: unknown): EvidenceFile { return evidenceFileOf(this, id); }
+  /** @internal */ keepEvidence(workflowId: string): Promise<void> { return keepEvidence(this, workflowId); }
+  /** @internal */ linkedRuns(workflow: Workflow): RunRecord[] { return linkedRuns(this, workflow); }
+  /** @internal */ traceRuns(workflow: Workflow): TraceRun[] { return traceRuns(this, workflow); }
+  /** @internal */ withIssue(run: StartedRun, workflow: Workflow): StartedRun { return withIssue(this, run, workflow); }
+  /** @internal */ currentStage(state: Thread, id: unknown, step: unknown) { return currentStage(this, state, id, step); }
 }
 
 export type { WorkflowStage };
 
 export type { WorkerMode };
-
-function readGate(answer: string): { verdict: GateVerdict; reason: string } {
-  const text = answer.trim();
-  try {
-    const value = JSON.parse(/^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(text)?.[1] ?? text) as { verdict?: unknown; reason?: unknown };
-    if ((value.verdict === 'pass' || value.verdict === 'changes') && typeof value.reason === 'string') {
-      return { verdict: value.verdict, reason: value.reason.trim().slice(0, 1_000) };
-    }
-  } catch {
-    // Treated as a request for changes below.
-  }
-  return { verdict: 'changes', reason: 'The reviewer did not return a clear verdict.' };
-}
-
-function parsePlan(
-  answer: string, workers: ReadonlyMap<WorkerRole, Agent>, repositories: readonly string[] = []
-): { reply: string; jobs: Job[]; invalid?: boolean; parallel?: boolean } | undefined {
-  let value: unknown;
-  const text = answer.trim();
-  try {
-    value = JSON.parse(/^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(text)?.[1] ?? text);
-  } catch {
-    return undefined;
-  }
-  if (!value || typeof value !== 'object') return undefined;
-  const { reply, tasks } = value as { reply?: unknown; tasks?: unknown };
-  if (typeof reply !== 'string' || !reply.trim() || !Array.isArray(tasks)) return undefined;
-  // Independent tasks, each in its own run: a role may then take several of them.
-  const parallel = (value as { parallel?: unknown }).parallel === true && tasks.length > 1;
-  const jobs: Job[] = [];
-  for (const task of tasks) {
-    if (!task || !isRole(task.role) || task.role === 'Lead') return { reply, jobs: [], invalid: true };
-    const role = task.role;
-    const agent = workers.get(role);
-    const brief = typeof task.brief === 'string' ? task.brief.trim() : '';
-    // A repository Lead names that is not in the list is dropped; the user picks one before approving.
-    const repo = agent?.kind !== 'claude' ? undefined
-      : repositories.length === 1 ? repositories[0]
-        : typeof task.repo === 'string' && repositories.includes(task.repo.trim().replace(/\/+$/, '')) ? task.repo.trim().replace(/\/+$/, '') : undefined;
-    const duplicate = !parallel && jobs.some(job => job.role === role && (repositories.length < 2 || (repo !== undefined && job.repo === repo)));
-    if (!agent || !brief || brief.length > 4_000 || duplicate || jobs.length >= 8) return { reply, jobs: [], invalid: true };
-    // Lead may pick a cheaper or stronger model per task; a value that is not a model name is dropped.
-    // The aliases Lead is told about are Claude Code models; a Codex worker keeps its own.
-    const model = agent.kind === 'claude' && agent.profile.provider === 'claude' ? workerModel(task.model) : undefined;
-    const effort = agent.kind === 'claude' ? workerEffort(task.effort) : undefined;
-    jobs.push({ role, brief, profile: agent.name, kind: agent.kind, accountId: agent.id, revision: agent.revision, ...(repo ? { repo } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
-  }
-  // Implement steps come first, then Review, then Tests; Lead's order is kept within a role.
-  jobs.sort((a, b) => workerRoles.indexOf(a.role) - workerRoles.indexOf(b.role));
-  return { reply, jobs, ...(parallel ? { parallel: true } : {}) };
-}
