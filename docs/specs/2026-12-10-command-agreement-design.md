@@ -252,12 +252,21 @@ The reviewer answered every question on 2026-12-11 with the recommended answer: 
 
 The first pull request (`feat/command-agreement-services`) builds parts 1 to 11 for `xdevAi.squad.services`. Where the code differs from the text above, or the text was silent, this is what was done.
 
+The branch is merged with the S5 split, so the code is not where the table **Files and symbols to change** puts it:
+
+- The service functions (`serviceFor`, `startService`, `serviceForChecks`, `stopServices`) and the step are in `src/squad-run.ts`.
+- `forgetSetup()` is in `src/squad-plan.ts`.
+- `RunService`, `ServicesConfig` and `WorkerHost` are in `src/squad-types.ts`.
+- `removeRun`, `cleanRun`, `disposeRun` and `servicesThatCannotStop` stay in `src/squad-chat.ts`.
+- The host's `services:` is in `src/squad-host.ts`, `preflightFacts()` in `src/squad-settings.ts`, and the Remove dialog in `src/squad-messages.ts`.
+- In MCP, `xdev_settings_set` is in `src/mcp-accounts.ts`. `xdev_squad_remove_run`, `xdev_squad_agree_commands` and `xdev_squad_withdraw_commands` are in `src/mcp-squad-run.ts`, and `xdev_squad_service_commands` is in `src/mcp-squad.ts`.
+
 **Differences**
 
-- `registerCommandAgreement(context, squad, audit, changed)` also takes the Squad chat, as `registerKnowledge` does. It sets `squad.commandAgreement`, which the MCP tools use; it lists the running services for the withdraw question; and it calls `squad.forgetSetup()`, the new way to drop the kept findings of the pending plan.
-- `WorkerHost.services()` may return a promise, because the key of the hashes is read from `context.secrets`. Its answer, `ServicesConfig`, holds `agreement(repo)` next to `trusted` and `setting`, from the same read. A host without `agreement` (the tests, an older host) has only the person's own entries. A host with it that gives no state for an entry that `readService()` accepts is treated as `needed`, so a gap between the two readers runs nothing.
-- `serviceEnv()` is gone. `startService()` returns the variables of the read whose commands it ran, and the step and the checks use those.
-- `PreflightRepo` has `serviceChanged` as well as `serviceAgreement`, so that the finding can name the parts. `preflightFacts()` fills both with `agreementFacts()` from one `serviceCommands()` read. The `services:` of the view's host is `serviceCommands`, in `src/command-agreement-command.ts`, where `inspect()` is used.
+- `registerCommandAgreement(context, squad, audit, changed)` also takes the Squad chat, as `registerKnowledge` does. It sets `squad.commandAgreement`, which the MCP tools use; it lists the running services for the withdraw question; and it calls `squad.forgetSetup()` (`src/squad-plan.ts`), the new way to drop the kept findings of the pending plan.
+- `WorkerHost.services()` (`src/squad-types.ts`) may return a promise, because the key of the hashes is read from `context.secrets`. Its answer, `ServicesConfig`, holds `agreement(repo)` next to `trusted` and `setting`, from the same read. A host without `agreement` (the tests, an older host) has only the person's own entries. A host with it that gives no state for an entry that `readService()` accepts is treated as `needed`, so a gap between the two readers runs nothing.
+- `serviceEnv()` is gone. `startService()` (`src/squad-run.ts`) returns the variables of the read whose commands it ran, and the step and the checks use those.
+- `PreflightRepo` has `serviceChanged` as well as `serviceAgreement`, so that the finding can name the parts. `preflightFacts()` (`src/squad-settings.ts`) fills both with `agreementFacts()` from one `serviceCommands()` read. The `services:` of the host (`squadHost()` in `src/squad-host.ts`) is `serviceCommands`, in `src/command-agreement-command.ts`, where `inspect()` is used.
 - The store is keyed per setting and per repository: `xdevAi.commands.agreed` holds `{ "xdevAi.squad.services": { "<repository>": { root, start, ready?, stop?, env: { NAME: hash } } } }`. The second pull request can add its settings next to it without migrating. The commands are kept as written, with `${runId}`, trimmed. `readySeconds` is not part of the terms.
 - The dialog has a `folder:` line, because the folder is part of what is agreed (part 1).
 
@@ -271,7 +280,7 @@ The first pull request (`feat/command-agreement-services`) builds parts 1 to 11 
 - **The kept `stop`.** `RunService.stop` keeps the text with `${runId}` replaced, or `''` when the entry has none. When the entry is not as agreed, the kept `stop` runs without the variables, and the chat entry adds: "It ran without the service's variables: its commands changed since they were agreed to on this computer."
 - **A service with no `stop` that may run.**
   - Finish keeps its record running, and `services[].problem` and the chat say: "The service of <repository> was left running: it was started before xDev AI kept the stop command of a service …".
-  - `SquadChat.servicesThatCannotStop(id)` is public. The view and `xdev_squad_remove_run` ask it before the confirmation.
+  - `SquadChat.servicesThatCannotStop(id)` is public. The Remove dialog (`src/squad-messages.ts`) and `xdev_squad_remove_run` (`src/mcp-squad-run.ts`) ask it before the confirmation.
   - `removeRun(id, { leaveServices: true })` stops the other services of the run and not this one. It writes a chat entry ("As you chose, the service of … was left running …") and the audit entry `services_left_running` with the run and the repositories.
   - `cleanRun()` is refused with the same sentence. `disposeRun()` leaves the run in place. A plan approved while the list of runs is full can then keep one run more than `runLimit`.
 - **MCP.**
