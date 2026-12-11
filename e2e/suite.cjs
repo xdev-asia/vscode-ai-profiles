@@ -657,6 +657,88 @@ exports.run = async () => {
     }
   });
 
+  await commandsStep('service commands from the workspace settings run only after a person reads them and agrees, and a changed start asks again', async () => {
+    // The workspace settings, not the user's: the entry a repository can carry. Its stop writes outside the worktree.
+    const outside = join(require('node:path').dirname(process.env.XDEV_E2E_WORKER_LOG), 'agreed-stopped-${runId}.txt').replace(/\\/g, '/');
+    const entry = start => ({ '.': { start, ready: 'node api/service.cjs ready', stop: `node api/service.cjs stop ${outside}`, readySeconds: 20, env: { E2E_SERVICE_URL: 'stand-in://${runId}' } } });
+    const title = 'Let xDev AI run the service commands of the workspace folder?';
+    const withdrawTitle = 'Withdraw the agreement to the service commands of this workspace?';
+    let start = 'node api/service.cjs start';
+    let agree = false;
+    const asked = [];
+    const other = [];
+    const { showWarningMessage } = vscode.window;
+    // Only the agreement's own question, with the start line this step wrote, is answered: no first button is pressed by accident.
+    vscode.window.showWarningMessage = async (message, options, ...buttons) => {
+      if (!options || typeof options !== 'object' || options.modal !== true) return undefined;
+      if (message === title && String(options.detail ?? '').includes(`start:  ${start}\n`)) {
+        asked.push(agree ? 'Agree' : 'closed');
+        return agree ? 'Agree' : undefined;
+      }
+      if (message === withdrawTitle && buttons.includes('Withdraw')) return 'Withdraw';
+      other.push(`${message}\n${options.detail ?? ''}`);
+      return undefined;
+    };
+    const config = () => vscode.workspace.getConfiguration('xdevAi.squad');
+    const { client: session, call } = await client();
+    try {
+      await config().update('services', entry(start), vscode.ConfigurationTarget.Workspace);
+      const state = async () => (await call('xdev_squad_service_commands')).services?.find(item => item.repo === '.')?.state;
+      if (await state() !== 'needed') throw new Error(`the entry of the workspace settings is ${await state()}, not needed`);
+      const { plan, preflight } = await call('xdev_squad_submit_plan', {
+        request: 'Trial: service commands from the workspace', summary: 'Two tasks, so that the run is still open after the first',
+        tasks: [{ role: 'Implement', brief: 'Create AGREED.md.', account }, { role: 'Implement', brief: 'Create AGREED2.md.', account }]
+      });
+      const findings = Array.isArray(preflight) ? preflight : await until(async () => {
+        const found = (await call('xdev_squad_status')).pendingPlan?.preflight;
+        return Array.isArray(found) ? found : undefined;
+      }, 60_000, 'The setup check');
+      if (!findings.some(finding => finding.level === 'stop' && finding.code === 'service')) throw new Error(`the plan's setup check: ${JSON.stringify(findings)}`);
+      const refused = await call('xdev_squad_approve_plan', { planId: plan.id }).then(() => '', error => error.message);
+      if (!/not agreed to on this computer/.test(refused)) throw new Error(`the plan was not refused: ${refused || 'approved'}`);
+
+      // The dialog closed: nothing is recorded. Then Agree.
+      await vscode.commands.executeCommand('xdevAi.squad.reviewCommands');
+      if (asked.join() !== 'closed') throw new Error(`the question was asked ${JSON.stringify(asked)}; other dialogs: ${other.join(' | ')}`);
+      if (await state() !== 'needed') throw new Error(`closing the question recorded ${await state()}`);
+      agree = true;
+      await vscode.commands.executeCommand('xdevAi.squad.reviewCommands');
+      if (await state() !== 'agreed') throw new Error(`Agree recorded ${await state()}`);
+
+      const { run } = await within(call('xdev_squad_approve_plan', { planId: plan.id }), 60_000, 'Approving the plan');
+      const short = run.id.slice(0, 8).toLowerCase();
+      const first = (await within(call('xdev_squad_run_step', { runId: run.id, waitSeconds: 60 }), 70_000, 'The step')).run;
+      if (first.steps[0].status !== 'done') throw new Error(`the step did not finish: ${JSON.stringify(first.steps[0])}`);
+      const [received] = workerRuns('AGREED.md');
+      if (received?.serviceUrl !== `stand-in://${short}`) throw new Error(`the worker's E2E_SERVICE_URL is ${JSON.stringify(received?.serviceUrl)}`);
+
+      // A changed start in the workspace settings: the next step fails with the sentence, before its worker.
+      agree = false;
+      start = 'node api/service.cjs start again';
+      await config().update('services', entry(start), vscode.ConfigurationTarget.Workspace);
+      const second = (await within(call('xdev_squad_run_step', { runId: run.id, waitSeconds: 60 }), 70_000, 'The step after the change')).run;
+      if (second.steps[1].status !== 'failed' || !/The service commands of workspace are not agreed to on this computer\. Read them with “xDev AI: Review Service Commands”/.test(second.steps[1].summary ?? '')) {
+        throw new Error(`the step after the change: ${JSON.stringify(second.steps[1])}`);
+      }
+      if (workerRuns('AGREED2.md').length) throw new Error('the worker ran although the commands changed');
+
+      // Finish runs the stop the service was started with, once.
+      const stopped = outside.replace('${runId}', short);
+      if (second.status === 'active') await within(call('xdev_squad_finish_run', { runId: run.id }), 60_000, 'Finishing the run');
+      await until(() => existsSync(stopped), 10_000, 'The stop marker');
+      const removal = await within(call('xdev_squad_remove_run', { runId: run.id }), 30_000, 'xdev_squad_remove_run');
+      if (removal.needsConfirmation) await within(call('xdev_confirm', { confirmId: removal.confirmId, approve: true }), 60_000, 'Removing the run');
+      if (readFileSync(stopped, 'utf8').split('\n').filter(Boolean).length !== 1) throw new Error('the kept stop did not run exactly once');
+      if (other.length) throw new Error(`a dialog that is not the agreement's was asked: ${other.join(' | ')}`);
+      return `asked ${asked.join(', ')}; the worker got stand-in://${short}`;
+    } finally {
+      await config().update('services', undefined, vscode.ConfigurationTarget.Workspace);
+      await vscode.commands.executeCommand('xdevAi.squad.withdrawCommands');
+      vscode.window.showWarningMessage = showWarningMessage;
+      await session.close();
+    }
+  });
+
   await commandsStep('xdev_squad_wait takes waitSeconds, and a wrong argument is named with the valid ones', async () => {
     if (!monorepoRun) throw new Error('the run of the earlier step is missing');
     const { client: session, call } = await client();
