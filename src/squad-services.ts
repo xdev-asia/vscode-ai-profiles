@@ -255,8 +255,9 @@ export const commandLineLimit = 60;
 export const commandTextLimit = 2_500;
 
 /** The part of a confirmation that lists commands and says that they run, and whether it is too long to show whole. */
-export function commandBlock(key: string, value: unknown): { text: string; tooMany: boolean } {
-  const lines = commandLines(key, value);
+export function commandBlock(key: string, value: unknown, extra: readonly string[] = []): { text: string; tooMany: boolean } {
+  // `extra`: lines shown after the commands and counted with them, such as the folder each entry runs in.
+  const lines = [...commandLines(key, value), ...extra];
   if (!lines.length) return { text: '', tooMany: false };
   const text = `${lines.join('\n')}\n\n${commandSettings[key]}\n\n`;
   return { text, tooMany: lines.length > commandLineLimit || text.length > commandTextLimit };

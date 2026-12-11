@@ -283,12 +283,14 @@ export function squadRunTools(ctx: SquadContext): McpTool[] {
     }, async ({ runId, leaveServices }, signal) => {
       const record = findRun(runId);
       const branch = record.trees?.[0]?.branch;
-      const left = (await squad.servicesThatCannotStop(record.id)).map(repoName);
+      const cannotStop = await squad.servicesThatCannotStop(record.id);
+      const left = cannotStop.map(repoName);
       if (left.length && leaveServices !== true) throw new Error(cannotStopText(left));
       const leaving = left.length ? `\n\nThe service of ${left.join(', ')} keeps running: its commands are not agreed to on this computer, so xDev AI cannot stop it. Stop it yourself.` : '';
-      return afterYes('squad_remove_run', { runId, ...(left.length ? { leaveServices: true } : {}) }, branch ? `Remove the worktree and local branch ${branch}?` : 'Remove this run?',
+      // The yes may come much later: only the services the question named are left running, and another refuses then.
+      return afterYes('squad_remove_run', { runId, ...(left.length ? { leaveServices: true, leftRunning: cannotStop } : {}) }, branch ? `Remove the worktree and local branch ${branch}?` : 'Remove this run?',
         `${branch ? 'Unmerged local changes on this branch are deleted. Branches already pushed stay on the remote.' : 'Its replies stay in the chat.'}${leaving}`, left.length ? leaveRunningLabel : 'Remove', signal,
-        () => squad.removeRun(record.id, left.length ? { leaveServices: true } : undefined), squadStillRuns);
+        () => squad.removeRun(record.id, left.length ? { leaveServices: cannotStop } : undefined), squadStillRuns);
     }, ['runId']),
     squadRunTool('squad_agree_commands', 'Ask the user to read and agree to the service commands (xdevAi.squad.services) of a repository that come from the workspace settings or a workspace file. Until they agree on this computer, no step starts in that repository, its checks fail, and a plan for it is not approved (the preflight finding "service"). Entries of the user\'s own settings need no agreement. The question shows every command whole and the names of the variables, never their values. Nothing is agreed before the user\'s yes: in VS Code, or in this client when xdevAi.mcp.confirmIn is client. Without repo: the one repository that waits.', {
       repo: { type: 'string', maxLength: 300, description: 'The repository as xdev_squad_service_commands or the preflight finding names it; needed when several wait.' }

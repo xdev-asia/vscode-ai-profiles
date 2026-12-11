@@ -1630,7 +1630,9 @@ function agreementOf(entries) {
       kept.push([repo, via]);
       return true;
     },
-    async agreeWritten(value, via) { written.push([value, via]); return Object.keys(value); },
+    // Every key of a written value is a repository here, in /work/<key>, unless now.folders says otherwise.
+    async folders(value) { return now.folders ?? Object.keys(value).map(repo => ({ repo, key: repo, folder: `/work/${repo}` })); },
+    async agreeWritten(value, folders, via) { written.push([value, via]); return folders.map(item => item.repo); },
     async withdrawal() { return { agreed: kept.map(([repo]) => repo), title: 'Withdraw the agreement to the service commands of this workspace?', detail: 'Running now: nothing.' }; },
     async withdraw() { const repos = kept.map(([repo]) => repo); kept.length = 0; return repos; }
   };
@@ -1732,6 +1734,8 @@ test('xdev_settings_set of the services, confirmed, is also the agreement, said 
   const declined = await call('settings_set', { key: 'xdevAi.squad.services', value });
   const at = declined.detail.indexOf(sentence);
   assert.ok(at > declined.detail.indexOf('make down') && at < declined.detail.indexOf('From:'), declined.detail);
+  // The folder is part of what is agreed to, so it is shown with the commands.
+  assert.ok(declined.detail.startsWith('"api" start: "make db"\n"api" stop: "make down"\n"api" env: DATABASE_URL\n"api" folder: /work/api\n\n'), declined.detail);
   await call('confirm', { confirmId: declined.confirmId, approve: false });
   assert.deepEqual(stand.written, [], 'declined: no agreement');
 
@@ -1746,6 +1750,16 @@ test('xdev_settings_set of the services, confirmed, is also the agreement, said 
   assert.equal(long.detail.includes(sentence), false);
   assert.deepEqual(await call('confirm', { confirmId: long.confirmId, approve: true }), { done: true });
   assert.equal(stand.written.length, 1);
+
+  // No repository here has the entry, or the folders do not fit in what is shown: the setting may change, and nothing is agreed.
+  for (const folders of [[], Array.from({ length: 12 }, (_, index) => ({ repo: `r${index}`, key: 'api', folder: `/${'f'.repeat(200)}/${index}` }))]) {
+    stand.now.folders = folders;
+    const none = await call('settings_set', { key: 'xdevAi.squad.services', value });
+    assert.equal(none.detail.includes(sentence) || none.detail.includes(' folder: '), false, none.detail.slice(0, 300));
+    assert.deepEqual(await call('confirm', { confirmId: none.confirmId, approve: true }), { done: true });
+    assert.equal(stand.written.length, 1);
+  }
+  stand.now.folders = undefined;
 
   // In VS Code the button says it.
   mode = 'vscode';
@@ -1789,9 +1803,14 @@ test('xdev_squad_verify returns the one failed check of commands that are not ag
   await chat.write(saved => { delete saved.runs[0].services[0].stop; });
   await assert.rejects(call('squad_remove_run', { runId: id }), /The service of workspace is still running and its commands are not agreed to on this computer, so xDev AI cannot stop it/);
   assert.equal(chat.snapshot().runs.length, 1);
+  // The yes may come much later: the removal leaves running only the services the question named.
+  const options = [];
+  const removeRun = chat.removeRun.bind(chat);
+  chat.removeRun = (runId, given) => { options.push(given); return removeRun(runId, given); };
   const asked = await call('squad_remove_run', { runId: id, leaveServices: true });
   assert.match(asked.detail, /The service of workspace keeps running: its commands are not agreed to on this computer, so xDev AI cannot stop it\. Stop it yourself\./);
   assert.deepEqual(await call('confirm', { confirmId: asked.confirmId, approve: true }), { done: true });
+  assert.deepEqual(options, [{ leaveServices: ['.'] }]);
   assert.equal(chat.snapshot().runs.length, 0);
   assert.deepEqual(commands, ['make db'], 'no stop ran');
   assert.ok(chat.snapshot().entries.some(entry => /^As you chose, the service of workspace was left running/.test(entry.text)));

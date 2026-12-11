@@ -5,7 +5,7 @@ import { clip, declined, maxWaitSeconds, sharedTextNote, tool, type McpContext }
 import type { McpTool } from './mcp-transport';
 import { chatPromptLimit, poolModes, workerProviders, type PoolMode } from './squad-chat';
 import { commandBlock } from './squad-services';
-import { servicesSetting, servicesShownWhole, settingAgreementSentence } from './command-agreement';
+import { folderLines, servicesSetting, servicesShownWhole, settingAgreementSentence } from './command-agreement';
 import { maxNoteLength, maxTags, terminalProfileId, terminalProviderIds, type TerminalProfile, type TerminalProvider } from './terminal-profiles';
 import { highestUse } from './usage-status';
 
@@ -145,10 +145,14 @@ export function accountManageTools(ctx: McpContext): McpTool[] {
       // A setting that holds commands shows them first, one to a line, so that they cannot sit beyond the cut of the JSON.
       const commands = commandBlock(String(key), value ?? undefined);
       if (commands.tooMany) throw new Error('Too many commands to show for a confirmation. Change the setting in VS Code.');
-      // For the services, a yes to commands shown whole is also this computer's agreement to them, and the block says so
-      // before the JSON. A line that was cut agrees to nothing (command-agreement.ts).
-      const agreement = String(key) === servicesSetting && commands.text && servicesShownWhole(value) ? squad.commandAgreement : undefined;
-      const block = agreement ? commands.text.replace(/\n\n$/, ` ${settingAgreementSentence}\n\n`) : commands.text;
+      // For the services, a yes to commands shown whole, with the folder each runs in, is also this computer's agreement
+      // to them, and the block says so before the JSON. A line that was cut, or folders that do not fit, agree to nothing
+      // (command-agreement.ts).
+      const whole = String(key) === servicesSetting && commands.text && servicesShownWhole(value) ? squad.commandAgreement : undefined;
+      const folders = whole ? await whole.folders(value) : [];
+      const withFolders = folders.length ? commandBlock(String(key), value, folderLines(folders)) : undefined;
+      const agreement = withFolders && !withFolders.tooMany ? whole : undefined;
+      const block = agreement && withFolders ? withFolders.text.replace(/\n\n$/, ` ${settingAgreementSentence}\n\n`) : commands.text;
       // The client sees the first 4,000 characters: what is cut is the JSON after the commands and the sentence that says they run.
       const room = Math.max(200, Math.min(1_500, Math.floor((3_900 - block.length) / 2)));
       const showCut = (item: unknown) => clip(item === undefined ? '(default)' : JSON.stringify(item, null, 2), room);
@@ -157,7 +161,7 @@ export function accountManageTools(ctx: McpContext): McpTool[] {
           // Checked again: the user may have changed things while this waited.
           await needs(host?.setting)(String(key), value).apply();
           // Only the entries now in effect as they were shown are agreed to.
-          const agreed = agreement ? await agreement.agreeWritten(value, 'mcp') : [];
+          const agreed = agreement ? await agreement.agreeWritten(value, folders, 'mcp') : [];
           return agreed.length ? { agreedTo: agreed } : undefined;
         }, requireManage);
     }),
