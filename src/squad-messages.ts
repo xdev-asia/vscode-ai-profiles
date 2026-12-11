@@ -194,8 +194,11 @@ export async function receiveViewMessage(view: MessageView, input: unknown): Pro
         await vscode.commands.executeCommand('xdevAi.addAiAccount');
         return;
       case 'knowledge':
-        // The button of the knowledge line runs the command it stands for: the command asks or shows progress itself.
-        if (message.command === 'update' || message.command === 'choose') await vscode.commands.executeCommand(`xdevAi.knowledge.${message.command}`);
+        // The button of the knowledge line runs the command it stands for, which asks or shows progress and errors itself.
+        // The chat is not held while Choose waits for its pick; the line is drawn again when the state changes.
+        if (message.command === 'update' || message.command === 'choose') {
+          void Promise.resolve(vscode.commands.executeCommand(`xdevAi.knowledge.${message.command}`)).then(undefined, () => undefined);
+        }
         return;
       case 'assignAll': return receiveViewMessage(view, { type: 'assignAll', account: message.account });
     }

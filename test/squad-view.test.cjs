@@ -137,8 +137,20 @@ function squadWithRun(t, answer = () => undefined, settings = {}, { workflow, pi
     });
     receive(message);
   });
-  return { chat, audit, dialogs, errors, infos, handlers, press, repo, root, sh, view: api.provider };
+  return { chat, audit, dialogs, errors, infos, handlers, press, repo, root, sh, view: api.provider, api };
 }
+
+test('the button of the knowledge line runs its command, and the chat is not held while Choose waits for a pick', { timeout: 60_000 }, async t => {
+  const { api, press } = squadWithRun(t);
+  const ran = [];
+  // Choose waits for a pick that stays open when the focus leaves it.
+  api.commands.executeCommand = async id => { ran.push(id); if (String(id).startsWith('xdevAi.knowledge.')) await new Promise(() => {}); };
+  for (const command of ['choose', 'update', 'remove']) {
+    const settled = await press({ type: 'squadChat', action: 'knowledge', command });
+    assert.equal(settled.error, undefined, command);
+  }
+  assert.deepEqual(ran.filter(id => id.startsWith('xdevAi.knowledge.')), ['xdevAi.knowledge.choose', 'xdevAi.knowledge.update'], 'only the two commands of the line');
+});
 
 test('a merge or push asked through MCP goes through the guard: it warns, and the audit log names MCP', { timeout: 60_000 }, async t => {
   const { chat, audit, repo, sh } = squadWithRun(t);

@@ -261,9 +261,16 @@ test('a terminal step keeps its task off a cmd.exe command line', () => {
 });
 
 test('a terminal step may read the folders it is given and change nothing there, with the rules of a headless worker', () => {
-  const { readOnlyRules } = require('../dist/squad-worker.js');
   const step = { system: 'You are Review', prompt: 'Task for Review: look', cwd: '/trees/run1', readDirs: ['/team/kb'] };
-  const rules = readOnlyRules(['/team/kb'], '/trees/run1');
+  // What a headless worker that edits in the same worktree is given for the same folder: its --add-dir, and the rules
+  // its --disallowedTools has only because of that folder.
+  const headless = readDirs => {
+    const args = workerArguments({ role: 'Implement', mode: 'work', prompt: 'p', system: 's', settings, readDirs, cwd: step.cwd }, { system: '/tmp/x/system.md' });
+    return { dirs: args.filter((_, at) => args[at - 1] === '--add-dir'), denied: args[args.indexOf('--disallowedTools') + 1].split(',') };
+  };
+  const given = headless(step.readDirs), none = headless([]);
+  const rules = given.denied.filter(rule => !none.denied.includes(rule));
+  assert.deepEqual(given.dirs, ['/team/kb']);
   assert.ok(rules.length >= 2 && rules[0].startsWith('Edit('), 'the folder is closed to edits');
   // --add-dir and --disallowedTools take several values each: the task comes after an option that takes one.
   assert.deepEqual(terminalArguments(step, '/tmp/x/system.md', false).args,
@@ -271,8 +278,11 @@ test('a terminal step may read the folders it is given and change nothing there,
   const script = terminalArguments(step, 'C:/Temp/x/system.md', true);
   assert.deepEqual(script.args, ['--add-dir', '/team/kb', '--disallowedTools', rules.join(','), '--append-system-prompt-file', 'C:/Temp/x/system.md', 'Start the task described in your instructions.']);
   assert.doesNotThrow(() => launch('C:/npm/claude.cmd', script.args, 'win32', 'cmd.exe'));
-  // The rules leave the working directory open: a person can have any role edit there.
-  assert.deepEqual(terminalArguments({ ...step, readDirs: ['/trees'] }, '/tmp/x/system.md', false).args.slice(0, 3), ['--add-dir', '/trees', '--append-system-prompt-file']);
+  // The rules leave the working directory open: a person can have any role edit there. A folder that holds it, which
+  // no rule can close then, is not given at all; neither is one whose path no rule can express.
+  for (const readDirs of [['/trees'], ['/trees/run1'], ['/team/kb (old)']]) {
+    assert.deepEqual(terminalArguments({ ...step, readDirs }, '/tmp/x/system.md', false).args, ['--append-system-prompt-file', '/tmp/x/system.md', step.prompt], readDirs[0]);
+  }
   // Without a folder the arguments are what they were.
   for (const readDirs of [undefined, []]) {
     assert.deepEqual(terminalArguments({ ...step, readDirs }, '/tmp/x/system.md', false).args, ['--append-system-prompt-file', '/tmp/x/system.md', step.prompt]);

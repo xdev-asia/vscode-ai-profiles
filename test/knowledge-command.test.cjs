@@ -57,7 +57,9 @@ const identify = (root, name) => { for (const [key, value] of [['user.name', nam
 const setting = 'xdevAi.knowledge.repository', chosenKey = 'xdevAi.knowledge.chosen', agreedKey = 'xdevAi.knowledge.agreed';
 const notUsed = {
   changed: 'The knowledge repository is not used: its include patterns or entry file differ from what was chosen.',
-  unusable: 'The knowledge repository is not used: the include patterns of its setting are not usable.'
+  unusable: 'The knowledge repository is not used: the include patterns of its setting are not usable.',
+  'not-chosen': 'The knowledge repository is not used: its setting names another folder than the one chosen in this workspace.',
+  'no-folder': 'The knowledge repository is not used: the folder its setting names is not in this workspace.'
 };
 const sentence = /paths and titles of its documents are sent there, not their content/;
 
@@ -121,7 +123,9 @@ function open(t, folders, before = {}) {
   Object.assign(window, require('../dist/knowledge-command.js'));
   const context = { subscriptions: [], workspaceState: { get: key => stored.get(key), update: async (key, value) => { value === undefined ? stored.delete(key) : stored.set(key, value); } } };
   window.squad = {};
-  window.registerKnowledge(context, window.squad, { record: (...entry) => { window.audited.push(entry); } });
+  // How often the Squad view would be drawn again.
+  window.changes = 0;
+  window.registerKnowledge(context, window.squad, { record: (...entry) => { window.audited.push(entry); } }, () => { window.changes++; });
   t.after(() => { for (const item of context.subscriptions) item.dispose(); });
   return window;
 }
@@ -419,6 +423,13 @@ test('the line of the Squad view: Update for a clone that is only behind, Choose
   assert.deepEqual(window.knowledgeLine(), { text: notUsed.unusable, action: 'choose' });
   window.set(setting, agreed);
   assert.equal(window.knowledgeLine(), undefined);
+  // A pulled settings file names another folder, or one this workspace does not have: the workers lost the section.
+  window.set(setting, { ...agreed, folder: repo.base });
+  assert.deepEqual(window.knowledgeLine(), { text: notUsed['not-chosen'], action: 'choose' });
+  window.set(setting, { ...agreed, folder: 'gone' });
+  assert.deepEqual(window.knowledgeLine(), { text: notUsed['no-folder'], action: 'choose' });
+  window.set(setting, agreed);
+  assert.equal(window.knowledgeLine(), undefined);
 
   // An untrusted workspace, and a folder nobody chose here, show nothing.
   window.trusted = false;
@@ -427,6 +438,56 @@ test('the line of the Squad view: Update for a clone that is only behind, Choose
   window.trusted = true;
   const never = open(t, [['kb', repo.kb]], { config: { [setting]: agreed } });
   assert.equal(never.knowledgeLine(), undefined);
+  never.set(setting, { ...agreed, folder: 'gone' });
+  assert.equal(never.knowledgeLine(), undefined);
+});
+
+test('the line of the Squad view is drawn again when what it says changes: local changes at the same count, a refused Update, a setting', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const repo = repository(t, { 'README.md': '# Knowledge\n' });
+  const window = open(t, [['kb', repo.kb]]);
+  await window.choose();
+  for (let round = 0; !window.knowledgeBehind() && round < 500; round++) await wait(20);
+  const other = join(repo.base, 'other');
+  sh(repo.base, 'clone', '--quiet', repo.origin, other);
+  identify(other, 'Khoa');
+  repo.commit(other, { 'b.md': '# B\n' }, 'Add B');
+  sh(other, 'push', '--quiet', 'origin', 'HEAD:main');
+  const behind = { text: 'The knowledge repository is 1 commit behind: run “xDev AI: Update Knowledge Repository”', action: 'update' };
+  const dirty = { text: 'The knowledge repository is 1 commit behind and has local changes: update it by hand' };
+  /** The check every 15 minutes; true when it asked for the view to be drawn again. */
+  const check = async () => {
+    const before = window.changes;
+    t.mock.timers.tick(15 * 60_000);
+    for (let round = 0; window.changes === before && round < 500; round++) await wait(20);
+    return window.changes > before;
+  };
+  assert.ok(await check(), 'the clone fell behind');
+  assert.deepEqual(window.knowledgeLine(), behind);
+
+  // Local changes at the same count: the button goes, and comes back once they are gone.
+  writeFileSync(join(repo.kb, 'README.md'), '# Changed here\n');
+  assert.ok(await check());
+  assert.deepEqual(window.knowledgeLine(), dirty);
+  sh(repo.kb, 'checkout', '--', 'README.md');
+  assert.ok(await check());
+  assert.deepEqual(window.knowledgeLine(), behind);
+
+  // Changes made after the last check: Update is refused, and the line says why at once, without the button.
+  writeFileSync(join(repo.kb, 'README.md'), '# Changed again\n');
+  const before = window.changes;
+  await window.update();
+  assert.equal(window.last().kind, 'error');
+  assert.match(window.last().message, /local changes/);
+  assert.ok(window.changes > before);
+  assert.deepEqual(window.knowledgeLine(), dirty);
+
+  // A setting of the knowledge repository changes: the state is asked again now, not at the next check.
+  sh(repo.kb, 'checkout', '--', 'README.md');
+  window.set(setting, { ...window.config[setting] });
+  assert.equal(window.knowledgeLine(), undefined, 'not known for a moment');
+  for (let round = 0; !window.knowledgeBehind() && round < 500; round++) await wait(20);
+  assert.deepEqual(window.knowledgeLine(), behind);
 });
 
 // Windows starts a program named without a folder from the working folder first, unless this variable is set.

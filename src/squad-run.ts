@@ -13,7 +13,7 @@ import { leftRunningText, mayRun, notAgreedText, type AgreementState } from './c
 import { sessionFolder } from './squad-storage';
 import { readCodexTranscript, readTranscript, type TranscriptItem } from './squad-transcript';
 import {
-  cannotClose, limitReached, parseGateOutput, parseWorkerOutput, shellProblem, shellStuck, summaryLimit, withTrailers, type DroppedCommand, type WorkerRequest, type WorkerResult
+  cannotClose, cmdRefuses, limitReached, parseGateOutput, parseWorkerOutput, shellProblem, shellStuck, summaryLimit, withTrailers, type DroppedCommand, type WorkerRequest, type WorkerResult
 } from './squad-worker';
 import { terminalProfileId, terminalProviders, type TerminalProfile } from './terminal-profiles';
 import type { VerifyCheck } from './workflow';
@@ -24,7 +24,7 @@ import {
   type RunTree, type StartedRun, type StepActivity, type StepGate, type StepStatus, type TerminalKnowledge, type Thread, type WorkerHost, type ServicesConfig
 } from './squad-types';
 import {
-  artifactNote, dataNote, gateEvidence, headlessFor, knowledgeChanged, knowledgeWithheld, readOnlyGitNote, roleInstructions, textOnly, withNotices, workerInstructions,
+  artifactNote, dataNote, gateEvidence, headlessFor, knowledgeChanged, knowledgeUnchecked, knowledgeWithheld, readOnlyGitNote, roleInstructions, textOnly, withNotices, workerInstructions,
   workerText
 } from './squad-prompts';
 import { completeBuild } from './squad-workflow';
@@ -908,9 +908,11 @@ export async function gateStep(chat: SquadChat, id: string, index: number, run: 
  * The terminal gets the knowledge repository as a headless worker does (`work`): to read, closed to edits by the same
  * rules, and named in its instructions; or not at all when no rule can close it, and the person reads why, once. The
  * person can have any role edit in the terminal, so the rules must leave the worktree open whatever the role. What git
- * sees of the folder now is kept on the step, for Mark step done to compare.
+ * sees of the folder now is kept on the step, for Mark step done to compare; a folder git cannot describe now is not
+ * given, since a change to it could not be seen. `cmdScript`: Claude Code starts through cmd.exe (a `.cmd` install on
+ * Windows), which cannot be given a path with one of `cmdRefuses`, so such a folder is not given either.
  */
-export async function startTerminalStep(chat: SquadChat, id: unknown, briefInput?: unknown) {
+export async function startTerminalStep(chat: SquadChat, id: unknown, briefInput?: unknown, cmdScript = false) {
   chat.requireRunIdle(id);
   const { record, index, step } = chat.activeRun(id);
   chat.requireNotInTerminal(step);
@@ -931,12 +933,13 @@ export async function startTerminalStep(chat: SquadChat, id: unknown, briefInput
   ].filter(Boolean).join('\n\n');
   const found = await chat.host?.knowledge?.().catch(() => undefined);
   const knowledge = found && existsSync(found.root) ? found : undefined;
-  const open = knowledge && cannotClose(knowledge.root, tree.path);
+  const closed = knowledge && (cannotClose(knowledge.root, tree.path) ?? (cmdScript && cmdRefuses.test(knowledge.root) ? 'path' : undefined));
+  const look = knowledge && !closed ? await chat.host?.fingerprint?.(knowledge.root).catch(() => undefined) : undefined;
+  const open = closed ?? (knowledge && look === undefined ? 'unchecked' : undefined);
   const told = open ? undefined : knowledge;
   const key = knowledge && open ? `${open}:${knowledge.root}` : '';
   const say = open && !chat.withheld.has(key) ? knowledgeWithheld[open] : undefined;
   if (say) chat.withheld.add(key);
-  const look = told && chat.host?.fingerprint ? await chat.host.fingerprint(told.root).catch(() => undefined) : undefined;
   await chat.updateRun(record.id, (saved, state) => {
     Object.assign(saved.steps[index], { brief, status: 'terminal', knowledge: told && look !== undefined ? { root: told.root, look } : undefined });
     if (say) state.entries.push({ author: 'Squad', text: say });
@@ -951,7 +954,8 @@ export async function startTerminalStep(chat: SquadChat, id: unknown, briefInput
 
 /**
  * Completes a step the user worked on in a terminal. When the terminal was given the knowledge repository and git now
- * sees the folder otherwise than when the terminal started, the step says so, as a headless worker's step does.
+ * sees the folder otherwise than when the terminal started, the step says so, as a headless worker's step does. When
+ * git cannot describe the folder now, removed or no repository any more, the step says it could not be checked.
  */
 export async function completeStep(chat: SquadChat, id: unknown, summaryInput?: unknown): Promise<void> {
   chat.requireRunIdle(id);
@@ -961,8 +965,9 @@ export async function completeStep(chat: SquadChat, id: unknown, summaryInput?: 
   if (step.status !== 'terminal') throw new Error(notTerminal);
   const written = typeof summaryInput === 'string' && summaryInput.trim() ? summaryInput.trim().slice(0, 2_000) : 'Done in the terminal.';
   const kept = step.knowledge;
-  const look = kept && chat.host?.fingerprint ? await chat.host.fingerprint(kept.root).catch(() => undefined) : undefined;
-  const summary = kept && look !== undefined && look !== kept.look ? withNotices(written, [knowledgeChanged(kept.root)]) : written;
+  const look = kept ? await chat.host?.fingerprint?.(kept.root).catch(() => undefined) : undefined;
+  const notice = !kept ? undefined : look === undefined ? knowledgeUnchecked(kept.root) : look !== kept.look ? knowledgeChanged(kept.root) : undefined;
+  const summary = notice ? withNotices(written, [notice]) : written;
   await chat.updateRun(record.id, (saved, state) => {
     // Git was asked in between: a second Mark step done must not close the step again.
     if (saved.steps[index].status !== 'terminal') throw new Error(notTerminal);

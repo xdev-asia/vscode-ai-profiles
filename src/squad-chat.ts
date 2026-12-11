@@ -903,7 +903,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
   runStep(id: unknown, briefInput?: unknown, signal?: AbortSignal, answerInput?: unknown): Promise<StartedRun> { return runStep(this, id, briefInput, signal, answerInput); }
   /** @internal */ executeStep(id: string, index: number, brief: string, agent: Agent, run: ActiveRun): Promise<StepStatus> { return executeStep(this, id, index, brief, agent, run); }
   /** @internal */ gateStep(id: string, index: number, run: ActiveRun): Promise<GateVerdict | undefined> { return gateStep(this, id, index, run); }
-  startTerminalStep(id: unknown, briefInput?: unknown) { return startTerminalStep(this, id, briefInput); }
+  startTerminalStep(id: unknown, briefInput?: unknown, cmdScript = false) { return startTerminalStep(this, id, briefInput, cmdScript); }
   completeStep(id: unknown, summaryInput?: unknown): Promise<void> { return completeStep(this, id, summaryInput); }
   skipStep(id: unknown): Promise<void> { return skipStep(this, id); }
   finish(id: unknown): Promise<void> { return finish(this, id); }

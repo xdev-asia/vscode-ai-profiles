@@ -43,11 +43,18 @@ export const artifactNote = ' "artifacts" lists documents that every account of 
 /** What the user reads when the knowledge repository did not look the same after a worker ran as before. */
 export const knowledgeChanged = (root: string) => `The knowledge repository changed while this step ran. Workers must not change it: check ${basename(root) || root} with git status.`;
 
-/** What the person reads, once, when a worker runs without the knowledge repository because no rule could keep it unchanged. */
+/**
+ * What the person reads, once, when a worker runs without the knowledge repository because no rule could keep it
+ * unchanged; or, for a step continued in a terminal, because git could not describe it first (`unchecked`).
+ */
 export const knowledgeWithheld = {
   path: 'The knowledge repository was not given to this worker: its path holds a character the read-only rule cannot express.',
-  'holds-work': 'The knowledge repository was not given to this worker: it holds the worker\'s working directory, so the read-only rule would stop the worker\'s own edits.'
+  'holds-work': 'The knowledge repository was not given to this worker: it holds the worker\'s working directory, so the read-only rule would stop the worker\'s own edits.',
+  unchecked: 'The knowledge repository was not given to this worker: it could not be checked before the step, so a change to it during the step could not be seen.'
 };
+
+/** What a step continued in a terminal says when git could not describe the knowledge repository it was given at Mark step done. */
+export const knowledgeUnchecked = (root: string) => `The knowledge repository could not be checked after this step: it may have been changed or removed. Check ${basename(root) || root} with git status.`;
 
 /** A worker's summary, then what Squad itself saw while the worker ran. The summary gives way when both do not fit. */
 export function withNotices(summary: string, notices: readonly string[]): string {
