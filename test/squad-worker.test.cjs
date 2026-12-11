@@ -4,8 +4,8 @@ const { existsSync, readFileSync } = require('node:fs');
 const { PassThrough } = require('node:stream');
 const { test } = require('node:test');
 const {
-  describeTool, launch, parseGateOutput, parsePlanOutput, parseWorkerOutput, runClaude, streamActivities, terminalArguments, workerArguments, workerEnvironment,
-  workerSummary, workerTools
+  describeTool, launch, parseGateOutput, parsePlanOutput, parseWorkerOutput, resumeArguments, runClaude, streamActivities, terminalArguments, workerArguments,
+  workerEnvironment, workerSummary, workerTools
 } = require('../dist/squad-worker.js');
 
 const settings = { budgetUsd: 1, allowedCommands: ['npm test', 'rm -rf /; echo', 'dotnet test'], timeoutMs: 60_000 };
@@ -302,6 +302,12 @@ test('a terminal step may read the folders it is given and change nothing there,
   for (const readDirs of [undefined, []]) {
     assert.deepEqual(terminalArguments({ ...step, readDirs }, '/tmp/x/system.md', false).args, ['--append-system-prompt-file', '/tmp/x/system.md', step.prompt]);
   }
+
+  // A worker's session resumed in a terminal gets the same, after the session it resumes, and no instructions: Claude
+  // Code sends again the ones the session started with.
+  assert.deepEqual(resumeArguments('impl-session', step.readDirs, step.cwd), ['--resume', 'impl-session', ...closed]);
+  assert.doesNotThrow(() => launch('C:/npm/claude.cmd', resumeArguments('impl-session', step.readDirs, step.cwd), 'win32', 'cmd.exe'));
+  for (const readDirs of [[], ['/trees/run1'], ['/team/kb (old)']]) assert.deepEqual(resumeArguments('impl-session', readDirs, step.cwd), ['--resume', 'impl-session'], readDirs[0]);
 });
 
 test('arguments reach a .cmd install unchanged, also from a folder with a space in its name', { skip: process.platform !== 'win32' }, t => {

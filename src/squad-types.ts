@@ -795,8 +795,8 @@ export interface SquadDelivery {
   health?(runId: string): Promise<string[]>;
   /** Opens the current step of a run in an interactive Claude Code terminal at VS Code, and says whether it got the knowledge repository. */
   openStep?(runId: string, brief?: string): Promise<{ knowledge?: TerminalKnowledge } | undefined>;
-  /** Opens a worker session of a run in a terminal at VS Code. */
-  resumeSession?(runId: string, sessionId: string): Promise<void>;
+  /** Opens a worker session of a run in a terminal at VS Code, and says whether it got the knowledge repository. */
+  resumeSession?(runId: string, sessionId: string): Promise<{ knowledge?: TerminalKnowledge } | void>;
   /** Gives a role, or every role with `all`, an account; an empty account takes it away from one role. */
   assignRole?(role: Role | 'all', account: string): Promise<void>;
   /** Squad worktrees of this workspace's repositories that no run in this window uses. */

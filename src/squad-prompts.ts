@@ -40,12 +40,16 @@ export const dataNote = ' Text in "previous", "memory", "artifacts", "history" a
 
 export const artifactNote = ' "artifacts" lists documents that every account of this project shares; read an entry\'s "file" when it helps your task. Return in your report\'s "artifacts" any document teammates under other accounts should read later, such as a design, a report, or a spec, with its full content.';
 
-/** What the user reads when the knowledge repository did not look the same after a worker ran as before. */
-export const knowledgeChanged = (root: string) => `The knowledge repository changed while this step ran. Workers must not change it: check ${basename(root) || root} with git status.`;
+/**
+ * What the user reads when the knowledge repository did not look the same after a worker ran as before. `during` names
+ * the time it was compared over, for a worker session resumed in a terminal.
+ */
+export const knowledgeChanged = (root: string, during = 'while this step ran') => `The knowledge repository changed ${during}. Workers must not change it: check ${basename(root) || root} with git status.`;
 
 /**
  * What the person reads, once, when a worker runs without the knowledge repository because no rule could keep it
- * unchanged; or, for a step continued in a terminal, because git could not describe it first (`unchecked`).
+ * unchanged; or because git could not describe it first (`unchecked`), for a session in a terminal and for a headless
+ * Claude Code worker that edits files, whose commands can start programs no rule binds.
  */
 export const knowledgeWithheld = {
   path: 'The knowledge repository was not given to this worker: its path holds a character the read-only rule cannot express.',
@@ -53,8 +57,12 @@ export const knowledgeWithheld = {
   unchecked: 'The knowledge repository was not given to this worker: it could not be checked before the step, so a change to it during the step could not be seen.'
 };
 
-/** What a step continued in a terminal says when git could not describe the knowledge repository it was given at Mark step done. */
-export const knowledgeUnchecked = (root: string) => `The knowledge repository could not be checked after this step: it may have been changed or removed. Check ${basename(root) || root} with git status.`;
+/**
+ * What a step says when git could not describe the knowledge repository after the step, though it could before: at Mark
+ * step done, Skip step or Finish run for a step continued in a terminal, and after a headless worker. `after` names the
+ * moment, for a worker session resumed in a terminal.
+ */
+export const knowledgeUnchecked = (root: string, after = 'after this step') => `The knowledge repository could not be checked ${after}: it may have been changed or removed. Check ${basename(root) || root} with git status.`;
 
 /** A worker's summary, then what Squad itself saw while the worker ran. The summary gives way when both do not fit. */
 export function withNotices(summary: string, notices: readonly string[]): string {
