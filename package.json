@@ -354,6 +354,16 @@
         "category": "xDev AI"
       },
       {
+        "command": "xdevAi.squad.reviewCommands",
+        "title": "Review Service Commands",
+        "category": "xDev AI"
+      },
+      {
+        "command": "xdevAi.squad.withdrawCommands",
+        "title": "Withdraw Agreement to Service Commands",
+        "category": "xDev AI"
+      },
+      {
         "command": "xdevAi.squad.addDefaultSkills",
         "title": "Add Default Skills",
         "category": "xDev AI"
@@ -1271,7 +1281,7 @@
             "additionalProperties": false
           },
           "default": {},
-          "markdownDescription": "A service the tests of a repository need, started for each run, such as a database. Key by the repository's path in the workspace or by its folder name (`\".\"` is the workspace's first folder), for example `{ \"services/api\": { \"start\": \"docker compose up -d db\", \"ready\": \"docker compose exec -T db pg_isready\", \"stop\": \"docker compose rm -sf db\", \"env\": { \"DATABASE_URL\": \"postgres://localhost/app_${runId}\" } } }`. `${runId}` is replaced by the first 8 characters of the run's id in `start`, `ready`, `stop` and `env`, so a name can be unique per run. `start`, `ready` and `stop` follow the rules of the allowed commands (one command, no pipes or quotes) and run in the repository's worktree; the setting is yours, so workers and plans cannot change it. A name in `env` that would change the worker's account or paths (`ANTHROPIC_*`, `CLAUDE_*`, `PATH`, `HOME`, `USERPROFILE`, `NODE_OPTIONS`, …) leaves the whole entry unused. Nothing runs in an untrusted workspace."
+          "markdownDescription": "A service the tests of a repository need, started for each run, such as a database. Key by the repository's path in the workspace or by its folder name (`\".\"` is the workspace's first folder), for example `{ \"services/api\": { \"start\": \"docker compose up -d db\", \"ready\": \"docker compose exec -T db pg_isready\", \"stop\": \"docker compose rm -sf db\", \"env\": { \"DATABASE_URL\": \"postgres://localhost/app_${runId}\" } } }`. `${runId}` is replaced by the first 8 characters of the run's id in `start`, `ready`, `stop` and `env`, so a name can be unique per run. `start`, `ready` and `stop` follow the rules of the allowed commands (one command, no pipes or quotes) and run in the repository's worktree; workers and plans cannot change the setting. An entry that comes from the workspace settings or a workspace file runs nothing until a person reads its commands and agrees on this computer (**xDev AI: Review Service Commands**), and again after they change; an entry in your own user settings runs without a question. A name in `env` that would change the worker's account or paths (`ANTHROPIC_*`, `CLAUDE_*`, `PATH`, `HOME`, `USERPROFILE`, `NODE_OPTIONS`, …) leaves the whole entry unused. Nothing runs in an untrusted workspace."
         },
         "xdevAi.squad.mergeRequests": {
           "type": "string",

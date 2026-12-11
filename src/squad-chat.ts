@@ -14,7 +14,8 @@ import { redactSecrets } from './observe';
 import { healthy, type DeployProgress, type DeployState } from './deploy-link';
 import { deliveryCheck, overrideActions, repoName, runCheckState, shownCheck, type RunCheck } from './run-check';
 import { SquadMemory } from './squad-memory';
-import { limited, maskValues, outputTail, readService, waitReady, type ServiceRead } from './squad-services';
+import { limited, maskValues, outputTail, readService, serviceEntry, waitReady, type ServiceRead } from './squad-services';
+import { cannotStopText, leftRunningText, mayRun, notAgreedText, type AgreementState, type SquadCommandAgreement } from './command-agreement';
 import { preflight, type PreflightFacts, type PreflightFinding, type PreflightTask } from './squad-preflight';
 import { sessionFolder } from './squad-storage';
 import { readCodexTranscript, readTranscript, type TranscriptItem } from './squad-transcript';
@@ -318,6 +319,20 @@ export interface RunService {
   stopped?: number;
   /** Why the service is not in use or failed: the person reads it on the run. */
   problem?: string;
+  /**
+   * The stop command of the entry the service was started from, agreed to or the person's own then, with `${runId}`
+   * replaced; '' when that entry had none. It stops this service whatever the setting says later. A service started
+   * by a version before the agreement to service commands has none (command-agreement.ts).
+   */
+  stop?: string;
+}
+
+/** xdevAi.squad.services from one read, with the agreement to each repository's entry (command-agreement.ts). */
+export interface ServicesConfig {
+  trusted: boolean;
+  setting: unknown;
+  /** The state of a repository's entry; a host without it runs every entry as the person's own. */
+  agreement?(repo: string): AgreementState | undefined;
 }
 
 /** A finished run, kept after the run itself is removed so the panel can show trends. */
@@ -499,10 +514,11 @@ export interface WorkerHost {
   /** Commands that prepare a new worktree of a repository, such as "cd api && uv sync"; run through check(). */
   setupCommands?(repo: string): readonly string[];
   /**
-   * xdevAi.squad.services as written, and whether the workspace is trusted. The commands in it come from the person's
-   * settings, as the verify commands do, and run through check(); nothing runs in an untrusted workspace.
+   * xdevAi.squad.services as written, whether the workspace is trusted, and the state of the agreement to each entry,
+   * from one read. The commands run through check(); nothing runs in an untrusted workspace, and nothing of an entry
+   * from a workspace file that a person here has not agreed to.
    */
-  services?(): { trusted: boolean; setting: unknown };
+  services?(): ServicesConfig | Promise<ServicesConfig>;
   /** Trailers added to every commit of a run, and the convention Implement workers write commit messages in. */
   commitOptions?(): { trailers: readonly string[]; convention?: string };
   /**
@@ -986,6 +1002,8 @@ export class SquadChat {
   /** The team's knowledge repository of this window: what is chosen, and whether its clone is behind. It reads no document. */
   knowledge?: { status(): Promise<Record<string, unknown>> };
   specKit?: SquadSpecKit;
+  /** The agreement to the service commands of this workspace (command-agreement-command.ts); absent where none is kept. */
+  commandAgreement?: SquadCommandAgreement;
 
   constructor(
     private readonly storage: Memento,
@@ -1087,6 +1105,12 @@ export class SquadChat {
   watchSetup(): void {
     const plan = this.read().plan;
     if (plan) this.setupOf(plan.id);
+  }
+
+  /** Drops the kept check of the pending plan, so that its card shows the setup as it is now: the agreement to service commands changed. */
+  forgetSetup(): void {
+    this.setups.clear();
+    this.changed();
   }
 
   /** Waits for `work`, and stops waiting (not the work) when `signal` is aborted. */
@@ -2160,18 +2184,18 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     return `"${command}" ${result.code === null ? 'was stopped' : `exited with ${result.code}`}.${tail ? ` Output: ${tail}` : ''}`;
   }
 
-  /** The service a run's repository has now: from xdevAi.squad.services, with the run's id in it. */
-  private serviceFor(id: string, repo: string): ServiceRead & { trusted: boolean } {
-    const config = this.host?.services?.();
-    return config ? { trusted: config.trusted, ...readService(config.setting, repo, id) } : { trusted: true };
-  }
-
-  /** The variables of the service of a repository while it runs. Never read from the setting for a service that is not running. */
-  private serviceEnv(id: string, repo: string): Record<string, string> {
-    const item = this.run(id)?.services?.find(candidate => candidate.repo === repo);
-    if (!item?.started || item.stopped) return {};
-    const { service, trusted } = this.serviceFor(id, repo);
-    return trusted && service ? service.env : {};
+  /**
+   * The service a run's repository has now, from xdevAi.squad.services with the run's id in it, and the state of the
+   * agreement to its commands. `config` is the one read of the action; without it the host is asked once.
+   */
+  private async serviceFor(id: string, repo: string, config?: ServicesConfig): Promise<ServiceRead & { trusted: boolean; key?: string; agreement?: AgreementState }> {
+    config ??= await this.host?.services?.();
+    if (!config) return { trusted: true };
+    const read = readService(config.setting, repo, id);
+    // A refused entry has no agreement state: nothing of it runs anyway. A host without the agreement (tests, an older
+    // host) has only the person's own entries; one with it that has no state for an entry that runs gives no yes.
+    const agreement: AgreementState = !config.agreement ? { state: 'own' } : config.agreement(repo) ?? { state: 'needed' };
+    return { trusted: config.trusted, key: serviceEntry(config.setting, repo)?.key, ...read, ...(read.service ? { agreement } : {}) };
   }
 
   /**
@@ -2179,17 +2203,33 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
    * run in it: the start command in the worktree, then the ready command every 2 seconds until it passes or
    * readySeconds are over. A service that fails to start, or never gets ready, fails the step, and is stopped when
    * it had started. One that a window reload left running, and one that is refused or untrusted, is not started.
+   * An entry from a workspace file that is not agreed to runs no command, and fails the step before any worker.
+   * Resolves with the variables the workers get: the setting is read once for all of it.
    */
-  private async startService(id: string, tree: Pick<RunTree, 'target' | 'path'>, run?: ActiveRun, signal: AbortSignal = run!.signal): Promise<void> {
+  private async startService(id: string, tree: Pick<RunTree, 'target' | 'path'>, run?: ActiveRun, signal: AbortSignal = run!.signal): Promise<Record<string, string>> {
     const host = this.host!;
-    if (!host.services || !host.check) return;
+    if (!host.services || !host.check) return {};
     const repo = tree.target;
     const where = repoName(repo);
     const own = this.run(id)?.services?.find(candidate => candidate.repo === repo);
-    const read = this.serviceFor(id, repo);
+    const config = await host.services();
+    const read = await this.serviceFor(id, repo, config);
+    if (read.trusted && read.service && !mayRun(read.agreement)) {
+      // No start, no ready (also of a service that runs), no variables: nothing of a text nobody here agreed to.
+      const message = notAgreedText(where);
+      if (own?.problem !== message) await this.noteProblem(id, repo, message, run);
+      throw new ServiceFailure(message, `xdevAi.squad.services["${read.key ?? repo}"]`, { code: null, output: message, ms: 0 });
+    }
+    if (own?.problem === notAgreedText(where)) {
+      // Agreed since: the reason no longer stands on the run.
+      await this.updateRun(id, saved => {
+        const item = saved.services?.find(candidate => candidate.repo === repo);
+        if (item?.problem === notAgreedText(where)) delete item.problem;
+      }, run);
+    }
     if (own?.started && !own.stopped) {
       // Recorded as running: it may have died since, so its ready command is asked once. Without one, it is taken as running.
-      if (!read.trusted || !read.service?.ready) return;
+      if (!read.trusted || !read.service?.ready) return read.trusted && read.service ? read.service.env : {};
       const before = run?.status;
       if (run) run.status = `Checking the service of ${where}…`;
       this.changed();
@@ -2197,19 +2237,21 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       const answer = await host.check(tree.path, read.service.ready, limit.signal, read.service.env).finally(limit.done);
       signal.throwIfAborted();
       if (run) run.status = before!;
-      if (answer.code === 0) return;
+      if (answer.code === 0) return read.service.env;
       await this.write(state => { state.entries.push({ author: 'Squad', run: id, text: `The service of ${where} did not answer its ready check; starting it again.` }); }, run);
       // The first start gets its stop before the next one, so that no two services exist and every start has its stop.
-      await this.stopServices(id, run, repo);
+      await this.stopServices(id, run, repo, config);
     }
-    if (!read.service && !read.problem) return;
+    if (!read.service && !read.problem) return {};
     const problem = !read.trusted ? `Trust this workspace to start the service of ${where}; no service command ran.` : read.problem;
     if (!read.trusted || !read.service) {
       // Said once: the same reason is not repeated at every step.
       if (own?.problem !== problem) await this.noteProblem(id, repo, problem!, run, problem);
-      return;
+      return {};
     }
     const { service } = read;
+    /** The stop this start gets: kept on the record, so that a later setting cannot change it. */
+    const stop = service.stop ?? '';
     /** What a command printed, without the values of the service's variables. */
     const shown = (result: { code: number | null; output: string; ms: number }) => ({ ...result, output: maskValues(result.output, service.env) });
     const status = run?.status;
@@ -2223,15 +2265,15 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         const message = `The service of ${where} did not start: ${SquadChat.commandEnd(service.start, result)} Fix "start" in xdevAi.squad.services, or the project, and run the step again.`;
         if (result.code === null) {
           // Ended by its time limit: it may have left something running, so it gets its stop, as when Stop ends it.
-          await this.saveService(id, { repo, started: Date.now() }, run);
+          await this.saveService(id, { repo, started: Date.now(), stop }, run);
           recorded = true;
-          await this.stopServices(id, run, repo);
+          await this.stopServices(id, run, repo, config);
         }
         await this.noteProblem(id, repo, message, run);
         throw new ServiceFailure(message, service.start, result);
       }
       const started = Date.now();
-      await this.saveService(id, { repo, started }, run);
+      await this.saveService(id, { repo, started, stop }, run);
       recorded = true;
       if (service.ready) {
         if (run) run.status = `Waiting for the service of ${where}…`;
@@ -2244,7 +2286,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         }, { timeoutMs: service.readySeconds * 1000, signal });
         if (!waited.ok) {
           const message = `The service of ${where} was not ready after ${service.readySeconds} seconds: ${SquadChat.commandEnd(ready, shown(waited.last))} Fix "ready" or "readySeconds" in xdevAi.squad.services, or the project, and run the step again.`;
-          await this.stopServices(id, run, repo);
+          await this.stopServices(id, run, repo, config);
           await this.updateRun(id, saved => {
             const item = saved.services?.find(candidate => candidate.repo === repo);
             if (item) item.problem = message;
@@ -2252,23 +2294,25 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
           throw new ServiceFailure(message, ready, shown(waited.last));
         }
       }
-      await this.saveService(id, { repo, started, ready: true }, run, `Started the service of ${where}.`);
+      await this.saveService(id, { repo, started, ready: true, stop }, run, `Started the service of ${where}.`);
     } catch (error) {
       if (error instanceof ServiceFailure) throw error;
       // Stop or an error after the start command was launched: the service may be running, so its stop runs once before the error goes on.
-      if (!recorded) await this.saveService(id, { repo, started: Date.now() }, run).catch(() => undefined);
-      await this.stopServices(id, run, repo).catch(() => undefined);
+      if (!recorded) await this.saveService(id, { repo, started: Date.now(), stop }, run).catch(() => undefined);
+      await this.stopServices(id, run, repo, config).catch(() => undefined);
       throw error;
     }
     if (run) run.status = status!;
     this.changed();
+    return service.env;
   }
 
   /**
    * The service for the checks of one repository of a run. A service the run already has running is used and left
    * running; otherwise it is started, and `release` stops it again, also when a command fails or the checks are
    * stopped. A service that cannot start gives `failed`, a check to record in place of the commands. A refused or
-   * untrusted entry gives no service, with the reason said once, as for a step.
+   * untrusted entry gives no service, with the reason said once, as for a step. An entry that is not agreed to gives
+   * `failed` without running any command, named after the entry.
    */
   private async serviceForChecks(id: string, repo: string, cwd: string, signal: AbortSignal): Promise<{ env: Record<string, string>; failed?: VerifyCheck; release(): Promise<void> }> {
     const none = { env: {}, release: async () => undefined };
@@ -2276,8 +2320,9 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     const running = () => this.run(id)?.services?.find(item => item.repo === repo && item.started && !item.stopped);
     // A service the run has running is used and left running, also when it had died and was started again for the checks.
     const was = Boolean(running());
+    let env: Record<string, string>;
     try {
-      await this.startService(id, { target: repo, path: cwd }, undefined, signal);
+      env = await this.startService(id, { target: repo, path: cwd }, undefined, signal);
     } catch (error) {
       if (!was && running()) await this.stopServices(id, undefined, repo).catch(() => undefined);
       if (!(error instanceof ServiceFailure)) throw error;
@@ -2286,7 +2331,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
       return { ...none, failed: check };
     }
     return {
-      env: this.serviceEnv(id, repo),
+      env,
       // A failure to stop must not replace what the commands came to.
       release: was ? async () => undefined : () => this.stopServices(id, undefined, repo).catch((error: unknown) => {
         console.error('xDev AI could not stop the service of the checks:', error instanceof Error ? error.message : error);
@@ -2297,14 +2342,18 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
   /**
    * Runs the stop command of every service of a run that started and was not stopped, or of one repository, and marks
    * it stopped whatever the result: a stop runs at most once per start. A failure is reported in the chat and stops nothing else.
+   * The stop that runs is the one kept when the service started; for a service started before stops were kept, the
+   * entry's stop, only while the entry is agreed to or the person's own. A service with neither stays running and
+   * recorded, and the chat says why. `given` is the one read of the setting for this stop.
    */
-  private async stopServices(id: string, run?: ActiveRun, only?: string): Promise<void> {
+  private async stopServices(id: string, run?: ActiveRun, only?: string, given?: ServicesConfig): Promise<void> {
     const host = this.host;
     const record = this.run(id);
     const open = (record?.services ?? []).filter(item => item.started && !item.stopped && (only === undefined || item.repo === only));
     if (!record || !host?.check || !open.length) return;
-    const trusted = host.services?.().trusted ?? true;
-    const done: { repo: string; text: string; problem?: boolean }[] = [];
+    const config = given ?? await host.services?.();
+    const trusted = config?.trusted ?? true;
+    const done: { repo: string; text: string; problem?: boolean; running?: boolean }[] = [];
     for (const item of open) {
       const where = repoName(item.repo);
       const tree = record.trees?.find(candidate => candidate.target === item.repo);
@@ -2312,24 +2361,35 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         done.push({ repo: '', text: `The service of ${where} was left running: trust this workspace to run its stop command.` });
         continue;
       }
-      const stop = this.serviceFor(id, item.repo).service?.stop;
+      const read = await this.serviceFor(id, item.repo, config);
+      const agreed = mayRun(read.agreement);
+      if (item.stop === undefined && read.service && !agreed) {
+        done.push({ repo: item.repo, problem: true, running: true, text: leftRunningText(where) });
+        continue;
+      }
+      const stop = item.stop !== undefined ? item.stop || undefined : read.service?.stop;
       if (!stop || !tree) {
         done.push({ repo: item.repo, problem: true, text: `The service of ${where} was left running: ${!stop ? 'xdevAi.squad.services has no stop command for it' : 'its worktree is gone'}.` });
         continue;
       }
+      // The variables only while the entry is as agreed: their values are not kept on the run. Any value is masked.
+      const env = agreed ? read.service?.env : undefined;
+      const masked = read.service?.env;
+      const without = !read.service ? ' It ran without the service\'s variables: xdevAi.squad.services has no entry for it that can be used now.'
+        : !agreed ? ' It ran without the service\'s variables: its commands changed since they were agreed to on this computer.' : '';
       try {
-        const env = this.serviceFor(id, item.repo).service?.env;
         const result = await host.check(tree.path, stop, new AbortController().signal, env);
-        done.push({ repo: item.repo, problem: result.code !== 0, text: result.code === 0 ? `Stopped the service of ${where}.` : `Could not stop the service of ${where}: ${SquadChat.commandEnd(stop, { ...result, output: maskValues(result.output, env) })}` });
+        done.push({ repo: item.repo, problem: result.code !== 0, text: `${result.code === 0 ? `Stopped the service of ${where}.` : `Could not stop the service of ${where}: ${SquadChat.commandEnd(stop, { ...result, output: maskValues(result.output, masked) })}`}${without}` });
       } catch (error) {
-        done.push({ repo: item.repo, problem: true, text: `Could not stop the service of ${where}: ${error instanceof Error ? maskValues(error.message, this.serviceFor(id, item.repo).service?.env).slice(0, 300) : 'the command failed'}` });
+        done.push({ repo: item.repo, problem: true, text: `Could not stop the service of ${where}: ${error instanceof Error ? maskValues(error.message, masked).slice(0, 300) : 'the command failed'}${without}` });
       }
     }
     const now = Date.now();
     await this.updateRun(id, (saved, state) => {
-      for (const { repo, text, problem } of done) {
+      for (const { repo, text, problem, running } of done) {
         const item = saved.services?.find(candidate => candidate.repo === repo);
-        if (item) item.stopped = now;
+        // A service that nothing may stop stays recorded as running, so that its stop runs after the agreement.
+        if (item && !running) item.stopped = now;
         // Kept on the run, so that it is read after the chat scrolled away.
         if (item && problem) item.problem = text;
         state.entries.push({ author: 'Squad', run: id, text });
@@ -2427,7 +2487,8 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         await this.host!.prepare?.();
         const tree = this.treeFor(record, step)!;
         await this.setupTree(id, tree, run);
-        await this.startService(id, tree, run);
+        // The variables come from the same read of the setting as the commands that ran for them.
+        const serviceVariables = await this.startService(id, tree, run);
         if (step.resolves) {
           const part = record.combined?.find(candidate => candidate.run === step.resolves);
           const theirs = this.run(step.resolves)?.trees?.find(candidate => candidate.target === tree.target && candidate.commit);
@@ -2473,7 +2534,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
         for (;;) {
           const own = this.host!.settings(step.role, tree.target);
           // The variables of the service this run started: they win over the project's .env values.
-          const serviceEnv = this.serviceEnv(id, tree.target);
+          const serviceEnv = serviceVariables;
           const serviceNames = Object.keys(serviceEnv);
           const configured = serviceNames.length ? { ...own, env: { ...own.env, ...serviceEnv } } : own;
           const codex = worker.profile.provider === 'codex';
@@ -3074,14 +3135,45 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     return check;
   }
 
-  async removeRun(id: unknown): Promise<void> {
+  /**
+   * The repositories of a run whose service runs with no stop that may run: it was started before the stop was kept,
+   * and its entry is not agreed to on this computer. An untrusted workspace leaves every service running, as before.
+   */
+  async servicesThatCannotStop(id: unknown, given?: ServicesConfig): Promise<string[]> {
+    const record = this.run(id);
+    const open = (record?.services ?? []).filter(item => item.started && !item.stopped && item.stop === undefined);
+    if (!record || !open.length || !this.host?.services) return [];
+    const config = given ?? await this.host.services();
+    if (!config.trusted) return [];
+    const left: string[] = [];
+    for (const item of open) {
+      const read = await this.serviceFor(record.id, item.repo, config);
+      if (read.service && !mayRun(read.agreement)) left.push(item.repo);
+    }
+    return left;
+  }
+
+  /**
+   * Removes a run with its worktrees. A service of it that nothing may stop (servicesThatCannotStop) refuses the
+   * removal, unless the person chose to leave it running: that choice goes to the chat and the audit log.
+   */
+  async removeRun(id: unknown, options: { leaveServices?: boolean } = {}): Promise<void> {
     this.requireRunIdle(id);
     this.requireNotChecking(String(id), 'Remove the run');
     const record = this.run(id);
     if (!record) throw new Error('This run is no longer available.');
+    // One read: which services cannot be stopped, and the stop of the others.
+    const config = record.trees?.length && record.services?.some(item => item.started && !item.stopped) ? await this.host?.services?.() : undefined;
+    const left = config ? await this.servicesThatCannotStop(record.id, config) : [];
+    if (left.length && options.leaveServices !== true) throw new Error(cannotStopText(left.map(repoName)));
     if (record.trees?.length) {
       if (!this.host) throw new Error('Claude Code workers are not available here.');
-      await this.stopServices(record.id);
+      if (!left.length) await this.stopServices(record.id, undefined, undefined, config);
+      else {
+        // The others get their stop; the ones left running are said once, below.
+        const others = (record.services ?? []).filter(item => item.started && !item.stopped && !left.includes(item.repo)).map(item => item.repo);
+        for (const repo of new Set(others)) await this.stopServices(record.id, undefined, repo, config);
+      }
       for (const tree of record.trees) await this.host.worktrees.remove(tree);
       await this.host.forgetSessions?.(record.trees.map(tree => tree.path), record.sessions).catch(() => undefined);
     }
@@ -3089,7 +3181,11 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     await this.write(state => {
       state.runs = (state.runs ?? []).filter(candidate => candidate.id !== id);
       state.entries.push({ author: 'Squad', text: branch ? `Removed the worktree${(record.trees?.length ?? 0) > 1 ? 's' : ''} and branch ${branch}.` : 'Removed the run.' });
+      if (left.length) {
+        state.entries.push({ author: 'Squad', text: `As you chose, the service of ${left.map(repoName).join(', ')} was left running: its commands are not agreed to on this computer, so xDev AI could not stop it. Stop it yourself; no run keeps it any more.` });
+      }
     });
+    if (left.length) this.host?.audit?.('services_left_running', true, { runId: record.id, repos: left });
   }
 
   /** Removes a run whose work is merged or pushed, with its worktrees, local branches, and worker transcripts. */
@@ -3097,7 +3193,18 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     // The caller may hold an old copy; the run may have been reopened or started meanwhile.
     const record = this.run(stale.id);
     if (!record || !disposableRun(record) || this.busyRun(record.id) || this.verifying.has(record.id)) return;
-    await this.stopServices(record.id).catch(() => undefined);
+    // A service that nothing may stop keeps its run in place: clean-up never chooses to leave it running. Nor does a
+    // setting that cannot be read.
+    let config: ServicesConfig | undefined;
+    if (record.services?.some(item => item.started && !item.stopped)) {
+      try {
+        config = await this.host?.services?.();
+      } catch {
+        return;
+      }
+      if (config && (await this.servicesThatCannotStop(record.id, config)).length) return;
+    }
+    await this.stopServices(record.id, undefined, undefined, config).catch(() => undefined);
     for (const tree of record.trees ?? []) await this.host?.worktrees.remove(tree).catch(() => undefined);
     if (record.trees?.length) await this.host?.forgetSessions?.(record.trees.map(tree => tree.path), record.sessions).catch(() => undefined);
     await this.write(state => {
@@ -3115,6 +3222,8 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     const record = this.run(id);
     if (!record) return;
     if (!disposableRun(record)) throw new Error('This run has work that is not merged or pushed. Use Remove on its card instead.');
+    const left = await this.servicesThatCannotStop(record.id);
+    if (left.length) throw new Error(cannotStopText(left.map(repoName)));
     await this.disposeRun(record, 'from Project storage');
   }
 

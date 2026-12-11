@@ -83,6 +83,18 @@ test('a service that was refused is a warning with its reason', () => {
   assert.match(finding.text, /no "start" command/);
 });
 
+test('service commands that are not agreed to are a stop with code service; changed ones name the parts; neither holds a command', () => {
+  const [needed, ...rest] = preflight({ tasks: [{ role: 'Tests', repo: 'api' }], repos: { api: repo({ serviceAgreement: 'needed' }) } });
+  assert.deepEqual([needed.level, needed.code, needed.repo], ['stop', 'service', 'api']);
+  assert.equal(needed.text, 'The service commands of api are not agreed to on this computer, so no step can start there. Read and agree to them with “xDev AI: Review Service Commands”, or call xdev_squad_agree_commands.');
+  assert.deepEqual(rest, []);
+  const [changed] = preflight({ tasks: [{ role: 'Tests', repo: '.' }], repos: { '.': repo({ serviceAgreement: 'changed', serviceChanged: ['start', 'variables'] }) } });
+  assert.deepEqual([changed.level, changed.code], ['stop', 'service']);
+  assert.match(changed.text, /^The service commands of the workspace folder changed since they were agreed to on this computer \(start, variables\), so no step can start there\./);
+  // A refused entry has no state: only today's warning.
+  assert.deepEqual(preflight({ tasks: [{ role: 'Tests', repo: 'api' }], repos: { api: repo({ service: 'xdevAi.squad.services["api"] is not used: bad.' }) } }).map(found => [found.level, found.code]), [['warn', 'service']]);
+});
+
 test('a brief that names a command that is not allowed is a warning; allowed commands and their arguments are not', () => {
   const brief = 'Run `npm test -- --grep a` and `npm run build`, then `cd api && npm run deploy`. Edit `src/a.ts` and `renderPlan` and `git status`.';
   const findings = preflight({ tasks: [{ role: 'Implement', repo: '.', brief, task: 1 }], repos: { '.': repo() } });

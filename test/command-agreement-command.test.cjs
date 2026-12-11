@@ -1,0 +1,336 @@
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const { mkdirSync, mkdtempSync, rmSync } = require('node:fs');
+const Module = require('node:module');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { test } = require('node:test');
+
+/** One VS Code for every window of this file: `current` is the window a test works in. */
+let current;
+const vscode = {
+  ConfigurationTarget: { Global: 1, Workspace: 2 },
+  workspace: {
+    get isTrusted() { return current.trusted; },
+    get workspaceFolders() { return current.folders; },
+    get workspaceFile() { return undefined; },
+    getConfiguration: (section, scope) => {
+      const window = current;
+      return {
+        // VS Code joins an object setting of the user and the workspace key by key; the workspace wins.
+        get: key => window.effective(`${section}.${key}`),
+        inspect: key => {
+          const name = `${section}.${key}`;
+          return { globalValue: window.user[name], workspaceValue: window.workspace[name], workspaceFolderValue: scope ? window.folder[name] : undefined };
+        }
+      };
+    },
+    onDidChangeConfiguration: listener => { current.listeners.push(listener); return { dispose() {} }; },
+    onDidGrantWorkspaceTrust: listener => { current.trustListeners.push(listener); return { dispose() {} }; }
+  },
+  window: {
+    showWarningMessage: async (message, ...rest) => {
+      const window = current;
+      const options = typeof rest[0] === 'object' ? rest.shift() : undefined;
+      window.said.push({ kind: 'warning', message, detail: options?.detail, modal: options?.modal === true, buttons: rest });
+      return options?.modal ? window.answer(message, rest, options.detail) : window.press?.(message, rest);
+    },
+    showInformationMessage: async message => { current.said.push({ kind: 'information', message }); return undefined; },
+    showErrorMessage: async message => { current.said.push({ kind: 'error', message }); return undefined; }
+  },
+  commands: {
+    registerCommand: (name, run) => { current.commands.set(name, run); return { dispose() {} }; },
+    executeCommand: async (name, ...args) => current.commands.get(name)?.(...args)
+  }
+};
+const originalLoad = Module._load;
+Module._load = function (name, ...args) {
+  return name === 'vscode' ? vscode : originalLoad.call(this, name, ...args);
+};
+
+const setting = 'xdevAi.squad.services';
+const agreedKey = 'xdevAi.commands.agreed';
+const secretKey = 'xdevAi.commands.hashKey';
+const sh = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] });
+const api = { start: 'docker compose -p xdev-${runId} up -d db', ready: 'docker compose -p xdev-${runId} exec -T db pg_isready', stop: 'docker compose -p xdev-${runId} rm -sf db', env: { DATABASE_URL: 'postgres://u:hunter2@db/app_${runId}' } };
+const web = { start: 'npm run serve', env: { WEB_URL: 'http://localhost:4173/secret-path' } };
+const values = /hunter2|secret-path|other-secret/;
+
+/** A folder with two git repositories, api and web: the repositories of a one-folder workspace. */
+function workspace(t) {
+  const base = mkdtempSync(join(tmpdir(), 'xdev-command-agreement-'));
+  t.after(() => { try { rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { /* the system clears its temporary folder */ } });
+  for (const name of ['api', 'web']) {
+    mkdirSync(join(base, name));
+    sh(join(base, name), 'init', '--quiet');
+  }
+  return base;
+}
+
+/**
+ * A window of VS Code with the agreement registered: its own user and workspace settings, workspace state, secret
+ * storage, answers, and runs of Squad. `before` is what the window holds when xDev AI starts in it.
+ */
+function open(t, base, before = {}) {
+  const window = {
+    trusted: true, user: { ...before.user }, workspace: { ...before.workspace }, folder: {}, said: [], listeners: [], trustListeners: [],
+    commands: new Map(), audited: [], stored: new Map(Object.entries(before.stored ?? {})), secrets: before.secrets ?? new Map(), runs: before.runs ?? [], forgot: 0,
+    folders: [{ name: 'app', uri: { scheme: 'file', fsPath: base } }],
+    answer: () => undefined,
+    effective(name) {
+      const user = window.user[name], own = window.workspace[name];
+      return user && own ? { ...user, ...own } : own ?? user;
+    },
+    /** A change of the user or the workspace settings, as an edit of the file or a pull does it. */
+    set(where, value) {
+      if (value === undefined) delete window[where][setting];
+      else window[where][setting] = value;
+      for (const listener of window.listeners) listener({ affectsConfiguration: name => setting.startsWith(name) });
+    },
+    dialogs: () => window.said.filter(item => item.kind === 'warning' && item.modal),
+    notes: () => window.said.filter(item => item.kind === 'warning' && !item.modal),
+    agreed: () => window.stored.get(agreedKey)?.[setting] ?? {},
+    review: () => window.commands.get('xdevAi.squad.reviewCommands')(),
+    withdraw: () => window.commands.get('xdevAi.squad.withdrawCommands')(),
+    state: async repo => (await window.serviceCommands()).agreement(repo)?.state,
+    settled: () => window.warningsSettled()
+  };
+  current = window;
+  // The module keeps the window's state and the key it loaded; each window gets its own.
+  delete require.cache[require.resolve('../dist/command-agreement-command.js')];
+  Object.assign(window, require('../dist/command-agreement-command.js'));
+  const context = {
+    subscriptions: [],
+    workspaceState: { get: key => window.stored.get(key), update: async (key, value) => { value === undefined ? window.stored.delete(key) : window.stored.set(key, value); } },
+    secrets: { get: async key => window.secrets.get(key), store: async (key, value) => { window.secrets.set(key, value); } }
+  };
+  window.squad = { snapshot: () => ({ runs: window.runs }), forgetSetup: () => { window.forgot++; } };
+  window.registerCommandAgreement(context, window.squad, { record: (...entry) => { window.audited.push(entry); } });
+  window.agreement = window.squad.commandAgreement;
+  // A warning still being worked out would be said in the next test's window.
+  t.after(async () => { await window.warningsSettled(); for (const item of context.subscriptions) item.dispose(); });
+  return window;
+}
+
+test('the setting alone records nothing; one dialog per repository shows every command whole; Agree keeps that entry and closing keeps nothing', { timeout: 30_000 }, async t => {
+  const base = workspace(t);
+  const window = open(t, base, { workspace: { [setting]: { api, web } } });
+  await window.settled();
+  assert.equal(window.stored.get(agreedKey), undefined, 'nothing is agreed by the setting');
+  assert.deepEqual([await window.state('api'), await window.state('web')], ['needed', 'needed']);
+  // One warning at the start for both, with the button that opens the question.
+  assert.equal(window.notes().length, 1);
+  assert.match(window.notes()[0].message, /“api” come from the workspace settings and are not agreed to on this computer\. The service commands of “web” come/);
+  assert.deepEqual(window.notes()[0].buttons, ['Review Service Commands']);
+  assert.equal(window.dialogs().length, 0, 'nothing is asked by itself');
+
+  // Closed: nothing is kept, and each repository was asked on its own.
+  await window.review();
+  assert.deepEqual(window.dialogs().map(item => item.message), ['Let xDev AI run the service commands of “api”?', 'Let xDev AI run the service commands of “web”?']);
+  assert.equal(window.stored.get(agreedKey), undefined);
+  const asked = window.dialogs()[0];
+  assert.deepEqual(asked.buttons, ['Agree']);
+  for (const line of [`start:  ${api.start}`, `ready:  ${api.ready}`, `stop:   ${api.stop}`, 'env:    DATABASE_URL', `folder: ${join(base, 'api')}`]) assert.ok(asked.detail.includes(line), `${line}\n${asked.detail}`);
+  assert.match(asked.detail, /^They come from the workspace settings \(\.vscode\/settings\.json\), which the repository can carry\./);
+
+  // Agree to the first only: the second is not agreed to by it.
+  window.answer = (message, buttons) => message.includes('“api”') ? buttons[0] : undefined;
+  await window.review();
+  assert.deepEqual(Object.keys(window.agreed()), ['api']);
+  assert.deepEqual([await window.state('api'), await window.state('web')], ['agreed', 'needed']);
+  const kept = window.agreed().api;
+  assert.deepEqual([kept.start, kept.ready, kept.stop, kept.root, Object.keys(kept.env)], [api.start, api.ready, api.stop, join(base, 'api'), ['DATABASE_URL']]);
+  assert.deepEqual(window.audited.map(([source, action, ok, details]) => [source, action, ok, details.repo]), [['user', 'commands_agree', true, 'api']]);
+  assert.deepEqual(window.audited[0][3].variables, ['DATABASE_URL']);
+  assert.ok(window.forgot > 0, 'the kept findings of a pending plan are dropped');
+  assert.doesNotMatch(JSON.stringify([[...window.stored], window.audited, window.said]), values);
+
+  // A change of the second leaves the first agreed.
+  window.set('workspace', { api, web: { ...web, start: 'npm run preview' } });
+  await window.settled();
+  assert.deepEqual([await window.state('api'), await window.state('web')], ['agreed', 'needed']);
+});
+
+test('a change of one character gives one warning and no second one; the question shows the old line under the new; a removed entry is forgotten', { timeout: 30_000 }, async t => {
+  const base = workspace(t);
+  const window = open(t, base, { workspace: { [setting]: { api } } });
+  await window.settled();
+  window.answer = (_message, buttons) => buttons[0];
+  await window.review();
+  await window.settled();
+  const notes = window.notes().length;
+  assert.equal(await window.state('api'), 'agreed');
+
+  const changed = { ...api, start: api.start.replace('-d db', '-d dc') };
+  window.set('workspace', { api: changed });
+  await window.settled();
+  assert.equal(window.notes().length, notes + 1);
+  assert.match(window.notes().at(-1).message, /“api” changed since they were agreed to on this computer \(start\)\. No step can start there until you read and agree to them\./);
+  // Further changes while it waits say nothing more.
+  window.set('workspace', { api: { ...changed, ready: 'pg_isready' } });
+  window.set('user', { other: { start: 'make x' } });
+  await window.settled();
+  assert.equal(window.notes().length, notes + 1);
+
+  window.answer = () => undefined;
+  await window.review();
+  const detail = window.dialogs().at(-1).detail;
+  assert.ok(detail.includes(`start:  ${changed.start}\n  was:  ${api.start}\n`), detail);
+  assert.ok(detail.includes('ready:  pg_isready\n  was:  '), detail);
+  assert.equal(await window.state('api'), 'changed');
+
+  // Agreed again: no warning is said for it; a new change is said again.
+  window.answer = (_message, buttons) => buttons[0];
+  await window.review();
+  await window.settled();
+  window.set('workspace', { api });
+  await window.settled();
+  assert.equal(window.notes().length, notes + 2);
+
+  // A removed entry is forgotten: back again with the same text, it asks again.
+  window.set('workspace', {});
+  await window.settled();
+  assert.deepEqual(window.agreed(), {});
+  window.set('workspace', { api: changed });
+  await window.settled();
+  assert.equal(await window.state('api'), 'needed');
+});
+
+test('a changed value of a variable asks again and is in no question, warning, audit entry or stored state; the key of the hashes is made once', { timeout: 30_000 }, async t => {
+  const base = workspace(t);
+  const window = open(t, base, { workspace: { [setting]: { api } } });
+  await window.settled();
+  window.answer = (_message, buttons) => buttons[0];
+  await window.review();
+  const key = window.secrets.get(secretKey);
+  assert.equal(Buffer.from(key, 'base64').length, 32);
+  const kept = window.agreed().api.env.DATABASE_URL;
+  assert.match(kept, /^[A-Za-z0-9+/]+=*$/);
+
+  window.set('workspace', { api: { ...api, env: { DATABASE_URL: 'postgres://u:other-secret@db/app' } } });
+  await window.settled();
+  assert.equal(await window.state('api'), 'changed');
+  assert.match(window.notes().at(-1).message, /\(variables\)/);
+  window.answer = () => undefined;
+  await window.review();
+  assert.ok(window.dialogs().at(-1).detail.includes('env:    DATABASE_URL (value changed)\n'), window.dialogs().at(-1).detail);
+  assert.doesNotMatch(JSON.stringify([[...window.stored], window.audited, window.said]), values);
+
+  // The next window of this workspace reads the same key and the same agreement: nothing is asked after a restart.
+  window.set('workspace', { api });
+  const again = open(t, base, { workspace: { [setting]: { api } }, stored: Object.fromEntries(window.stored), secrets: window.secrets });
+  await again.settled();
+  assert.equal(await again.state('api'), 'agreed');
+  assert.equal(again.notes().length, 0);
+  assert.equal(again.secrets.get(secretKey), key);
+  // With the key lost, every value looks changed, and the person is asked again.
+  const lost = open(t, base, { workspace: { [setting]: { api } }, stored: Object.fromEntries(window.stored) });
+  await lost.settled();
+  assert.equal(await lost.state('api'), 'changed');
+});
+
+test('an entry of the user settings runs without a question, also next to a workspace entry; moved to the workspace file it asks once', { timeout: 30_000 }, async t => {
+  const base = workspace(t);
+  const window = open(t, base, { user: { [setting]: { api } }, workspace: { [setting]: { web } } });
+  await window.settled();
+  assert.deepEqual([await window.state('api'), await window.state('web')], ['own', 'needed']);
+  assert.equal(window.notes().length, 1);
+  assert.doesNotMatch(window.notes()[0].message, /“api”/);
+  window.answer = (message, buttons) => { assert.doesNotMatch(message, /“api”/, 'the own entry is not asked'); return buttons[0]; };
+  await window.review();
+  assert.deepEqual(Object.keys(window.agreed()), ['web']);
+
+  // The same text, now from the workspace settings: asked once, then not again.
+  window.set('user', undefined);
+  window.set('workspace', { api, web });
+  await window.settled();
+  assert.equal(await window.state('api'), 'needed');
+  assert.equal(window.notes().length, 2);
+  window.answer = (_message, buttons) => buttons[0];
+  await window.review();
+  window.set('workspace', { web, api });
+  await window.settled();
+  assert.equal(await window.state('api'), 'agreed');
+  assert.equal(window.notes().length, 2);
+  // A folder's own settings count as the workspace too.
+  const folder = open(t, base, { user: { [setting]: { api } } });
+  folder.folder[setting] = { api };
+  assert.equal(await folder.state('api'), 'needed');
+});
+
+test('withdrawing names the running services, clears the store and writes the audit entry; every entry is needed again', { timeout: 30_000 }, async t => {
+  const base = workspace(t);
+  const runs = [{ services: [{ repo: 'api', started: 1, stop: 'docker compose rm -sf db' }, { repo: 'web', started: 1, stopped: 2 }] }];
+  const window = open(t, base, { workspace: { [setting]: { api, web } }, runs });
+  await window.settled();
+  window.answer = (_message, buttons) => buttons[0];
+  await window.review();
+  assert.deepEqual(Object.keys(window.agreed()).sort(), ['api', 'web']);
+
+  window.answer = () => undefined;
+  await window.withdraw();
+  const asked = window.dialogs().at(-1);
+  assert.equal(asked.message, 'Withdraw the agreement to the service commands of this workspace?');
+  assert.match(asked.detail, /Running now: the service of “api”\. Each keeps the stop command it was started with, which still runs/);
+  assert.doesNotMatch(asked.detail, /service of “web”/, 'a stopped service is not running');
+  assert.deepEqual(Object.keys(window.agreed()).sort(), ['api', 'web'], 'closing withdraws nothing');
+
+  window.answer = (_message, buttons) => buttons[0];
+  await window.withdraw();
+  assert.equal(window.stored.get(agreedKey), undefined);
+  assert.deepEqual([await window.state('api'), await window.state('web')], ['needed', 'needed']);
+  assert.deepEqual(window.audited.map(([, action]) => action), ['commands_agree', 'commands_agree', 'commands_withdraw']);
+  assert.deepEqual(window.audited.at(-1)[3].repos.sort(), ['api', 'web']);
+  await window.settled();
+  await window.withdraw();
+  assert.match(window.said.at(-1).message, /No service command is agreed to/);
+});
+
+test('for MCP: the text agreed to is read again before it is kept, and a written value is agreed only where it is in effect as shown', { timeout: 30_000 }, async t => {
+  const base = workspace(t);
+  const window = open(t, base, { workspace: { [setting]: { api } } });
+  await window.settled();
+  const [item] = await window.agreement.pending();
+  assert.deepEqual([item.repo, item.key, item.state, item.title], ['api', 'api', 'needed', 'Let xDev AI run the service commands of “api”?']);
+  assert.equal(window.stored.get(agreedKey), undefined, 'asking keeps nothing');
+  // The entry changes while the question waits: nothing is kept.
+  window.set('workspace', { api: { ...api, stop: 'docker compose down' } });
+  assert.equal(await window.agreement.agree('api', item.terms, 'mcp'), false);
+  assert.equal(window.stored.get(agreedKey), undefined);
+  window.set('workspace', { api });
+  assert.equal(await window.agreement.agree('api', item.terms, 'mcp'), true);
+  assert.deepEqual(window.audited.at(-1).slice(0, 3), ['mcp', 'commands_agree', true]);
+  assert.deepEqual(await window.agreement.list(), [{ repo: 'api', key: 'api', state: 'agreed' }]);
+
+  // xdev_settings_set wrote a value: only the entries now in effect as written are agreed.
+  const written = { api, web };
+  window.set('workspace', { api, web: { ...web, start: 'npm run other' } });
+  assert.deepEqual(await window.agreement.agreeWritten(written, 'mcp'), [], 'web is not in effect as it was shown');
+  window.set('workspace', written);
+  assert.deepEqual(await window.agreement.agreeWritten(written, 'mcp'), ['web']);
+  assert.equal(await window.state('web'), 'agreed');
+  // An own entry needs nothing, and a refused one is never agreed to.
+  window.set('workspace', { web: { start: 'npm run serve', env: { PATH: '/x' } } });
+  assert.deepEqual(await window.agreement.agreeWritten({ web: { start: 'npm run serve', env: { PATH: '/x' } } }, 'mcp'), []);
+  assert.deepEqual(await window.agreement.list(), [], 'a refused entry has no state');
+});
+
+test('an untrusted workspace says nothing and cannot be reviewed', { timeout: 30_000 }, async t => {
+  const base = workspace(t);
+  const window = open(t, base, { workspace: { [setting]: { api } } });
+  await window.settled();
+  const before = window.said.length;
+  window.trusted = false;
+  window.set('workspace', { api: { ...api, start: 'make db' } });
+  await window.settled();
+  assert.equal(window.said.length, before);
+  await window.review();
+  assert.deepEqual([window.said.at(-1).kind, window.said.at(-1).message], ['error', 'Trust this workspace to review its service commands. No service command of its settings runs until then.']);
+  await assert.rejects(window.agreement.pending(), /Trust this workspace first/);
+  assert.equal((await window.serviceCommands()).trusted, false);
+  // Trust given: the entry that waits is said.
+  window.trusted = true;
+  for (const listener of window.trustListeners) listener();
+  await window.settled();
+  assert.equal(window.notes().length, 2);
+});

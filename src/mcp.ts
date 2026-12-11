@@ -19,12 +19,13 @@ import { approvers, chatPromptLimit, poolModes, workerCli, workerProviders, type
 import { formatBytes } from './squad-storage';
 import type { DroppedCommand } from './squad-worker';
 import { commandBlock, maskServicesSetting } from './squad-services';
+import { cannotStopText, clientDetailLimit, leaveRunningLabel, repositoryLabel, servicesSetting, servicesShownWhole, settingAgreementSentence } from './command-agreement';
 import {
   maxNoteLength, maxTags, terminalProfileId, terminalProviderIds, type TerminalProfile, type TerminalProfiles, type TerminalProvider
 } from './terminal-profiles';
 import type { OpenTerminalInfo } from './terminal-restore';
 import type { Overview } from './overview';
-import { runCheckState } from './run-check';
+import { repoName, runCheckState } from './run-check';
 import { roles, type Role } from './squad';
 import { memoryTextLimit } from './squad-memory';
 import { showSetupValue } from './project-setup';
@@ -609,13 +610,20 @@ export function xdevMcpTools(squad: SquadChat, accounts: Accounts, profiles: Ter
       // A setting that holds commands shows them first, one to a line, so that they cannot sit beyond the cut of the JSON.
       const commands = commandBlock(String(key), value ?? undefined);
       if (commands.tooMany) throw new Error('Too many commands to show for a confirmation. Change the setting in VS Code.');
+      // For the services, a yes to commands shown whole is also this computer's agreement to them, and the block says so
+      // before the JSON. A line that was cut agrees to nothing (command-agreement.ts).
+      const agreement = String(key) === servicesSetting && commands.text && servicesShownWhole(value) ? squad.commandAgreement : undefined;
+      const block = agreement ? commands.text.replace(/\n\n$/, ` ${settingAgreementSentence}\n\n`) : commands.text;
       // The client sees the first 4,000 characters: what is cut is the JSON after the commands and the sentence that says they run.
-      const room = Math.max(200, Math.min(1_500, Math.floor((3_900 - commands.text.length) / 2)));
+      const room = Math.max(200, Math.min(1_500, Math.floor((3_900 - block.length) / 2)));
       const showCut = (item: unknown) => clip(item === undefined ? '(default)' : JSON.stringify(item, null, 2), room);
-      return afterYes('settings_set', auditArgs('settings_set', { key, value }), `Change the setting ${String(key)}?`, `${commands.text}From:\n${showCut(change.from)}\n\nTo:\n${showCut(value ?? undefined)}`, 'Change Setting', signal,
+      return afterYes('settings_set', auditArgs('settings_set', { key, value }), `Change the setting ${String(key)}?`, `${block}From:\n${showCut(change.from)}\n\nTo:\n${showCut(value ?? undefined)}`, agreement ? 'Change Setting and Agree' : 'Change Setting', signal,
         async () => {
           // Checked again: the user may have changed things while this waited.
           await needs(host?.setting)(String(key), value).apply();
+          // Only the entries now in effect as they were shown are agreed to.
+          const agreed = agreement ? await agreement.agreeWritten(value, 'mcp') : [];
+          return agreed.length ? { agreedTo: agreed } : undefined;
         }, requireManage);
     }),
     manageTool('account_add', 'Add a terminal account for Claude Code, Codex, or Gemini CLI and open its sign-in terminal, after the user confirms. The user completes sign-in in that terminal at VS Code.', false, {
@@ -1096,6 +1104,11 @@ ${item.entry}`, item);
       };
     }),
     squadReadTool('squad_mcp_servers', 'List the MCP servers Squad workers are given (xdevAi.squad.mcpServers): the tools and roles each is granted to, where it is defined, and any problem that keeps it from workers, and the servers in the project’s .mcp.json that are not given. Values of arguments, addresses, env, and headers are never returned, only the command name, the host, and the env and header names. There is no tool to add a server, because a server is a program that runs on this machine: the user adds it in VS Code (Squad view, Project tab, MCP). Remove one with xdev_squad_mcp_server_remove.', {}, () => needs(delivery().mcpServers)()),
+    squadReadTool('squad_service_commands', 'See, for each repository with an entry in xdevAi.squad.services, whether xDev AI may run its commands on this computer: own (only the user\'s own settings name it), agreed, needed (from the workspace settings or a workspace file, never agreed to here) or changed (agreed to another text; changed names the parts). A refused entry is left out. No command text and no value of a variable is returned. Ask the user to agree with xdev_squad_agree_commands.', {}, async () => {
+      const agreement = squad.commandAgreement;
+      if (!agreement) return { services: [], note: 'The agreement to service commands is not available in this window.' };
+      return { services: await agreement.list() };
+    }),
     squadReadTool('notion_status', 'See whether Notion is connected for shared documents in this window, the documents page, and the automatic publishing settings. Connecting needs the user at VS Code, who types the integration secret there.', {},
       async () => squad.notion ? squad.notion.status() : { connected: false, note: 'Notion is not available in this window.' }),
     squadReadTool('observe_status', 'See whether this project is sent to the team’s operations web (a shared site that shows every member’s runs, live step logs, cost, and kept documents): the address, the workspace of that site the project is sent into (a team with its own admins, members and a library all of its projects share), what is sent (live log, stage documents, the library of skills, memory and artifacts), and how the last send and the last library sync went. `approvals` says whether people on that site may say yes to what waits on this computer, and for which kinds (plan, step, stage, merge, push, deploy); only the user turns that on, at VS Code, when connecting. Connecting needs the user at VS Code, who types the machine token there.', {},
@@ -1378,13 +1391,50 @@ ${item.entry}`, item);
       return afterYes('squad_discard_file', { runId, file, repo }, `Discard the changes to ${file}?`, `The file goes back to how it was before the run on ${tree.branch}.`, 'Discard changes', signal,
         () => squad.discardFile(record.id, file, tree.target), squadStillRuns);
     }, ['runId', 'file']),
-    squadRunTool('squad_remove_run', 'Remove a run with its worktrees and local branch. Unmerged local changes on the branch are deleted; branches already pushed stay on the remote. Always asks the user first.', runArg, async ({ runId }, signal) => {
+    squadRunTool('squad_remove_run', 'Remove a run with its worktrees and local branch. Unmerged local changes on the branch are deleted; branches already pushed stay on the remote. Always asks the user first. A run whose service still runs, was started by an older xDev AI and has service commands that are not agreed to on this computer is refused, because xDev AI cannot stop that service: the user agrees first (xdev_squad_agree_commands), or, only when the user asks for it, leaveServices true removes the run and leaves the service running.', {
+      ...runArg,
+      leaveServices: { type: 'boolean', description: 'Remove the run and leave a service running that xDev AI may not stop. The confirmation names the service. Only when the user chose it.' }
+    }, async ({ runId, leaveServices }, signal) => {
       const record = findRun(runId);
       const branch = record.trees?.[0]?.branch;
-      return afterYes('squad_remove_run', { runId }, branch ? `Remove the worktree and local branch ${branch}?` : 'Remove this run?',
-        branch ? 'Unmerged local changes on this branch are deleted. Branches already pushed stay on the remote.' : 'Its replies stay in the chat.', 'Remove', signal,
-        () => squad.removeRun(record.id), squadStillRuns);
-    }),
+      const left = (await squad.servicesThatCannotStop(record.id)).map(repoName);
+      if (left.length && leaveServices !== true) throw new Error(cannotStopText(left));
+      const leaving = left.length ? `\n\nThe service of ${left.join(', ')} keeps running: its commands are not agreed to on this computer, so xDev AI cannot stop it. Stop it yourself.` : '';
+      return afterYes('squad_remove_run', { runId, ...(left.length ? { leaveServices: true } : {}) }, branch ? `Remove the worktree and local branch ${branch}?` : 'Remove this run?',
+        `${branch ? 'Unmerged local changes on this branch are deleted. Branches already pushed stay on the remote.' : 'Its replies stay in the chat.'}${leaving}`, left.length ? leaveRunningLabel : 'Remove', signal,
+        () => squad.removeRun(record.id, left.length ? { leaveServices: true } : undefined), squadStillRuns);
+    }, ['runId']),
+    squadRunTool('squad_agree_commands', 'Ask the user to read and agree to the service commands (xdevAi.squad.services) of a repository that come from the workspace settings or a workspace file. Until they agree on this computer, no step starts in that repository, its checks fail, and a plan for it is not approved (the preflight finding "service"). Entries of the user\'s own settings need no agreement. The question shows every command whole and the names of the variables, never their values. Nothing is agreed before the user\'s yes: in VS Code, or in this client when xdevAi.mcp.confirmIn is client. Without repo: the one repository that waits.', {
+      repo: { type: 'string', maxLength: 300, description: 'The repository as xdev_squad_service_commands or the preflight finding names it; needed when several wait.' }
+    }, async ({ repo }, signal) => {
+      const agreement = squad.commandAgreement;
+      if (!agreement) throw new Error('The agreement to service commands is not available in this window.');
+      const pending = await agreement.pending();
+      if (!pending.length) return { done: false, note: 'No service command of this workspace waits for an agreement: each is agreed to on this computer or comes from the user’s own settings.' };
+      const wanted = typeof repo === 'string' && repo.trim() ? repo.trim() : undefined;
+      const item = wanted ? pending.find(candidate => candidate.repo === wanted) : pending.length === 1 ? pending[0] : undefined;
+      if (!item) {
+        throw new Error(wanted ? `The service commands of ${wanted} do not wait for an agreement. These do: ${pending.map(candidate => candidate.repo).join(', ')}.` : `Several repositories wait; name one with repo: ${pending.map(candidate => candidate.repo).join(', ')}.`);
+      }
+      // Where the whole text does not fit, there is no yes: a client sees 4,000 characters of the question.
+      if (viaClient() && item.detail.length > clientDetailLimit) {
+        throw new Error(`The service commands of ${repositoryLabel(item.repo)} are too long to show whole in the AI client, so they cannot be agreed to here. The user agrees to them in VS Code with “xDev AI: Review Service Commands”.`);
+      }
+      return afterYes('squad_agree_commands', { repo: item.repo }, item.title, item.detail, 'Agree', signal, async () => {
+        // Read once more: an entry that changed while this waited is not agreed to.
+        if (!await agreement.agree(item.repo, item.terms, 'mcp')) {
+          throw new Error(`The service commands of ${repositoryLabel(item.repo)} changed while this waited, so nothing was agreed. Call xdev_squad_agree_commands again to show the user the new text.`);
+        }
+        return { repo: item.repo, agreed: true };
+      }, squadStillRuns);
+    }, []),
+    squadRunTool('squad_withdraw_commands', 'Withdraw the agreement to the service commands of this workspace on this computer, as “xDev AI: Withdraw Agreement to Service Commands” does: afterwards no service command from the workspace settings runs until the user agrees again. A running service keeps the stop command it was started with. Always asks the user first.', {}, async (_args, signal) => {
+      const agreement = squad.commandAgreement;
+      if (!agreement) throw new Error('The agreement to service commands is not available in this window.');
+      const asked = await agreement.withdrawal();
+      if (!asked.agreed.length) return { done: false, note: 'No service command is agreed to in this workspace on this computer.' };
+      return afterYes('squad_withdraw_commands', {}, asked.title, asked.detail, 'Withdraw', signal, async () => ({ withdrawn: await agreement.withdraw('mcp') }), squadStillRuns);
+    }, []),
     squadRunTool('squad_clean_worktrees', 'Remove leftover Squad worktrees from xdev_squad_worktrees: the ones on the branches named, or every merged one when none is named. Uncommitted files in a removed worktree are deleted. A merged branch is deleted with its worktree; a branch that is not merged is kept. Always asks the user first.', {
       branches: { type: 'array', maxItems: 100, items: { type: 'string', maxLength: 200 }, description: 'Branches from xdev_squad_worktrees. Without it, every leftover worktree whose branch is merged.' }
     }, async ({ branches }, signal) => {

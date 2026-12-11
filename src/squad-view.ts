@@ -9,7 +9,7 @@ import {
 } from './terminal-profiles';
 import { chat, providers } from './core';
 import { isRole, noteLimit, readTask, roles, SquadStore, type Role } from './squad';
-import { guardDelivery, type DeliveryGuard } from './run-check';
+import { guardDelivery, repoName, type DeliveryGuard } from './run-check';
 import { approvalSettings, checksStopped, disposableRun, limitActions, poolModes, runName, settledAt, SquadChat, webBy, type DeliveryPlan, type GateOrigin, type RunRecord, type RunTree, type SquadDelivery, type SquadOptions, type SquadStorage, type WorkerHost, type SkillSyncResult, type SquadMcpServers } from './squad-chat';
 import { readClaudeQuota } from './account-usage';
 import { highestUse, type UsageStatus } from './usage-status';
@@ -34,6 +34,8 @@ import { findCard, kanbanBoard, kanbanMove, kanbanPage, remainingSteps, type Kan
 import { memoryTextLimit } from './squad-memory';
 import { CodegraphPauses, codegraphFolder, exploreRepositories, labelRoots, resolveRepository, workspaceRepositories, type LabeledRoot } from './squad-codegraph';
 import { folderFingerprint, workspaceKnowledge } from './knowledge-command';
+import { serviceCommands } from './command-agreement-command';
+import { agreementFacts, cannotStopText, leaveRunningLabel } from './command-agreement';
 import { codexWindowsSandboxes, runWorker, sessionIdPattern } from './squad-codex';
 import { allowedFor, listFor, repositoryLists, verifyPlanFor } from './squad-verify';
 import { commandText, launch, readCommands, shellStuckNow, terminalArguments, workerSummary, type DroppedCommand, type WorkerSettings, workerEffort } from './squad-worker';
@@ -353,13 +355,15 @@ function folderCommands() {
 async function preflightFacts(repos: readonly string[]): Promise<PreflightFacts> {
   const sdlc = vscode.workspace.getConfiguration('xdevAi.sdlc');
   const otherLabels = workspaceRoots().slice(1).map(root => root.label);
+  // The services and the agreement to their commands from one read; an entry not agreed to here is a stop finding.
+  const services = await serviceCommands();
   return {
-    repos: Object.fromEntries(repos.map(repo => [repo, repoFacts({
+    repos: Object.fromEntries(repos.map(repo => [repo, { ...repoFacts({
       trusted: vscode.workspace.isTrusted, otherLabels, repo,
       verifyCommands: sdlc.get<unknown>('verifyCommands', []), repositoryVerifyCommands: sdlc.get<unknown>('repositoryVerifyCommands', {}),
       workerAllowedCommands: squadSetting<unknown>('workerAllowedCommands', []), repositoryAllowedCommands: squadSetting<unknown>('repositoryAllowedCommands', {}),
-      services: squadSetting<unknown>('services', {})
-    })]))
+      services: services.setting
+    }), ...agreementFacts(services.trusted ? services.agreement(repo) : undefined) }]))
   };
 }
 
@@ -640,7 +644,8 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       preflight: preflightFacts,
       shellStuck: probeShell,
       gitBashHolder: () => this.gitBash?.state() ?? 'none',
-      services: () => ({ trusted: vscode.workspace.isTrusted, setting: squadSetting<unknown>('services', {}) }),
+      // With the agreement to each entry from a workspace file, from one read (command-agreement-command.ts).
+      services: serviceCommands,
       check: (cwd, command, signal, extra) => {
         if (!vscode.workspace.isTrusted) return Promise.reject(new Error('Trust this workspace to run checks.'));
         const repo = relative(workspaceFolder() ?? cwd, cwd);
@@ -1924,10 +1929,14 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
           const branch = trees[0]?.branch;
           const remove = branch ? (trees.length > 1 ? 'Remove worktrees' : 'Remove worktree') : 'Remove run';
           const pushed = trees.filter(tree => tree.pushed).map(tree => tree.target);
-          if (await vscode.window.showWarningMessage(branch ? `Remove the ${trees.length > 1 ? `${trees.length} worktrees` : 'worktree'} and local branch ${branch}?` : 'Remove this run?', {
+          // A service that nothing may stop: Remove is refused, and leaving it running is a second, explicit choice.
+          const left = (await this.teamChat.servicesThatCannotStop(run.id)).map(repoName);
+          const answer = await vscode.window.showWarningMessage(branch ? `Remove the ${trees.length > 1 ? `${trees.length} worktrees` : 'worktree'} and local branch ${branch}?` : 'Remove this run?', {
             modal: true,
-            detail: branch ? `Unmerged local changes on this branch are deleted.${pushed.length ? ' Branches already pushed stay on the remote.' : ''}` : 'Its replies stay in the chat.'
-          }, remove) === remove) await this.teamChat.removeRun(run.id);
+            detail: `${branch ? `Unmerged local changes on this branch are deleted.${pushed.length ? ' Branches already pushed stay on the remote.' : ''}` : 'Its replies stay in the chat.'}${left.length ? `\n\n${cannotStopText(left)}` : ''}`
+          }, remove, ...(left.length ? [leaveRunningLabel] : []));
+          if (answer === remove) await this.teamChat.removeRun(run.id);
+          else if (answer === leaveRunningLabel && left.length) await this.teamChat.removeRun(run.id, { leaveServices: true });
           return;
         }
         case 'settings':
