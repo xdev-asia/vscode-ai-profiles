@@ -93,6 +93,11 @@ export interface ResumedSession {
   sessionId: string;
   root: string;
   look: string;
+  /**
+   * Set when the terminal closed while a step of the session waited in a terminal, which then compares for both: when
+   * it closed, in the order in which looks are taken, so that a look taken before is known not to cover the session.
+   */
+  closed?: number;
 }
 
 export type StepStatus = 'pending' | 'running' | 'terminal' | 'done' | 'blocked' | 'failed' | 'skipped';

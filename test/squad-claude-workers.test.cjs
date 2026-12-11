@@ -8,7 +8,7 @@ const { test } = require('node:test');
 const { Accounts } = require('../dist/accounts.js');
 const { gateChanges, SquadChat } = require('../dist/squad-chat.js');
 const { SquadStore } = require('../dist/squad.js');
-const { insertSteps } = require('../dist/squad-types.js');
+const { insertSteps, runName } = require('../dist/squad-types.js');
 const { Worktrees } = require('../dist/squad-worktree.js');
 
 // Keep line endings as the tests write them: git on a Windows machine may convert them on checkout.
@@ -988,8 +988,12 @@ test('a worker session resumed in a terminal may read the knowledge repository, 
   const otherTree = other.snapshot().runs[0].trees[0].path;
   assert.deepEqual((await other.resumeKnowledge(otherRun, 'implement-session', otherTree)).knowledge, { given: true, folder: odd.kb });
   assert.deepEqual(await other.resumeKnowledge(otherRun, 'implement-session', otherTree, true), { readDirs: [], closedDirs: [], knowledge: { given: false, reason: withheld } });
+  // None in use now: the folder the session's worker had, which its instructions name, still gets the rules, unless a
+  // .cmd install cannot be given its path.
   other.host.knowledge = async () => undefined;
-  assert.deepEqual(await other.resumeKnowledge(otherRun, 'implement-session', otherTree), { readDirs: [], closedDirs: [], knowledge: { given: false, reason: 'No knowledge repository is in use in this window.' } });
+  const none = { given: false, reason: 'No knowledge repository is in use in this window.' };
+  assert.deepEqual(await other.resumeKnowledge(otherRun, 'implement-session', otherTree), { readDirs: [], closedDirs: [odd.kb], knowledge: none });
+  assert.deepEqual(await other.resumeKnowledge(otherRun, 'implement-session', otherTree, true), { readDirs: [], closedDirs: [], knowledge: none });
 });
 
 test('a resumed worker session is compared when its terminal closes, also around a step of its own in a terminal, and a change is said once', async t => {
@@ -1076,6 +1080,173 @@ test('a resumed worker session is compared when its terminal closes, also around
   assert.equal(chat.snapshot().runs[0].steps[0].summary, 'Which table?');
   await alone.ended();
   assert.equal(said(resumedChanged('Implement', kb)), 1);
+});
+
+const blockedAnswers = request => request.mode === 'plan'
+  ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do it' }] })
+  : report({ status: 'blocked', summary: 'Which table?', question: 'Which table?', files_changed: [], tests: '', memory: [] }, { session_id: 'impl-session' });
+
+/** A run whose Implement step, blocked on a question, waits in a terminal with the knowledge repository; its session is 'impl-session'. */
+async function inTerminal(t, look) {
+  const made = await knowledgeSetup(t, blockedAnswers, look);
+  const chat = made.open();
+  await chat.send('Do it');
+  await settle(chat);
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  const runId = chat.snapshot().runs[0].id;
+  await (await chat.runStep(runId)).finished;
+  await chat.startTerminalStep(runId);
+  const said = text => chat.snapshot().entries.filter(entry => entry.text === text).length;
+  return { chat, kb: made.kb, runId, cwd: chat.snapshot().runs[0].trees[0].path, said };
+}
+
+test('Finish run compares a step in a terminal just before it writes, by what the step keeps, also when a step was put before it or a session of it closed meanwhile', async t => {
+  let seen = 'first';
+  const { chat, kb, runId, cwd, said } = await inTerminal(t, () => seen);
+  const resumed = await chat.resumeKnowledge(runId, 'impl-session', cwd);
+  const worktrees = chat.host.worktrees;
+  const commit = worktrees.commit;
+  worktrees.commit = async function (tree, message) {
+    // While Finish run commits: review feedback puts a step before the one in the terminal, and the session changes the
+    // folder and closes, which leaves it to that step.
+    await chat.updateRun(runId, saved => {
+      insertSteps(saved, 0, [{ ...saved.steps[0], brief: 'Feedback', status: 'pending', summary: undefined, question: undefined, knowledge: undefined }]);
+    });
+    seen = 'second';
+    await resumed.ended();
+    assert.equal(said(resumedChanged('Implement', kb)), 0, 'the session leaves it to its step');
+    return commit.call(this, tree, message);
+  };
+  await chat.finish(runId);
+  const [run] = chat.snapshot().runs;
+  assert.deepEqual(run.steps.map(step => [step.brief, step.status, step.knowledge]), [['Feedback', 'skipped', undefined], ['Do it', 'skipped', undefined]]);
+  assert.equal(run.steps[1].summary, `Which table?\n${changedNotice(kb)}`, 'the step that moved is compared, with what the session changed');
+  assert.equal(said(`Skipped Implement.\n${changedNotice(kb)}`), 1);
+  assert.equal(said(resumedChanged('Implement', kb)), 0, 'said once, by the step');
+  assert.deepEqual(chat.resumed, []);
+});
+
+test('Remove run compares a step in a terminal, also for a session of it that closed while it waited, and the chat says it', async t => {
+  let seen = 'first';
+  let { chat, kb, runId, cwd, said } = await inTerminal(t, () => seen);
+  const closing = await chat.resumeKnowledge(runId, 'impl-session', cwd);
+  const open = await chat.resumeKnowledge(runId, 'impl-session', cwd);
+  seen = 'second';
+  await closing.ended();
+  assert.equal(said(resumedChanged('Implement', kb)), 0, 'left to the step');
+  let name = runName(chat.run(runId));
+  await chat.removeRun(runId);
+  assert.equal(chat.run(runId), undefined);
+  assert.equal(said(`The knowledge repository changed while Implement was in a terminal of the run “${name}”, which was removed. Workers must not change it: check ${basename(kb)} with git status.`), 1);
+  // The session still open compares from the look taken at the removal: nothing changed since, so nothing more is said.
+  await open.ended();
+  assert.equal(said(resumedChanged('Implement', kb)), 0);
+  assert.deepEqual(chat.resumed, []);
+
+  // Git cannot describe the folder at the removal.
+  seen = 'first';
+  ({ chat, kb, runId, said } = await inTerminal(t, () => seen));
+  name = runName(chat.run(runId));
+  seen = undefined;
+  await chat.removeRun(runId);
+  assert.equal(said(`The knowledge repository could not be checked when the run “${name}” was removed while Implement was in a terminal: it may have been changed or removed. Check ${basename(kb)} with git status.`), 1);
+});
+
+test('review feedback is refused when a step of the run started while the accounts were read, and that step keeps its place', async t => {
+  const answers = request => request.mode === 'plan'
+    ? report({ reply: 'Go', tasks: [{ role: 'Implement', brief: 'Do it' }, { role: 'Review', brief: 'Review it' }] })
+    : report({ status: 'done', summary: `${request.role} ok`, files_changed: [], tests: '', memory: [] }, { session_id: `${request.role.toLowerCase()}-session` });
+  const { open } = await setup(t, answers);
+  const chat = open();
+  await chat.send('Do it');
+  await settle(chat);
+  await (await chat.approve(chat.snapshot().plan.id)).finished;
+  const runId = chat.snapshot().runs[0].id;
+  await (await chat.runStep(runId)).finished;
+  // The accounts answer the request for changes only when the test lets them; Review starts meanwhile.
+  const profiles = chat.host.profiles;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let first = true;
+  chat.host.profiles = async () => {
+    if (first) {
+      first = false;
+      await gate;
+    }
+    return profiles();
+  };
+  const asking = chat.requestChanges(runId, 'Use tabs');
+  const started = await chat.runStep(runId);
+  release();
+  await assert.rejects(asking, /Wait for the current run or stop it first/);
+  await started.finished;
+  const [run] = chat.snapshot().runs;
+  assert.deepEqual(run.steps.map(step => [step.role, step.status, step.summary]), [['Implement', 'done', 'Implement ok'], ['Review', 'done', 'Review ok']]);
+  assert.deepEqual(run.sessions.map(part => [part.sessionId, part.step]), [['implement-session', 0], ['review-session', 1]]);
+});
+
+test('a session that closes while its step is being compared is covered by a look the step takes after it, and said once', async t => {
+  // Between the step's look and its write, the session changes the folder and closes: the step looks again.
+  let seen = 'first';
+  let { chat, kb, runId, cwd, said } = await inTerminal(t, () => seen);
+  let session = await chat.resumeKnowledge(runId, 'impl-session', cwd);
+  const fingerprint = chat.host.fingerprint;
+  let once = true;
+  chat.host.fingerprint = async folder => {
+    const look = await fingerprint(folder);
+    if (once) {
+      once = false;
+      seen = 'second';
+      await session.ended();
+    }
+    return look;
+  };
+  await chat.completeStep(runId, 'Answered by hand');
+  assert.equal(chat.snapshot().runs[0].steps[0].summary, `Answered by hand\n${changedNotice(kb)}`, 'the step looked again');
+  assert.equal(said(resumedChanged('Implement', kb)), 0);
+  assert.deepEqual(chat.resumed, []);
+
+  // While the write that ends the step is saved, the folder changes again and the session closes: it waits for the
+  // write, and compares from the step's look, so it says the later change and not the one the step said.
+  seen = 'first';
+  ({ chat, kb, runId, cwd, said } = await inTerminal(t, () => seen));
+  session = await chat.resumeKnowledge(runId, 'impl-session', cwd);
+  seen = 'second';
+  const storage = chat.storage;
+  const update = storage.update;
+  let closing;
+  storage.update = async (key, value) => {
+    if (!closing && value.runs?.[0]?.steps[0]?.status === 'skipped') {
+      seen = 'third';
+      closing = session.ended();
+    }
+    return update.call(storage, key, value);
+  };
+  await chat.skipStep(runId);
+  await closing;
+  assert.equal(chat.snapshot().runs[0].steps[0].summary, `Which table?\n${changedNotice(kb)}`);
+  assert.equal(said(resumedChanged('Implement', kb)), 1, 'only what changed after the step was compared');
+  assert.deepEqual(chat.resumed, []);
+});
+
+test('a resumed session gets the rules for each folder its workers were given that still exists, besides the one in use', async t => {
+  let seen = 'first';
+  const { chat, kb, runId, cwd } = await inTerminal(t, () => seen);
+  const other = await mkdtemp(join(tmpdir(), 'xdev-knowledge-other-'));
+  t.after(() => rm(other, { recursive: true, force: true }));
+  // Another repository is chosen now: it is given, and the one the session's worker had is closed by the rules.
+  chat.host.knowledge = async () => ({ root: other, context: `Team knowledge (read-only): ${other}` });
+  let resumed = await chat.resumeKnowledge(runId, 'impl-session', cwd);
+  assert.deepEqual([resumed.readDirs, resumed.closedDirs], [[other], [kb]]);
+  // Git cannot describe the one in use, which the session's worker never had: only the earlier one is closed.
+  seen = undefined;
+  resumed = await chat.resumeKnowledge(runId, 'impl-session', cwd);
+  assert.deepEqual([resumed.readDirs, resumed.closedDirs], [[], [kb]]);
+  // A folder that is gone gets no rule.
+  await rm(kb, { recursive: true, force: true });
+  chat.host.knowledge = async () => undefined;
+  resumed = await chat.resumeKnowledge(runId, 'impl-session', cwd);
+  assert.deepEqual([resumed.readDirs, resumed.closedDirs], [[], []]);
 });
 
 test('a step continued in a terminal does not get a knowledge repository no rule can close, and the person reads why once', async t => {
