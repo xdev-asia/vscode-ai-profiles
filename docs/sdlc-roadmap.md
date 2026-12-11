@@ -51,7 +51,7 @@ Each machine holds the working copy; the operations server (`server/`) keeps the
 - T2: earlier versions of notes and artifacts are kept; a change on both sides is kept as a copy.
 - T3: team settings and policies set on the server and received by every machine, which may tighten and not loosen them.
 - T4: specs and the roadmap shown on the site, read from the repository.
-- T5: sign-in with the company's identity provider, and a record of reads. First in this phase.
+- T5: sign-in with the company's identity provider, and a record of reads. First in this phase. The spec plan was approved on 2026-12-11; the spec (`docs/specs/2026-12-11-oidc-sign-in-design.md`) waits for the reviewer.
 - T6: backup and restore.
 - T7: a knowledge repository that Lead and workers read and the operations web lists. Approved and built on 2026-12-09 (`docs/specs/2026-12-09-knowledge-repository-design.md`); a step continued in a terminal and the line in the Squad view were approved and built on 2026-12-11.
 
