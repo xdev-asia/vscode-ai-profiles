@@ -256,7 +256,8 @@ function listsFromWorkspace(now: Reading): boolean {
  */
 async function everything(now: Reading, { kinds = commandKinds, waiting = false }: { kinds?: readonly CommandKind[]; waiting?: boolean } = {}): Promise<Found[]> {
   const services = kinds.includes('services') && holds(now.setting);
-  const lists = (waiting ? listsFromWorkspace(now) : listNames.some(name => holds(now.lists[name])));
+  // No list runs in an untrusted workspace, so none has a state there.
+  const lists = now.trusted && (waiting ? listsFromWorkspace(now) : listNames.some(name => holds(now.lists[name])));
   const setup = lists && kinds.includes('setup');
   const checks = lists && kinds.includes('checks');
   if (!services && !setup && !checks) return [];
@@ -528,6 +529,11 @@ export function registerCommandAgreement(
     vscode.commands.registerCommand('xdevAi.squad.withdrawCommands', guarded(withdraw)),
     vscode.workspace.onDidChangeConfiguration(event => {
       if (!watched.some(key => event.affectsConfiguration(key))) return;
+      after();
+      void warn();
+    }),
+    // A folder added to the workspace can bring repositories whose commands the workspace file already names.
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
       after();
       void warn();
     }),
