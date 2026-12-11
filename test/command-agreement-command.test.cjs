@@ -340,6 +340,20 @@ test('one read is of one moment: an entry removed from the workspace file while 
   await window.settled();
 });
 
+test('the fingerprint of an entry\'s variables holds no value, and changes with a value, not with a command', { timeout: 30_000 }, async t => {
+  const base = workspace(t);
+  const window = open(t, base, { workspace: { [setting]: { api } } });
+  await window.settled();
+  const first = (await window.serviceCommands()).variables('api');
+  assert.match(first, /^[A-Za-z0-9+/]{43}=$/);
+  window.set('workspace', { api: { ...api, stop: 'docker compose down' } });
+  assert.equal((await window.serviceCommands()).variables('api'), first);
+  window.set('workspace', { api: { ...api, env: { DATABASE_URL: 'postgres://u:other-secret@db/app' } } });
+  assert.notEqual((await window.serviceCommands()).variables('api'), first);
+  assert.equal((await window.serviceCommands()).variables('web'), undefined, 'no entry, no fingerprint');
+  await window.settled();
+});
+
 test('an untrusted workspace says nothing and cannot be reviewed', { timeout: 30_000 }, async t => {
   const base = workspace(t);
   const window = open(t, base, { workspace: { [setting]: { api } } });

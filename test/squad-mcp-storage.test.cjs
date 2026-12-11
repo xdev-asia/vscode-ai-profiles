@@ -226,7 +226,10 @@ async function withService() {
   const made = await setup({
     services: async () => ({ trusted: true, setting, agreement: () => ({ state: now.state }) }),
     check: async (cwd, command) => { calls.push(command); return { code: 0, output: '', ms: 1 }; },
-    checkDisk: async () => { if (now.next) now.state = now.next; }
+    checkDisk: async () => {
+      if (now.next) now.state = now.next;
+      await now.between?.();
+    }
   });
   made.chat.host.worktrees.mergeBranch = async () => ({ merged: true, conflicts: [] });
   return { ...made, now, calls };
@@ -291,6 +294,32 @@ test('combining makes room with another run when the oldest has a service that c
   assert.match(texts(chat).at(-1), /“Request blocked”, cannot be removed: .* Nothing was combined\.$/);
   assert.deepEqual(chat.snapshot().runs.map(item => item.id), full.map(item => item.id));
   assert.deepEqual([removed, calls], [[], []]);
+});
+
+test('runs that another window added after the check of room are not cut from the list unless nothing of them is left to stop or remove', async () => {
+  for (const action of ['approve', 'combine']) {
+    const { chat, removed, calls, now } = await withService();
+    const others = Array.from({ length: 4 }, (_, index) => run(`k${index}`));
+    // Nine runs: the check of room finds no run to remove.
+    const runs = [committed('a'), committed('b'), ...others, run('unmerged'), run('spare', { pushed: 5_000 }), withOpenService(run('blocked', { pushed: 5_000 }))];
+    await chat.storage.update('squadChat.v1', { entries: [], runs });
+    // Between the check and the write, as another window approving two plans does.
+    now.between = () => chat.write(state => { state.runs.unshift(run('o1'), run('o2')); });
+    if (action === 'approve') await (await chat.approve((await plan(chat)).id)).finished;
+    else await (await chat.combine(['a', 'b'])).finished;
+    const ids = chat.snapshot().runs.map(item => item.id);
+    // Twelve after the write: the eleventh, merged or pushed with nothing running, is cut; the twelfth runs a service.
+    assert.equal(ids.length, 11, `${action}: ${ids.join()}`);
+    assert.deepEqual(ids.slice(1), ['o1', 'o2', 'a', 'b', 'k0', 'k1', 'k2', 'k3', 'unmerged', 'blocked'], action);
+    assert.deepEqual([removed, calls], [[], []], `${action}: cutting a run stops and removes nothing`);
+  }
+  // The next approval makes room down to the limit, with the runs that may go.
+  const { chat, now } = await withService();
+  now.state = 'agreed';
+  await chat.storage.update('squadChat.v1', { entries: [], runs: [...Array.from({ length: 9 }, (_, index) => run(`k${index}`)), run('spare', { pushed: 5_000 }), withOpenService(run('blocked', { pushed: 5_000 }))] });
+  await (await chat.approve((await plan(chat)).id)).finished;
+  assert.equal(chat.snapshot().runs.length, 10);
+  assert.ok(!chat.snapshot().runs.some(item => ['spare', 'blocked'].includes(item.id)));
 });
 
 test('runs merged or pushed long ago are pruned, and a full disk blocks new runs', async () => {

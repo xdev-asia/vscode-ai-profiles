@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { basename, join, relative } from 'node:path';
 import {
-  agreementText, readServiceProblem, repositoryLabel, partsText, samePath, serviceAgreement, servicesSetting, serviceTerms, storedSetting,
+  agreementText, readServiceProblem, repositoryLabel, partsText, samePath, serviceAgreement, servicesSetting, serviceTerms, storedSetting, variablesFingerprint,
   type WrittenFolder, type AgreedService, type AgreementState, type InspectedSetting, type PendingAgreement, type ServiceAgreement, type SquadCommandAgreement
 } from './command-agreement';
 import { labelRoots, resolveRepository, workspaceRepositories, type LabeledRoot } from './squad-codegraph';
@@ -119,9 +119,17 @@ async function reading(): Promise<Reading> {
  * state of each repository's entry, from one read. A window where the agreement was never registered keeps nothing, so
  * an entry from a workspace file is `needed` there.
  */
-export async function serviceCommands(): Promise<{ trusted: boolean; setting: unknown; agreement(repo: string): AgreementState | undefined }> {
+export async function serviceCommands(): Promise<{
+  trusted: boolean; setting: unknown; agreement(repo: string): AgreementState | undefined; variables(repo: string): string | undefined;
+}> {
   const now = await reading();
-  return { trusted: now.trusted, setting: now.setting, agreement: repo => now.of(repo)?.state };
+  return {
+    trusted: now.trusted, setting: now.setting, agreement: repo => now.of(repo)?.state,
+    variables: repo => {
+      const found = now.of(repo);
+      return found && variablesFingerprint(found.terms.env);
+    }
+  };
 }
 
 /** The repositories of the workspace that have an entry in `setting`, found as the Squad view finds them. */

@@ -210,7 +210,7 @@ ${item.entry}`, item);
     runs: storage.runs.map(run => ({
       runId: run.id, task: clip(run.title, 200), bytes: run.bytes,
       // Merged or pushed: xdev_squad_clean_storage may remove its worktrees. Other runs go with xdev_squad_remove_run.
-      canClean: run.disposable, ...(run.disposable ? { settledDaysAgo: daysSince(run.settled) } : {})
+      canClean: run.disposable, ...(run.disposable ? { settledDaysAgo: daysSince(run.settled) } : {}), ...(run.reason ? { reason: run.reason } : {})
     })),
     unusedWorktreeFolders: storage.folders,
     transcripts: { removedRunsFolders: storage.transcripts.folders, removedRunsBytes: storage.transcripts.bytes, currentRunsBytes: storage.transcripts.keptBytes },

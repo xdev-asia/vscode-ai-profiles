@@ -16,7 +16,7 @@ import { workflowStage } from './workflow';
 import { noRoomText } from './command-agreement';
 import type { SquadChat } from './squad-chat';
 import {
-  addGate, approvers, chatPromptLimit, claudeAgent, claudeAlias, disposableRun, inVsCode, responseLimit, runLimit, runName, runTitle, shorten, usableAccounts, venvNotes, workerCli,
+  addGate, approvers, chatPromptLimit, claudeAgent, claudeAlias, disposableRun, inVsCode, keptRuns, responseLimit, runLimit, runName, runTitle, shorten, usableAccounts, venvNotes, workerCli,
   workerRoles, type ActiveRun, type Agent, type GateOrigin, type Job, type LeadSession, type Plan, type RunRecord, type RunTree, type SquadOptions, type StartedRun,
   type Thread, type WorkerRole
 } from './squad-types';
@@ -431,7 +431,7 @@ export async function approve(chat: SquadChat, id: unknown, signal?: AbortSignal
     const names = new Map<string, Promise<string | undefined>>();
     for (const record of records) addGate(record, 'plan', await chat.gateBy(origin, record.trees?.[0]?.repo ?? folder, names));
     await chat.write(state => {
-      state.runs = [...records, ...(state.runs ?? [])].slice(0, runLimit);
+      state.runs = keptRuns([...records, ...(state.runs ?? [])]);
       linkRuns(state, records.map(record => record.id));
       if (records.length > 1) {
         const branches = records.flatMap(record => (record.trees ?? []).slice(0, 1).map(tree => tree.branch));

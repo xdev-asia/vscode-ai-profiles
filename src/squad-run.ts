@@ -362,6 +362,9 @@ export async function startService(chat: SquadChat, id: string, tree: Pick<RunTr
   const { service } = read;
   /** The stop this start gets: kept on the record, so that a later setting cannot change it. */
   const stop = service.stop ?? '';
+  // With the fingerprint of the variables it gets, from the same read: its kept stop gets only those (stopServices).
+  const variables = config.variables?.(repo);
+  const kept = { stop, ...(variables ? { variables } : {}) };
   /** What a command printed, without the values of the service's variables. */
   const shown = (result: { code: number | null; output: string; ms: number }) => ({ ...result, output: maskValues(result.output, service.env) });
   const status = run?.status;
@@ -375,7 +378,7 @@ export async function startService(chat: SquadChat, id: string, tree: Pick<RunTr
       const message = `The service of ${where} did not start: ${commandEnd(service.start, result)} Fix "start" in xdevAi.squad.services, or the project, and run the step again.`;
       if (result.code === null) {
         // Ended by its time limit: it may have left something running, so it gets its stop, as when Stop ends it.
-        await chat.saveService(id, { repo, started: Date.now(), stop }, run);
+        await chat.saveService(id, { repo, started: Date.now(), ...kept }, run);
         recorded = true;
         await chat.stopServices(id, run, repo, config);
       }
@@ -383,7 +386,7 @@ export async function startService(chat: SquadChat, id: string, tree: Pick<RunTr
       throw new ServiceFailure(message, service.start, result);
     }
     const started = Date.now();
-    await chat.saveService(id, { repo, started, stop }, run);
+    await chat.saveService(id, { repo, started, ...kept }, run);
     recorded = true;
     if (service.ready) {
       if (run) run.status = `Waiting for the service of ${where}…`;
@@ -404,11 +407,11 @@ export async function startService(chat: SquadChat, id: string, tree: Pick<RunTr
         throw new ServiceFailure(message, ready, shown(waited.last));
       }
     }
-    await chat.saveService(id, { repo, started, ready: true, stop }, run, `Started the service of ${where}.`);
+    await chat.saveService(id, { repo, started, ready: true, ...kept }, run, `Started the service of ${where}.`);
   } catch (error) {
     if (error instanceof ServiceFailure) throw error;
     // Stop or an error after the start command was launched: the service may be running, so its stop runs once before the error goes on.
-    if (!recorded) await chat.saveService(id, { repo, started: Date.now(), stop }, run).catch(() => undefined);
+    if (!recorded) await chat.saveService(id, { repo, started: Date.now(), ...kept }, run).catch(() => undefined);
     await chat.stopServices(id, run, repo, config).catch(() => undefined);
     throw error;
   }
@@ -482,11 +485,15 @@ export async function stopServices(chat: SquadChat, id: string, run?: ActiveRun,
       done.push({ repo: item.repo, problem: true, text: `The service of ${where} was left running: ${!stop ? 'xdevAi.squad.services has no stop command for it' : 'its worktree is gone'}.` });
       continue;
     }
-    // The variables only while the entry is as agreed: their values are not kept on the run. Any value is masked.
-    const env = agreed ? read.service?.env : undefined;
+    // The variables only while the entry is as agreed: their values are not kept on the run. A kept stop gets them
+    // only while they are the ones the service was started with: an earlier entry's stop with a later entry's values is
+    // a pair nobody agreed to. Any value is masked.
+    const sameVariables = item.stop === undefined || !config?.variables || (item.variables !== undefined && item.variables === config.variables(item.repo));
+    const env = agreed && sameVariables ? read.service?.env : undefined;
     const masked = read.service?.env;
     const without = !read.service ? ' It ran without the service\'s variables: xdevAi.squad.services has no entry for it that can be used now.'
-      : !agreed ? ' It ran without the service\'s variables: its commands changed since they were agreed to on this computer.' : '';
+      : !agreed ? ' It ran without the service\'s variables: its commands changed since they were agreed to on this computer.'
+        : !sameVariables ? ' It ran without the service\'s variables: they changed since the service was started.' : '';
     try {
       const result = await host.check(tree.path, stop, new AbortController().signal, env);
       done.push({ repo: item.repo, problem: result.code !== 0, text: `${result.code === 0 ? `Stopped the service of ${where}.` : `Could not stop the service of ${where}: ${commandEnd(stop, { ...result, output: maskValues(result.output, masked) })}`}${without}` });
