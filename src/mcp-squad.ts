@@ -396,10 +396,18 @@ export function squadReadTools(ctx: SquadContext): McpTool[] {
       };
     }),
     squadReadTool('squad_mcp_servers', 'List the MCP servers Squad workers are given (xdevAi.squad.mcpServers): the tools and roles each is granted to, where it is defined, and any problem that keeps it from workers, and the servers in the project’s .mcp.json that are not given. Values of arguments, addresses, env, and headers are never returned, only the command name, the host, and the env and header names. There is no tool to add a server, because a server is a program that runs on this machine: the user adds it in VS Code (Squad view, Project tab, MCP). Remove one with xdev_squad_mcp_server_remove.', {}, () => needs(delivery().mcpServers)()),
-    squadReadTool('squad_service_commands', 'See, for each repository with an entry in xdevAi.squad.services, whether xDev AI may run its commands on this computer: own (only the user\'s own settings name it), agreed, needed (from the workspace settings or a workspace file, never agreed to here) or changed (agreed to another text; changed names the parts). A refused entry is left out. No command text and no value of a variable is returned. Ask the user to agree with xdev_squad_agree_commands.', {}, async () => {
+    squadReadTool('squad_workspace_commands', 'See, for each repository, whether xDev AI may run on this computer the commands it runs by itself: "services" (its entry in xdevAi.squad.services), "setup" (its worktree set-up commands) and "checks" (its check commands, from its list in xdevAi.sdlc.repositoryVerifyCommands, else xdevAi.sdlc.verifyCommands, else the allowed commands that look like checks). Each has "from", the setting it is written in, and a state: own (only the user\'s own settings decide it), agreed, needed (from the workspace settings or a workspace file, never agreed to here) or changed (agreed to another text; changed names the parts). A refused service entry, and a repository without commands of a kind, are left out. No command text and no value of a variable is returned. Ask the user to agree with xdev_squad_agree_commands.', {}, async () => {
+      const agreement = squad.commandAgreement;
+      if (!agreement) return { commands: [], note: 'The agreement to workspace commands is not available in this window.' };
+      return { commands: await agreement.list() };
+    }),
+    squadReadTool('squad_service_commands', 'The service commands of xdev_squad_workspace_commands alone, as before it listed the worktree set-up and check commands too: for each repository with an entry in xdevAi.squad.services, whether xDev AI may run its commands on this computer (own, agreed, needed or changed). Kept for clients that call it; use xdev_squad_workspace_commands.', {}, async () => {
       const agreement = squad.commandAgreement;
       if (!agreement) return { services: [], note: 'The agreement to service commands is not available in this window.' };
-      return { services: await agreement.list() };
+      return {
+        services: (await agreement.list()).filter(item => item.commands === 'services')
+          .map(item => ({ repo: item.repo, key: item.key ?? item.repo, state: item.state, ...(item.changed ? { changed: item.changed } : {}) }))
+      };
     }),
     squadReadTool('notion_status', 'See whether Notion is connected for shared documents in this window, the documents page, and the automatic publishing settings. Connecting needs the user at VS Code, who types the integration secret there.', {},
       async () => squad.notion ? squad.notion.status() : { connected: false, note: 'Notion is not available in this window.' }),

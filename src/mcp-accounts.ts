@@ -5,7 +5,7 @@ import { clip, declined, maxWaitSeconds, sharedTextNote, tool, type McpContext }
 import type { McpTool } from './mcp-transport';
 import { chatPromptLimit, poolModes, workerProviders, type PoolMode } from './squad-chat';
 import { commandBlock } from './squad-services';
-import { folderLines, servicesSetting, servicesShownWhole, settingAgreementSentence } from './command-agreement';
+import { folderLines, listShownWhole, servicesShownWhole, settingAgreementSentence, settingKind } from './command-agreement';
 import { maxNoteLength, maxTags, terminalProfileId, terminalProviderIds, type TerminalProfile, type TerminalProvider } from './terminal-profiles';
 import { highestUse } from './usage-status';
 
@@ -145,11 +145,13 @@ export function accountManageTools(ctx: McpContext): McpTool[] {
       // A setting that holds commands shows them first, one to a line, so that they cannot sit beyond the cut of the JSON.
       const commands = commandBlock(String(key), value ?? undefined);
       if (commands.tooMany) throw new Error('Too many commands to show for a confirmation. Change the setting in VS Code.');
-      // For the services, a yes to commands shown whole, with the folder each runs in, is also this computer's agreement
-      // to them, and the block says so before the JSON. A line that was cut, or folders that do not fit, agree to nothing
-      // (command-agreement.ts).
-      const whole = String(key) === servicesSetting && commands.text && servicesShownWhole(value) ? squad.commandAgreement : undefined;
-      const folders = whole ? await whole.folders(value) : [];
+      // For the services, the worktree set-up and the verify commands, a yes to commands shown whole, with the folder
+      // each runs in, is also this computer's agreement to them, and the block says so before the JSON. A line that was
+      // cut, or folders that do not fit, agree to nothing (command-agreement.ts).
+      const kind = settingKind(String(key));
+      const shownWhole = kind === 'services' ? servicesShownWhole(value) : kind ? listShownWhole(value) : false;
+      const whole = commands.text && shownWhole ? squad.commandAgreement : undefined;
+      const folders = whole ? await whole.folders(String(key), value) : [];
       const withFolders = folders.length ? commandBlock(String(key), value, folderLines(folders)) : undefined;
       const agreement = withFolders && !withFolders.tooMany ? whole : undefined;
       const block = agreement && withFolders ? withFolders.text.replace(/\n\n$/, ` ${settingAgreementSentence}\n\n`) : commands.text;
@@ -161,7 +163,7 @@ export function accountManageTools(ctx: McpContext): McpTool[] {
           // Checked again: the user may have changed things while this waited.
           await needs(host?.setting)(String(key), value).apply();
           // Only the entries now in effect as they were shown are agreed to.
-          const agreed = agreement ? await agreement.agreeWritten(value, folders, 'mcp') : [];
+          const agreed = agreement ? await agreement.agreeWritten(String(key), value, folders, 'mcp') : [];
           return agreed.length ? { agreedTo: agreed } : undefined;
         }, requireManage);
     }),

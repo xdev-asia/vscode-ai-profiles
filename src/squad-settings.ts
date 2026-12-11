@@ -16,8 +16,9 @@ import { validBranch } from './squad-worktree';
 import { execCli } from './sdlc-check';
 import type { IssueClis, IssueRef } from './sdlc-issues';
 import { GlabMissing, readOpen } from './deploy-link';
-import { serviceCommands } from './command-agreement-command';
+import { commandStates } from './command-agreement-command';
 import { agreementFacts } from './command-agreement';
+import { setupLists } from './command-agreement-lists';
 
 export function squadSetting<T>(key: string, fallback: T): T {
   return vscode.workspace.getConfiguration('xdevAi.squad').get<T>(key) ?? fallback;
@@ -110,22 +111,7 @@ export function droppedCommands(repo?: string): DroppedCommand[] {
  * the list keyed by the repository's path ('.' for the workspace folder) or folder name. Undefined repo: every list, by key.
  */
 export function setupEntries(): Record<string, unknown[]> {
-  const configured = squadSetting<unknown>('worktreeSetupCommands', []);
-  if (Array.isArray(configured)) return { '*': configured };
-  if (!configured || typeof configured !== 'object') return {};
-  return Object.fromEntries(Object.entries(configured as Record<string, unknown>).flatMap(([repo, commands]) =>
-    Array.isArray(commands) && repo.trim() ? [[repo.trim().replace(/\/+$/, '') || '.', commands]] : []));
-}
-
-function ownSetupEntries(repo: string): unknown[] {
-  const lists = setupEntries();
-  return lists['*'] ?? lists[repo] ?? lists[repo.split('/').at(-1)!] ?? [];
-}
-
-/** Commands that prepare a new worktree of a repository before its first worker. Nothing in an untrusted workspace. */
-export function setupCommandsFor(repo: string): string[] {
-  if (!vscode.workspace.isTrusted) return [];
-  return readCommands(ownSetupEntries(repo)).commands.filter(command => command !== '*').slice(0, 12);
+  return setupLists(squadSetting<unknown>('worktreeSetupCommands', []));
 }
 
 /** The setup entries that are not run, with the reason. */
@@ -304,15 +290,16 @@ export function folderCommands() {
 export async function preflightFacts(repos: readonly string[]): Promise<PreflightFacts> {
   const sdlc = vscode.workspace.getConfiguration('xdevAi.sdlc');
   const otherLabels = workspaceRoots().slice(1).map(root => root.label);
-  // The services and the agreement to their commands from one read; an entry not agreed to here is a stop finding.
-  const services = await serviceCommands();
+  // The services, the set-up and check commands and the agreement to each from one read; one not agreed to here is a finding.
+  const now = await commandStates();
+  const state = (kind: 'services' | 'setup' | 'checks', repo: string) => now.trusted ? now.state(kind, repo) : undefined;
   return {
     repos: Object.fromEntries(repos.map(repo => [repo, { ...repoFacts({
       trusted: vscode.workspace.isTrusted, otherLabels, repo,
       verifyCommands: sdlc.get<unknown>('verifyCommands', []), repositoryVerifyCommands: sdlc.get<unknown>('repositoryVerifyCommands', {}),
       workerAllowedCommands: squadSetting<unknown>('workerAllowedCommands', []), repositoryAllowedCommands: squadSetting<unknown>('repositoryAllowedCommands', {}),
-      services: services.setting
-    }), ...agreementFacts(services.trusted ? services.agreement(repo) : undefined) }]))
+      services: now.services
+    }), ...agreementFacts(state('services', repo)), ...agreementFacts(state('setup', repo), 'setup'), ...agreementFacts(state('checks', repo), 'checks') }]))
   };
 }
 

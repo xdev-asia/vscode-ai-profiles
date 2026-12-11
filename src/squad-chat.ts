@@ -41,9 +41,9 @@ import {
   submitPlan, untilStopped, watchSetup, forgetSetup
 } from './squad-plan';
 import {
-  activeRun, afterStep, briefFrom, closeRun, commitMessage, completeStep, currentStep, executeStep, finish, gateStep, noteProblem, requireNotChecking, requireNotInTerminal,
-  resumeKnowledge, runStep, saveService, serviceFor, serviceForChecks, setupTree, skipStep, startService, startTerminalStep, stepActivity, stepContext, stopServices,
-  successor, transcript, treeFor, updateRun, verifyRun, workerCommands
+  activeRun, afterStep, briefFrom, checksFor, closeRun, commitMessage, completeStep, currentStep, executeStep, finish, gateStep, noteProblem, requireNotChecking,
+  requireNotInTerminal, resumeKnowledge, runStep, saveService, serviceFor, serviceForChecks, setupTree, skipStep, startService, startTerminalStep, stepActivity,
+  stepContext, stopServices, successor, transcript, treeFor, updateRun, verifyRun, workerCommands
 } from './squad-run';
 import {
   changes, combinable, combine, discardFile, gateBy, recordDeploy, recordDeployProgress, recordHealth, recordMerge, recordOverride, recordPush, recordResolved, repoFolder,
@@ -912,6 +912,7 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
   /** @internal */ serviceFor(id: string, repo: string, config?: ServicesConfig): Promise<ServiceRead & { trusted: boolean; key?: string; agreement?: AgreementState }> { return serviceFor(this, id, repo, config); }
   /** @internal */ startService(id: string, tree: Pick<RunTree, 'target' | 'path'>, run?: ActiveRun, signal?: AbortSignal): Promise<Record<string, string>> { return startService(this, id, tree, run, signal); }
   /** @internal */ serviceForChecks(id: string, repo: string, cwd: string, signal: AbortSignal): Promise<{ env: Record<string, string>; failed?: VerifyCheck; release(): Promise<void> }> { return serviceForChecks(this, id, repo, cwd, signal); }
+  /** @internal */ checksFor(repo: string, planned: readonly string[], id?: string): Promise<{ commands: readonly string[]; failed?: VerifyCheck }> { return checksFor(this, repo, planned, id); }
   /** @internal */ stopServices(id: string, run?: ActiveRun, only?: string, given?: ServicesConfig): Promise<void> { return stopServices(this, id, run, only, given); }
   /** @internal */ updateRun(id: string, change: (record: RunRecord, state: Thread) => void, run?: ActiveRun): Promise<void> { return updateRun(this, id, change, run); }
   runStep(id: unknown, briefInput?: unknown, signal?: AbortSignal, answerInput?: unknown): Promise<StartedRun> { return runStep(this, id, briefInput, signal, answerInput); }

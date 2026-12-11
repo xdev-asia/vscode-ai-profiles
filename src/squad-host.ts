@@ -12,7 +12,7 @@ import type { AuditLog } from './audit';
 import type { GitBashHolder } from './git-bash-holder';
 import { codegraphFolder, exploreRepositories, type CodegraphPauses } from './squad-codegraph';
 import { folderFingerprint, workspaceKnowledge } from './knowledge-command';
-import { serviceCommands } from './command-agreement-command';
+import { commandList, serviceCommands } from './command-agreement-command';
 import { runWorker } from './squad-codex';
 import { git, type Worktrees } from './squad-worktree';
 import { runCheck, writeChangelog } from './sdlc-check';
@@ -20,7 +20,7 @@ import { commentIssue, fetchIssue, parseIssueRef } from './sdlc-issues';
 import { readSpecFile } from './spec-kit';
 import {
   baseBranchFor, checkTimeoutMs, codegraphTimeoutMs, commitOptions, issueClis, issueExec, minFreeBytes, preflightFacts, probeShell,
-  repositoryCommands, repositoryPath, setupCommandsFor, squadOptions, squadSetting, verifyCommandsFor, workerEnv, workerSettings,
+  repositoryCommands, repositoryPath, squadOptions, squadSetting, verifyCommandsFor, workerEnv, workerSettings,
   workspaceFolder, workspaceRoots
 } from './squad-settings';
 
@@ -49,7 +49,8 @@ export function squadHost(view: HostView, { profiles, worktrees, worktreeRoot, u
     repositoryCommands,
     baseBranch: repo => baseBranchFor(repo),
     worktreeLinks: () => squadSetting<unknown[]>('worktreeLinks', ['node_modules']).filter((item): item is string => typeof item === 'string'),
-    setupCommands: setupCommandsFor,
+    // With the agreement to the list of each repository, from one read (command-agreement-command.ts).
+    setupList: repo => commandList('setup', repo),
     commitOptions: commitOptions,
     prepare: async () => { await view.syncProfiles(); },
     repositories: () => view.repositories(),
@@ -82,6 +83,7 @@ export function squadHost(view: HostView, { profiles, worktrees, worktreeRoot, u
     },
     options: squadOptions,
     verifyCommands: verifyCommandsFor,
+    verifyList: repo => commandList('checks', repo ?? '.'),
     preflight: preflightFacts,
     shellStuck: probeShell,
     gitBashHolder: () => view.gitBash?.state() ?? 'none',

@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { preflight } = require('../dist/squad-preflight.js');
+const { findingName, preflight } = require('../dist/squad-preflight.js');
 
 const repo = (extra = {}) => ({ verify: ['npm test'], allowed: ['npm test', 'npm run build'], ...extra });
 const codes = findings => findings.map(finding => finding.code);
@@ -86,13 +86,27 @@ test('a service that was refused is a warning with its reason', () => {
 test('service commands that are not agreed to are a stop with code service; changed ones name the parts; neither holds a command', () => {
   const [needed, ...rest] = preflight({ tasks: [{ role: 'Tests', repo: 'api' }], repos: { api: repo({ serviceAgreement: 'needed' }) } });
   assert.deepEqual([needed.level, needed.code, needed.repo], ['stop', 'service', 'api']);
-  assert.equal(needed.text, 'The service commands of api are not agreed to on this computer, so no step can start there. Read and agree to them with “xDev AI: Review Service Commands”, or call xdev_squad_agree_commands.');
+  assert.equal(needed.text, 'The service commands of api are not agreed to on this computer, so no step can start there. Read and agree to them with “xDev AI: Review Workspace Commands”, or call xdev_squad_agree_commands.');
   assert.deepEqual(rest, []);
   const [changed] = preflight({ tasks: [{ role: 'Tests', repo: '.' }], repos: { '.': repo({ serviceAgreement: 'changed', serviceChanged: ['start', 'variables'] }) } });
   assert.deepEqual([changed.level, changed.code], ['stop', 'service']);
   assert.match(changed.text, /^The service commands of the workspace folder changed since they were agreed to on this computer \(start, variables\), so no step can start there\./);
   // A refused entry has no state: only today's warning.
   assert.deepEqual(preflight({ tasks: [{ role: 'Tests', repo: 'api' }], repos: { api: repo({ service: 'xdevAi.squad.services["api"] is not used: bad.' }) } }).map(found => [found.level, found.code]), [['warn', 'service']]);
+});
+
+test('worktree set-up commands that are not agreed to are a stop; check commands are a warning; changed ones name the parts; neither holds a command', () => {
+  const [setup, ...rest] = preflight({ tasks: [{ role: 'Tests', repo: 'api' }], repos: { api: repo({ setupAgreement: 'needed' }) } });
+  assert.deepEqual([setup.level, setup.code, setup.repo], ['stop', 'setup-commands', 'api']);
+  assert.equal(setup.text, 'The worktree set-up commands of api are not agreed to on this computer, so no step can start there. Read and agree to them with “xDev AI: Review Workspace Commands”, or call xdev_squad_agree_commands.');
+  assert.deepEqual(rest, []);
+  const [checks] = preflight({ tasks: [{ role: 'Tests', repo: '.' }], repos: { '.': repo({ checksAgreement: 'changed', checksChanged: ['commands'] }) } });
+  assert.deepEqual([checks.level, checks.code], ['warn', 'check-commands']);
+  assert.equal(checks.text, 'The check commands of the workspace folder changed since they were agreed to on this computer (commands), so the checks of a run there fail without running a command. Read and agree to them with “xDev AI: Review Workspace Commands”, or call xdev_squad_agree_commands.');
+  // All three for one repository: the stops first, each with its own code.
+  const all = preflight({ tasks: [{ role: 'Tests', repo: 'api' }], repos: { api: repo({ serviceAgreement: 'needed', setupAgreement: 'changed', setupChanged: ['folder'], checksAgreement: 'needed' }) } });
+  assert.deepEqual(all.map(found => [found.level, found.code]), [['stop', 'service'], ['stop', 'setup-commands'], ['warn', 'check-commands']]);
+  assert.deepEqual(['setup-commands', 'check-commands'].map(findingName), ['Worktree set-up', 'Check commands']);
 });
 
 test('a brief that names a command that is not allowed is a warning; allowed commands and their arguments are not', () => {

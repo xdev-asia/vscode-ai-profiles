@@ -355,12 +355,12 @@
       },
       {
         "command": "xdevAi.squad.reviewCommands",
-        "title": "Review Service Commands",
+        "title": "Review Workspace Commands",
         "category": "xDev AI"
       },
       {
         "command": "xdevAi.squad.withdrawCommands",
-        "title": "Withdraw Agreement to Service Commands",
+        "title": "Withdraw Agreement to Workspace Commands",
         "category": "xDev AI"
       },
       {
@@ -1087,7 +1087,7 @@
             ]
           },
           "default": [],
-          "markdownDescription": "Commands the SDLC **Verify** stage runs in each worktree of the workflow's runs, for example `npm test`, `npm run lint`, `npm run build`. Every command must exit with 0 to approve Verify without an override. When empty, Verify uses the commands from `#xdevAi.squad.workerAllowedCommands#` that look like checks (test, lint, build, typecheck). In a workspace with several folders, every folder without a list in `#xdevAi.sdlc.repositoryVerifyCommands#` runs these commands. Runs only in a trusted workspace."
+          "markdownDescription": "Commands the SDLC **Verify** stage runs in each worktree of the workflow's runs, for example `npm test`, `npm run lint`, `npm run build`. Every command must exit with 0 to approve Verify without an override. When empty, Verify uses the commands from `#xdevAi.squad.workerAllowedCommands#` that look like checks (test, lint, build, typecheck). In a workspace with several folders, every folder without a list in `#xdevAi.sdlc.repositoryVerifyCommands#` runs these commands. The checks of a repository that come from the workspace settings or a workspace file, whichever of these settings supplies them, run nothing until a person reads them and agrees on this computer (**xDev AI: Review Workspace Commands**), and again after they change; the checks then give one failed check that names the setting. Commands in your own user settings run without a question. Runs only in a trusted workspace."
         },
         "xdevAi.sdlc.repositoryVerifyCommands": {
           "type": "object",
@@ -1118,7 +1118,7 @@
             }
           },
           "default": {},
-          "markdownDescription": "Verify commands per repository, for a workspace with several folders. A repository's list replaces `#xdevAi.sdlc.verifyCommands#` for that repository, and an empty list `[]` means it has no checks: a run of that repository with commits and no check stays *not checked*, so merging and pushing it warn. A list with a command that cannot be used (a pipe, a chained command) is ignored as a whole. A repository without a list uses `#xdevAi.sdlc.verifyCommands#`. Key a folder after the first by its folder name or its path in the workspace, and the **first folder** by `\".\"` (its own name never matches), for example, with the folders `ai-studio` (first) and `vscode-ai-sdlc`: `{ \".\": [\"pytest\", \"ruff check .\"], \"vscode-ai-sdlc\": [\"npm test\", \"npm run lint\"] }`. Runs only in a trusted workspace."
+          "markdownDescription": "Verify commands per repository, for a workspace with several folders. A repository's list replaces `#xdevAi.sdlc.verifyCommands#` for that repository, and an empty list `[]` means it has no checks: a run of that repository with commits and no check stays *not checked*, so merging and pushing it warn. A list with a command that cannot be used (a pipe, a chained command) is ignored as a whole. A repository without a list uses `#xdevAi.sdlc.verifyCommands#`. Key a folder after the first by its folder name or its path in the workspace, and the **first folder** by `\".\"` (its own name never matches), for example, with the folders `ai-studio` (first) and `vscode-ai-sdlc`: `{ \".\": [\"pytest\", \"ruff check .\"], \"vscode-ai-sdlc\": [\"npm test\", \"npm run lint\"] }`. A list from the workspace settings or a workspace file runs nothing until a person reads it and agrees on this computer (**xDev AI: Review Workspace Commands**), as for `#xdevAi.sdlc.verifyCommands#`. Runs only in a trusted workspace."
         },
         "xdevAi.sdlc.checkTimeoutMinutes": {
           "type": "number",
@@ -1281,7 +1281,7 @@
             "additionalProperties": false
           },
           "default": {},
-          "markdownDescription": "A service the tests of a repository need, started for each run, such as a database. Key by the repository's path in the workspace or by its folder name (`\".\"` is the workspace's first folder), for example `{ \"services/api\": { \"start\": \"docker compose up -d db\", \"ready\": \"docker compose exec -T db pg_isready\", \"stop\": \"docker compose rm -sf db\", \"env\": { \"DATABASE_URL\": \"postgres://localhost/app_${runId}\" } } }`. `${runId}` is replaced by the first 8 characters of the run's id in `start`, `ready`, `stop` and `env`, so a name can be unique per run. `start`, `ready` and `stop` follow the rules of the allowed commands (one command, no pipes or quotes) and run in the repository's worktree; workers and plans cannot change the setting. An entry that comes from the workspace settings or a workspace file runs nothing until a person reads its commands and agrees on this computer (**xDev AI: Review Service Commands**), and again after they change; an entry in your own user settings runs without a question. A name in `env` that would change the worker's account or paths (`ANTHROPIC_*`, `CLAUDE_*`, `PATH`, `HOME`, `USERPROFILE`, `NODE_OPTIONS`, …) leaves the whole entry unused. Nothing runs in an untrusted workspace."
+          "markdownDescription": "A service the tests of a repository need, started for each run, such as a database. Key by the repository's path in the workspace or by its folder name (`\".\"` is the workspace's first folder), for example `{ \"services/api\": { \"start\": \"docker compose up -d db\", \"ready\": \"docker compose exec -T db pg_isready\", \"stop\": \"docker compose rm -sf db\", \"env\": { \"DATABASE_URL\": \"postgres://localhost/app_${runId}\" } } }`. `${runId}` is replaced by the first 8 characters of the run's id in `start`, `ready`, `stop` and `env`, so a name can be unique per run. `start`, `ready` and `stop` follow the rules of the allowed commands (one command, no pipes or quotes) and run in the repository's worktree; workers and plans cannot change the setting. An entry that comes from the workspace settings or a workspace file runs nothing until a person reads its commands and agrees on this computer (**xDev AI: Review Workspace Commands**), and again after they change; an entry in your own user settings runs without a question. A name in `env` that would change the worker's account or paths (`ANTHROPIC_*`, `CLAUDE_*`, `PATH`, `HOME`, `USERPROFILE`, `NODE_OPTIONS`, …) leaves the whole entry unused. Nothing runs in an untrusted workspace."
         },
         "xdevAi.squad.mergeRequests": {
           "type": "string",
@@ -1327,7 +1327,7 @@
             "object"
           ],
           "default": [],
-          "markdownDescription": "Commands that prepare each new Squad worktree, run once before its first worker, for example `[{ \"cwd\": \"api\", \"command\": \"python -m uv sync\" }, { \"cwd\": \"web\", \"command\": \"npm ci\" }]`. A list applies to every repository; an object lists them per repository, keyed like `#xdevAi.squad.repositoryAllowedCommands#`. They run in the worktree with the project's `.env` variables, one after another; a command that fails stops the step with its exit code and output, and the next run of the step runs the commands that have not passed. Use this, not `#xdevAi.squad.worktreeLinks#`, for a Python virtual environment: a linked `.venv` imports your checkout's code. Runs only in a trusted workspace."
+          "markdownDescription": "Commands that prepare each new Squad worktree, run once before its first worker, for example `[{ \"cwd\": \"api\", \"command\": \"python -m uv sync\" }, { \"cwd\": \"web\", \"command\": \"npm ci\" }]`. A list applies to every repository; an object lists them per repository, keyed like `#xdevAi.squad.repositoryAllowedCommands#`. They run in the worktree with the project's `.env` variables, one after another; a command that fails stops the step with its exit code and output, and the next run of the step runs the commands that have not passed. Use this, not `#xdevAi.squad.worktreeLinks#`, for a Python virtual environment: a linked `.venv` imports your checkout's code. A repository's list from the workspace settings or a workspace file runs nothing until a person reads it and agrees on this computer (**xDev AI: Review Workspace Commands**), and again after it changes; a step there fails before its worker until then. A list in your own user settings runs without a question. Runs only in a trusted workspace."
         },
         "xdevAi.squad.commitTrailers": {
           "type": "array",

@@ -9,7 +9,7 @@ import { chat as chatApi } from './core';
 import type { Role } from './squad';
 import { repoName } from './run-check';
 import { limited, maskValues, outputTail, readService, serviceEntry, waitReady, type ServiceRead } from './squad-services';
-import { leftRunningText, mayRun, notAgreedText, type AgreementState } from './command-agreement';
+import { checksSetting, leftRunningText, mayRun, notAgreedText, type AgreementState } from './command-agreement';
 import { sessionFolder } from './squad-storage';
 import { readCodexTranscript, readTranscript, type TranscriptItem } from './squad-transcript';
 import {
@@ -161,10 +161,16 @@ export function verifyRun(chat: SquadChat, id: unknown): Promise<VerifyCheck[]> 
       await save(checks, true);
       for (const target of plan) {
         if (controller.signal.aborted) break;
-        const service = target.commands.length ? await chat.serviceForChecks(record.id, target.repo, target.cwd, controller.signal) : undefined;
+        // One read for the checks of this repository: what runs is the list whose agreement was looked at.
+        const list = target.commands.length ? await chat.checksFor(target.repo, target.commands, record.id) : { commands: [] };
+        if (list.failed) {
+          checks.push(list.failed);
+          continue;
+        }
+        const service = list.commands.length ? await chat.serviceForChecks(record.id, target.repo, target.cwd, controller.signal) : undefined;
         try {
           if (service?.failed) checks.push(service.failed);
-          for (const command of service?.failed ? [] : target.commands) {
+          for (const command of service?.failed ? [] : list.commands) {
             if (controller.signal.aborted) break;
             const result = await host.check!(target.cwd, command, controller.signal, service?.env);
             checks.push({ repo: target.repo, command, ok: result.code === 0, code: result.code, ms: result.ms, output: maskValues(result.output, service?.env) });
@@ -187,6 +193,21 @@ export function verifyRun(chat: SquadChat, id: unknown): Promise<VerifyCheck[]> 
   work.catch(() => undefined);
   chat.verifying.set(record.id, { controller, work });
   return work;
+}
+
+/**
+ * The checks of one repository when they run, with the agreement to them, from one read: the commands that run are the
+ * list whose state was worked out. A list from a workspace file that a person here has not agreed to runs no command,
+ * not even the service's, and gives `failed`: one check named after the setting it is written in, with no exit code,
+ * which keeps a run from passing. `planned` runs where the host keeps no agreement. `id`: the run the chat says it in.
+ */
+export async function checksFor(chat: SquadChat, repo: string, planned: readonly string[], id?: string): Promise<{ commands: readonly string[]; failed?: VerifyCheck }> {
+  const read = await chat.host?.verifyList?.(repo === '.' ? undefined : repo);
+  if (!read) return { commands: planned };
+  if (!read.commands.length || mayRun(read.agreement)) return { commands: read.commands };
+  const message = notAgreedText(repoName(repo), 'checks');
+  if (id) await chat.write(state => { state.entries.push({ author: 'Squad', run: id, text: message }); });
+  return { commands: [], failed: { repo, command: read.from ?? checksSetting, ok: false, code: null, ms: 0, output: message } };
 }
 
 /** The next step the user can act on: the first one not done or skipped. */
@@ -233,13 +254,17 @@ export function briefFrom(chat: SquadChat, input: unknown, fallback: string): st
 /**
  * Runs xdevAi.squad.worktreeSetupCommands in a worktree before its first worker, such as installing the Python
  * environment of api/ so that tests import the worktree's code and not the checkout's. Commands that passed are not
- * run again. A failed command fails the step with its exit code and output.
+ * run again. A failed command fails the step with its exit code and output. A list from a workspace file that a
+ * person here has not agreed to runs no command and fails the step before any worker; the list is read once for this.
  */
 export async function setupTree(chat: SquadChat, id: string, tree: RunTree, run: ActiveRun): Promise<void> {
   const host = chat.host!;
-  if (tree.setup?.done || !host.check) return;
-  const commands = [...(host.setupCommands?.(tree.target) ?? [])];
+  if (tree.setup?.done || !host.check || !host.setupList) return;
+  const list = await host.setupList(tree.target);
+  run.signal.throwIfAborted();
+  const commands = [...list.commands];
   if (!commands.length) return;
+  if (!mayRun(list.agreement)) throw new Error(notAgreedText(repoName(tree.target), 'setup'));
   const status = run.status;
   const passed = new Set(tree.setup?.checks.filter(check => check.ok).map(check => check.command));
   const checks = (tree.setup?.checks ?? []).filter(check => check.ok && commands.includes(check.command));

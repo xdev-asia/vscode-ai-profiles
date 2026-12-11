@@ -397,10 +397,17 @@ export async function verifyStage(chat: SquadChat, id: unknown, step: unknown, s
           checks.push(check);
           if (target.run) ofRun.set(target.run, [...(ofRun.get(target.run) ?? []), check]);
         };
-        const service = target.run && target.commands.length ? await chat.serviceForChecks(target.run, target.repo, target.cwd, run.signal) : undefined;
+        // One read for the checks of this target: what runs is the list whose agreement was looked at.
+        const list = target.commands.length ? await chat.checksFor(target.repo, target.commands, target.run) : { commands: [] };
+        run.signal.throwIfAborted();
+        if (list.failed) {
+          add(list.failed);
+          continue;
+        }
+        const service = target.run && list.commands.length ? await chat.serviceForChecks(target.run, target.repo, target.cwd, run.signal) : undefined;
         try {
           if (service?.failed) add(service.failed);
-          for (const command of service?.failed ? [] : target.commands) {
+          for (const command of service?.failed ? [] : list.commands) {
             run.status = `Checking ${targets.length > 1 ? `${repoName(target.repo)}: ` : ''}${command}…`;
             chat.changed();
             const result = await host.check!(target.cwd, command, run.signal, service?.env);
