@@ -1604,3 +1604,45 @@ test('xdev_workflow_metrics reads the measured figures of each change from the r
   ]);
   assert.doesNotMatch(JSON.stringify(result.changes), /baseline|saved|faster|rate/i, 'no baseline and no saving');
 });
+
+test('xdev_squad_step_terminal says whether the terminal may read the knowledge repository, and xdev_squad_complete_step whether it changed', { timeout: 20_000 }, async t => {
+  const { mkdtemp, rm } = require('node:fs/promises');
+  const { basename, join } = require('node:path');
+  const xdevMcpTools = loadTools(t);
+  const kb = await mkdtemp(join(tmpdir(), 'xdev-knowledge-mcp-'));
+  const odd = await mkdtemp(join(tmpdir(), 'xdev-knowledge (odd) '));
+  t.after(() => Promise.all([kb, odd].map(folder => rm(folder, { recursive: true, force: true }))));
+  const { chat, accounts, profiles } = await squadWith();
+  let chosen = kb;
+  let look = 'before';
+  chat.host.knowledge = async () => chosen && { root: chosen, context: `Team knowledge (read-only): ${chosen}` };
+  chat.host.fingerprint = async () => look;
+  // What the Squad view does: it starts the step, and opens the terminal with what it is given.
+  const opened = [];
+  chat.delivery = {
+    openStep: async (runId, brief) => {
+      const step = await chat.startTerminalStep(runId, brief);
+      opened.push(step);
+      return { knowledge: step.knowledge };
+    }
+  };
+  const call = caller(xdevMcpTools(chat, accounts, { list: async () => profiles }, { level: () => 'read', squadLevel: () => 'run', confirm: async () => true }));
+  const { plan } = await call('squad_submit_plan', { request: 'Ship', summary: 'Steps', tasks: [{ role: 'Implement', brief: 'a' }, { role: 'Review', brief: 'b' }, { role: 'Tests', brief: 'c' }] });
+  const { run } = await call('squad_approve_plan', { planId: plan.id, approver: 'human' });
+
+  const given = await call('squad_step_terminal', { runId: run.id });
+  assert.deepEqual(given.knowledge, { given: true, folder: kb });
+  assert.deepEqual(opened[0].readDirs, [kb]);
+  look = 'after';
+  const done = await call('squad_complete_step', { runId: run.id, summary: 'Done by hand' });
+  assert.equal(done.run.steps[0].summary, `Done by hand\nThe knowledge repository changed while this step ran. Workers must not change it: check ${basename(kb)} with git status.`);
+
+  chosen = odd;
+  const kept = await call('squad_step_terminal', { runId: run.id });
+  assert.deepEqual(kept.knowledge, { given: false, reason: 'The knowledge repository was not given to this worker: its path holds a character the read-only rule cannot express.' });
+  assert.deepEqual(opened[1].readDirs, []);
+  await call('squad_complete_step', { runId: run.id });
+
+  chosen = undefined;
+  assert.deepEqual((await call('squad_step_terminal', { runId: run.id })).knowledge, { given: false, reason: 'No knowledge repository is in use in this window.' });
+});

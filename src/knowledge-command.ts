@@ -3,8 +3,8 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { gitProgram } from './git-program';
 import {
-  canUpdateKnowledge, defaultKnowledgeInclude, knowledgeContext, knowledgeEntryFiles, knowledgeFingerprint, knowledgeIndex, knowledgeRoot, knowledgeState, readKnowledgeSetting,
-  updateKnowledge,
+  canUpdateKnowledge, defaultKnowledgeInclude, knowledgeContext, knowledgeEntryFiles, knowledgeFingerprint, knowledgeIndex, knowledgeNotice, knowledgeRoot, knowledgeState,
+  readKnowledgeSetting, updateKnowledge,
   type KnowledgeGit, type KnowledgeIndex, type KnowledgeSetting, type KnowledgeState
 } from './knowledge';
 
@@ -111,6 +111,25 @@ export const folderFingerprint = (folder: string): Promise<string | undefined> =
 /** How the clone stood against its remote at the last check; undefined before the first one or without a repository. */
 export const knowledgeBehind = (): KnowledgeState | undefined => chosenRoot() ? behind : undefined;
 
+/** What a person reads when the folder they chose is not used any more, because the setting no longer says what was agreed. */
+const notUsed = {
+  changed: 'The knowledge repository is not used: its include patterns or entry file differ from what was chosen.',
+  unusable: 'The knowledge repository is not used: the include patterns of its setting are not usable.'
+};
+
+/**
+ * The line the Squad view shows about the knowledge repository, and what its button does; undefined when nothing waits
+ * for the user. A clone that is behind gets the Overview's line, with **Update** only when nothing of the user's would be
+ * touched. A chosen folder that is not used any more gets the warning's words, with **Choose Knowledge Repository**.
+ */
+export function knowledgeLine(): { text: string; action?: 'update' | 'choose' } | undefined {
+  const now = choice().state;
+  if (now === 'changed' || now === 'unusable') return { text: notUsed[now], action: 'choose' };
+  const state = knowledgeBehind();
+  const text = knowledgeNotice(state);
+  return text ? { text, ...(state && canUpdateKnowledge(state) ? { action: 'update' as const } : {}) } : undefined;
+}
+
 /** What `xdev_knowledge_status` and the status command say. */
 export async function knowledgeStatus(fetch = false): Promise<Record<string, unknown>> {
   const setting = readKnowledgeSetting(settings().get('repository'));
@@ -162,9 +181,7 @@ export function registerKnowledge(
     if (warned === now) return;
     warned = now;
     const action = 'Choose Knowledge Repository';
-    void Promise.resolve(vscode.window.showWarningMessage(now === 'changed'
-      ? 'The knowledge repository is not used: its include patterns or entry file differ from what was chosen.'
-      : 'The knowledge repository is not used: the include patterns of its setting are not usable.', action))
+    void Promise.resolve(vscode.window.showWarningMessage(notUsed[now], action))
       .then(picked => picked === action ? vscode.commands.executeCommand('xdevAi.knowledge.choose') : undefined)
       .then(undefined, () => undefined);
   }

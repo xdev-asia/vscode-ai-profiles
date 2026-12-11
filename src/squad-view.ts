@@ -10,7 +10,7 @@ import {
 import { chat, providers } from './core';
 import { roles, SquadStore, type Role } from './squad';
 import { guardDelivery, type DeliveryGuard } from './run-check';
-import { disposableRun, runName, settledAt, SquadChat, webBy, type DeliveryPlan, type GateOrigin, type RunRecord, type RunTree, type SquadDelivery, type SquadStorage, type SkillSyncResult, type SquadMcpServers } from './squad-chat';
+import { disposableRun, runName, settledAt, SquadChat, webBy, type DeliveryPlan, type GateOrigin, type RunRecord, type RunTree, type SquadDelivery, type SquadStorage, type SkillSyncResult, type SquadMcpServers, type TerminalKnowledge } from './squad-chat';
 import type { UsageStatus } from './usage-status';
 import { allEnvFiles } from './squad-env';
 import { mcpControl, mcpServerName, onMcpChanged } from './mcp-control';
@@ -31,6 +31,7 @@ import { gitIn, TeamBranch } from './team-git';
 import { TeamSync, type TeammateApprovals } from './team-sync';
 import { findCard, kanbanBoard, kanbanMove, kanbanPage, remainingSteps, type KanbanColumn } from './kanban';
 import { CodegraphPauses, workspaceRepositories } from './squad-codegraph';
+import { knowledgeLine } from './knowledge-command';
 import { sessionIdPattern } from './squad-codex';
 import { commandText, launch, readCommands, terminalArguments, workerSummary } from './squad-worker';
 import { findingName, type PreflightFinding } from './squad-preflight';
@@ -1332,6 +1333,8 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
         },
         nativeChatTools: this.chatTools,
         project: await this.projectInfo(),
+        // A knowledge repository that is behind its remote, or not used any more: the line of the Chat tab. Absent when all is well.
+        knowledge: knowledgeLine(),
         accounts,
         running: [...this.running.keys()],
         errors: Object.fromEntries(this.errors)
@@ -1399,7 +1402,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
   }
 
   /** @internal */
-  async terminalStep(id: unknown, brief: unknown): Promise<void> {
+  async terminalStep(id: unknown, brief: unknown): Promise<{ knowledge: TerminalKnowledge }> {
     const executable = await this.claudeExecutable();
     const step = await this.teamChat.startTerminalStep(id, brief);
     // The system text is read from a private file, removed when the terminal closes.
@@ -1418,6 +1421,7 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
       rmSync(folder, { recursive: true, force: true });
       throw error;
     }
+    return { knowledge: step.knowledge };
   }
 
   /**

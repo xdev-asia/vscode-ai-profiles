@@ -166,6 +166,11 @@ export interface RunStep extends Job {
    * verify commands started, so a step that never started has none.
    */
   ended?: number;
+  /**
+   * While the step is continued in a terminal that was given the knowledge repository: its folder, and what git saw of it
+   * when the terminal started (`WorkerHost.fingerprint`). Mark step done compares the two.
+   */
+  knowledge?: { root: string; look: string };
 }
 
 /** One repository's worktree in a run. */
@@ -742,6 +747,9 @@ export interface SquadStorage {
   transcripts: { folders: number; bytes: number; keptBytes: number };
 }
 
+/** Whether a step continued in a terminal was given the knowledge repository to read, and why not when it was not. */
+export type TerminalKnowledge = { given: true; folder: string } | { given: false; reason: string };
+
 export interface SquadDelivery {
   merge(runId: string): Promise<DeliveryPlan>;
   push(runId: string, options: { target?: string; title?: string }): Promise<DeliveryPlan>;
@@ -749,8 +757,8 @@ export interface SquadDelivery {
   deploy(runId: string): Promise<DeliveryPlan | string>;
   /** Calls each deployed repository's health address, records the status, and returns one line per repository. */
   health?(runId: string): Promise<string[]>;
-  /** Opens the current step of a run in an interactive Claude Code terminal at VS Code. */
-  openStep?(runId: string, brief?: string): Promise<void>;
+  /** Opens the current step of a run in an interactive Claude Code terminal at VS Code, and says whether it got the knowledge repository. */
+  openStep?(runId: string, brief?: string): Promise<{ knowledge?: TerminalKnowledge } | undefined>;
   /** Opens a worker session of a run in a terminal at VS Code. */
   resumeSession?(runId: string, sessionId: string): Promise<void>;
   /** Gives a role, or every role with `all`, an account; an empty account takes it away from one role. */

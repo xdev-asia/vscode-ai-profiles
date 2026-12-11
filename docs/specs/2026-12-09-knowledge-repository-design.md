@@ -1,13 +1,13 @@
 # Knowledge repository design (T7)
 
-Status: approved by the reviewer on 2026-12-09 and built on `feat/knowledge-repository` the same day, by Lead directly at the reviewer's word. The open questions were not answered; each was built as this spec proposed, and is marked below.
+Status: approved by the reviewer on 2026-12-09 and built on `feat/knowledge-repository` the same day, by Lead directly at the reviewer's word. The open questions were not answered; each was built as this spec proposed, and is marked below. The two parts left then were approved on 2026-12-11 and built on `feat/knowledge-terminal-step`.
 
 | Part | State |
 | --- | --- |
 | 1. Naming the repository | Built: setting, **Choose Knowledge Repository**, and a consent kept per workspace. Naming it for the whole team from the operations web waits for T3. |
-| 2. What Lead and workers get | Built for every headless Claude Code and Codex call (Lead, steps, AI review of a step, workflow stages), in the system prompt. **Not built:** a step continued in a terminal. |
+| 2. What Lead and workers get | Built for every headless Claude Code and Codex call (Lead, steps, AI review of a step, workflow stages), in the system prompt. Built on 2026-12-11 for a step continued in a terminal: the session may read the folder (`--add-dir`), is closed to edits there by the rules a headless worker gets (`--disallowedTools`), has the section in its instructions, and **Mark step done** compares the folder with how it was when the terminal started. See "A step continued in a terminal" below. |
 | 3. What the operations web shows | Built: the list, links to GitHub and GitLab, the commit of each machine, **Bỏ danh mục** for Admin and Lead. |
-| 4. Keeping clones up to date | Built: a check every 15 minutes, a notification with **Update**, a line in the Overview, and **Update Knowledge Repository**. **Not built:** the line in the Squad view. |
+| 4. Keeping clones up to date | Built: a check every 15 minutes, a notification with **Update**, a line in the Overview, and **Update Knowledge Repository**. Built on 2026-12-11: the line in the Chat tab of the Squad view, with **Update** when the clone is only behind, and with **Choose Knowledge Repository** when the chosen repository is not used any more. |
 
 Checked: unit tests (`test/knowledge.test.cjs`, and new tests in `test/squad-claude-workers.test.cjs`, `test/observe-command.test.cjs`, `test/ops-web.test.cjs`), and the index of the reviewer's real repository read with the compiled code (468 documents in 0.4 s). Not checked: the commands in a real VS Code window, and a worker really reading the repository (acceptance check 6).
 
@@ -138,6 +138,24 @@ Two independent reviews of the build found gaps between this spec's requirements
 - **Server.** The newer of two diverged lists is decided by time, not by the text of the date; a date that does not parse or lies more than a day ahead is dropped; a removed machine leaves the list; `.git` is cut from the stored address; per-file links only for `github.com` and hosts named `gitlab.…`.
 
 Left open, for Phase S: a list from another remote can replace the kept one; a glob with many `**/*/` parts is slow; a workspace folder that is a subfolder of a repository; a machine without git on `PATH`; `xdev_knowledge_status` asks the remote on every call; the list of a removed workspace stays in the server's data file.
+
+## A step continued in a terminal, and the line in the Squad view (2026-12-11)
+
+Approved by the reviewer on 2026-12-11 and built on `feat/knowledge-terminal-step`.
+
+**Open in terminal** (`SquadChat.startTerminalStep`, `xdev_squad_step_terminal`) gives the interactive Claude Code session what a headless worker gets, through the same means: the folder with `--add-dir`, the rules of `readOnlyRules` (an `Edit` rule over the folder, and no command that starts with `cd` into it) with `--disallowedTools`, and the "Team knowledge" section at the end of the system text. A folder that `cannotClose` names is not given and not named, and the chat says why once, with the same words and the same once-only memory as for headless workers. What git sees of the folder is kept on the step when the terminal opens, so that **Mark step done** compares it in any window, also after a reload; when the two differ, the step's summary and its reply end with the line a headless step gets. `xdev_squad_step_terminal` returns `knowledge`: `{ given: true, folder }`, or `{ given: false, reason }`.
+
+What differs from a headless worker, and why:
+
+- **Commands.** A headless worker runs only its allowed commands. In the terminal the person approves commands, so a command that writes into the folder without starting with `cd` there (`git -C`, a redirect) is stopped by the person, not by a rule; the comparison at **Mark step done** still sees what it changed. The `Edit` rule stops every built-in tool that edits a file there, whoever approves it.
+- **Role.** A headless Review has no tool that edits, so it gets a folder that holds its working directory. In a terminal the person can have any role edit, so the rule must leave the worktree open for every role, and a folder that holds the worktree is not given to the terminal of any role.
+- **When it is compared.** At **Mark step done**, not when the terminal closes: Squad does not know when the person is finished. A change the person makes by hand between the two is reported as well. **Skip step** and **Finish run** compare nothing.
+- **Other rules.** The terminal does not get the rules over `.env` files and account folders that a headless worker gets; that was so before this change, and it is unchanged.
+- **A `.cmd` install.** When Claude Code is a `.cmd` script and the path of the folder holds one of `%&|<>^`, the terminal cannot be started, as a headless worker cannot, and the step is left in the terminal state. The message says to set `xdevAi.claudeExecutable` to the `.exe`.
+
+The line in the Squad view (`knowledgeLine` in `src/knowledge-command.ts`, the `knowledge` field of the view's state, `#chat-knowledge`) shows, in the Chat tab: the Overview's line when the clone is behind, with **Update** (`xdevAi.knowledge.update`) only when nothing of the user's would be touched; and the words of the warning when a chosen repository is not used any more (`changed`, and `unusable`, which the warning also covers), with **Choose Knowledge Repository**. Nothing shows when nothing is wrong, nothing was chosen, or the workspace is not trusted. The view is drawn again when the check, **Update**, **Choose**, or the setting changes the state. MCP clients read the same state with `xdev_knowledge_status`; there is no MCP tool that updates the clone, as decided above.
+
+Checked: unit tests in `test/squad-claude-workers.test.cjs`, `test/squad-worker.test.cjs`, `test/mcp-squad.test.cjs`, `test/knowledge-command.test.cjs` and `test/squad-webview.test.cjs`, and a step of `node e2e/run.cjs commands`: in a real VS Code window, `xdev_squad_step_terminal` opens the terminal with `--add-dir` and the rules before the task, and `xdev_squad_complete_step` names a change made meanwhile. Not checked: a real interactive session reading the folder and being refused an edit there (the e2e stands in for Claude Code).
 
 ## Open questions
 

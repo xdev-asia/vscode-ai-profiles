@@ -259,7 +259,8 @@ export function activate(context: vscode.ExtensionContext): XDevAI {
   );
 
   const overview = registerOverview(context, squad, accounts, profiles, terminals, audit, gitBash);
-  registerKnowledge(context, squad, audit);
+  // The Squad view shows the line of a knowledge repository that is behind or not used any more: it is drawn again when that changes.
+  registerKnowledge(context, squad, audit, () => void squad.delivery?.refresh?.());
   registerObserve(context, squad, audit, () => overview.data(), workspaceKnowledge);
   registerXdevMcp(context, squad, accounts, profiles, {
     audit,

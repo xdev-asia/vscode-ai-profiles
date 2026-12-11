@@ -5,7 +5,7 @@ import { basename, join } from 'node:path';
 import * as vscode from 'vscode';
 import { terminalProfileId, type TerminalProfiles } from './terminal-profiles';
 import { isRole, noteLimit, readTask, roles, type Role, type SquadStore } from './squad';
-import { checksStopped, type RunRecord, type RunTree, type SquadChat } from './squad-chat';
+import { checksStopped, type RunRecord, type RunTree, type SquadChat, type TerminalKnowledge } from './squad-chat';
 import { mcpControl } from './mcp-control';
 import { artifactContentLimit, artifactKinds, artifactLink, type SquadArtifacts } from './squad-artifacts';
 import type { TeamSync } from './team-sync';
@@ -36,7 +36,7 @@ export interface MessageView {
   pushRun(id: unknown): Promise<void>;
   deployRun(id: unknown): Promise<void>;
   checkHealth(id: unknown, report: boolean, required?: boolean): Promise<string[]>;
-  terminalStep(id: unknown, brief: unknown): Promise<void>;
+  terminalStep(id: unknown, brief: unknown): Promise<{ knowledge: TerminalKnowledge }>;
   resumeSession(id: unknown, sessionId: unknown): Promise<void>;
   showTranscript(id: unknown, sessionId: unknown): Promise<void>;
   openWorkflowReport(): Promise<void>;
@@ -186,6 +186,10 @@ export async function receiveViewMessage(view: MessageView, input: unknown): Pro
       case 'terminal': return receiveViewMessage(view, { type: 'terminal', role: message.role });
       case 'addProfile':
         await vscode.commands.executeCommand('xdevAi.addAiAccount');
+        return;
+      case 'knowledge':
+        // The button of the knowledge line runs the command it stands for: the command asks or shows progress itself.
+        if (message.command === 'update' || message.command === 'choose') await vscode.commands.executeCommand(`xdevAi.knowledge.${message.command}`);
         return;
       case 'assignAll': return receiveViewMessage(view, { type: 'assignAll', account: message.account });
     }

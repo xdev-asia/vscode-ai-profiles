@@ -674,6 +674,36 @@ exports.run = async () => {
     }
   });
 
+  await commandsStep('a step continued in a terminal may read the knowledge repository and not change it, and Mark step done says when it changed', async () => {
+    const note = join(folder, 'TERMINAL-NOTE.md');
+    const { client: session, call } = await client();
+    let terminal;
+    try {
+      const { plan } = await call('xdev_squad_submit_plan', { request: 'Trial: a step by hand', summary: 'One task in a terminal', tasks: [{ role: 'Implement', brief: 'Edit by hand.', account }] });
+      const { run } = await within(call('xdev_squad_approve_plan', { planId: plan.id }), 60_000, 'Approving the plan');
+      const opened = new Promise(resolve => {
+        const listener = vscode.window.onDidOpenTerminal(item => { listener.dispose(); resolve(item); });
+      });
+      const started = await within(call('xdev_squad_step_terminal', { runId: run.id }), 30_000, 'Opening the step in a terminal');
+      terminal = await within(opened, 20_000, 'The terminal');
+      if (started.knowledge?.given !== true || !samePath(started.knowledge.folder, folder)) throw new Error(`knowledge is ${JSON.stringify(started.knowledge)}`);
+      const args = terminal.creationOptions.shellArgs ?? [];
+      if (!args.some((arg, at) => args[at - 1] === '--add-dir' && samePath(arg, folder))) throw new Error(`the knowledge repository is not among --add-dir: ${args.join(' ')}`);
+      const denied = args[args.indexOf('--disallowedTools') + 1] ?? '';
+      if (!/(^|,)Edit\([^)]+\/\*\*\)(,|$)/.test(denied) || !/Bash\(cd \*/.test(denied)) throw new Error(`--disallowedTools is ${denied}`);
+      if (args.indexOf('--disallowedTools') > args.indexOf('--append-system-prompt-file')) throw new Error('the task comes before the rules and would be read as one');
+      // Something changes the knowledge repository while the terminal is open.
+      writeFileSync(note, '# Changed while the terminal was open\n');
+      const done = await call('xdev_squad_complete_step', { runId: run.id, summary: 'Edited by hand' });
+      if (!/^Edited by hand\nThe knowledge repository changed while this step ran\./.test(done.run.steps[0].summary)) throw new Error(`the summary is ${done.run.steps[0].summary}`);
+      return `--add-dir and ${denied.split(',').length} rules; ${done.run.steps[0].summary.split('\n')[1]}`;
+    } finally {
+      terminal?.dispose();
+      rmSync(note, { force: true });
+      await session.close();
+    }
+  });
+
   // This window has one folder, and adding a second would restart the extension host, so the argument is tried with
   // the folder it has and with one it does not have; no pick opens in a one-folder workspace or with an argument.
   await commandsStep('Set up for this folder with a folder as its argument opens only the permission pick, and a folder outside the workspace is refused with an error message', async () => {

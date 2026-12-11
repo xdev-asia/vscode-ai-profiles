@@ -54,7 +54,7 @@ export {
   type PoolMode, type LimitAction, type SquadOptions, type StepGate, type RunStep, type RunTree, type CombinedRun, type RunRecord, type GateOrigin, type RunService,
   type RunMetric, type SquadMetrics, type LiveActivity, type StepActivityItem, type StepActivity, type WorkerHost, type DeliveryPlan, type SquadLeftover, type SquadStorage,
   type SquadDelivery, type SquadWebDelivery, type SquadMcpServers, type SkillSyncResult, type SquadObserve, type SquadNotion, type SquadSpecKit, type SpecKitSetup,
-  type SquadTeamRequests
+  type SquadTeamRequests, type TerminalKnowledge
 } from './squad-types';
 export { dataNote } from './squad-prompts';
 
@@ -85,8 +85,8 @@ export class SquadChat {
   private stops = 0;
   /** When each account last reached its usage limit in this window, by account id. @internal */
   readonly limited = new Map<string, number>();
-  /** The knowledge folders this window already said it kept from a worker, with the reason, so it is said once. */
-  private readonly withheld = new Set<string>();
+  /** The knowledge folders this window already said it kept from a worker, with the reason, so it is said once. @internal */
+  readonly withheld = new Set<string>();
   readonly customizations: SquadCustomizations;
   readonly memory: SquadMemory;
   /** Set by the Squad view in a window that can merge, push, and deploy. */

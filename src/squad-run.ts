@@ -12,7 +12,7 @@ import { limited, maskValues, outputTail, readService, waitReady, type ServiceRe
 import { sessionFolder } from './squad-storage';
 import { readCodexTranscript, readTranscript, type TranscriptItem } from './squad-transcript';
 import {
-  limitReached, parseGateOutput, parseWorkerOutput, shellProblem, shellStuck, summaryLimit, withTrailers, type DroppedCommand, type WorkerRequest, type WorkerResult
+  cannotClose, limitReached, parseGateOutput, parseWorkerOutput, shellProblem, shellStuck, summaryLimit, withTrailers, type DroppedCommand, type WorkerRequest, type WorkerResult
 } from './squad-worker';
 import { terminalProfileId, terminalProviders, type TerminalProfile } from './terminal-profiles';
 import type { VerifyCheck } from './workflow';
@@ -20,9 +20,12 @@ import type { SquadChat } from './squad-chat';
 import {
   checksStopped, claudeAgent, formatCost, formatTokens, gateChanges, historyLimit, limitMemoryMs, runName, ServiceFailure, shorten, stepLogLimit, stoppedWork, tokensUsed,
   workerCli, type ActiveRun, type Agent, type AgentKind, type CliAgent, type GateVerdict, type Job, type RunRecord, type RunService, type RunSession, type RunStep,
-  type RunTree, type StartedRun, type StepActivity, type StepGate, type StepStatus, type Thread, type WorkerHost
+  type RunTree, type StartedRun, type StepActivity, type StepGate, type StepStatus, type TerminalKnowledge, type Thread, type WorkerHost
 } from './squad-types';
-import { artifactNote, dataNote, gateEvidence, headlessFor, readOnlyGitNote, roleInstructions, textOnly, withNotices, workerInstructions, workerText } from './squad-prompts';
+import {
+  artifactNote, dataNote, gateEvidence, headlessFor, knowledgeChanged, knowledgeWithheld, readOnlyGitNote, roleInstructions, textOnly, withNotices, workerInstructions,
+  workerText
+} from './squad-prompts';
 import { completeBuild } from './squad-workflow';
 
 /**
@@ -861,7 +864,14 @@ export async function gateStep(chat: SquadChat, id: string, index: number, run: 
   return gate.verdict;
 }
 
-/** Marks the current Claude Code step as handed to an interactive terminal and returns what to open. */
+/**
+ * Marks the current Claude Code step as handed to an interactive terminal and returns what to open.
+ *
+ * The terminal gets the knowledge repository as a headless worker does (`work`): to read, closed to edits by the same
+ * rules, and named in its instructions; or not at all when no rule can close it, and the person reads why, once. The
+ * person can have any role edit in the terminal, so the rules must leave the worktree open whatever the role. What git
+ * sees of the folder now is kept on the step, for Mark step done to compare.
+ */
 export async function startTerminalStep(chat: SquadChat, id: unknown, briefInput?: unknown) {
   chat.requireRunIdle(id);
   const { record, index, step } = chat.activeRun(id);
@@ -881,22 +891,44 @@ export async function startTerminalStep(chat: SquadChat, id: unknown, briefInput
     context.memory ? `Team memory:\n${context.memory.map(note => `- ${note}`).join('\n')}` : '',
     'Work in this git worktree. Do not commit or push; xDev commits when the run finishes.'
   ].filter(Boolean).join('\n\n');
+  const found = await chat.host?.knowledge?.().catch(() => undefined);
+  const knowledge = found && existsSync(found.root) ? found : undefined;
+  const open = knowledge && cannotClose(knowledge.root, tree.path);
+  const told = open ? undefined : knowledge;
+  const key = knowledge && open ? `${open}:${knowledge.root}` : '';
+  const say = open && !chat.withheld.has(key) ? knowledgeWithheld[open] : undefined;
+  if (say) chat.withheld.add(key);
+  const look = told && chat.host?.fingerprint ? await chat.host.fingerprint(told.root).catch(() => undefined) : undefined;
   await chat.updateRun(record.id, (saved, state) => {
-    Object.assign(saved.steps[index], { brief, status: 'terminal' });
+    Object.assign(saved.steps[index], { brief, status: 'terminal', knowledge: told && look !== undefined ? { root: told.root, look } : undefined });
+    if (say) state.entries.push({ author: 'Squad', text: say });
     state.entries.push({ author: 'Squad', run: record.id, text: `${step.role} continues in a terminal with ${agent.name}. Click Mark step done when you finish.` });
   });
-  return { profile: agent.profile, cwd: tree.path, prompt, system: workerInstructions[step.role], role: step.role, name: agent.name };
+  const given: TerminalKnowledge = told ? { given: true, folder: told.root } : { given: false, reason: open ? knowledgeWithheld[open] : 'No knowledge repository is in use in this window.' };
+  return {
+    profile: agent.profile, cwd: tree.path, prompt, system: told ? `${workerInstructions[step.role]}\n\n${told.context}` : workerInstructions[step.role],
+    role: step.role, name: agent.name, readDirs: told ? [told.root] : [], knowledge: given
+  };
 }
 
-/** Completes a step the user worked on in a terminal. */
+/**
+ * Completes a step the user worked on in a terminal. When the terminal was given the knowledge repository and git now
+ * sees the folder otherwise than when the terminal started, the step says so, as a headless worker's step does.
+ */
 export async function completeStep(chat: SquadChat, id: unknown, summaryInput?: unknown): Promise<void> {
   chat.requireRunIdle(id);
   chat.requireNotChecking(String(id), 'Mark the step done');
   const { record, index, step } = chat.activeRun(id);
-  if (step.status !== 'terminal') throw new Error('Mark a step done only after continuing it in a terminal.');
-  const summary = typeof summaryInput === 'string' && summaryInput.trim() ? summaryInput.trim().slice(0, 2_000) : 'Done in the terminal.';
+  const notTerminal = 'Mark a step done only after continuing it in a terminal.';
+  if (step.status !== 'terminal') throw new Error(notTerminal);
+  const written = typeof summaryInput === 'string' && summaryInput.trim() ? summaryInput.trim().slice(0, 2_000) : 'Done in the terminal.';
+  const kept = step.knowledge;
+  const look = kept && chat.host?.fingerprint ? await chat.host.fingerprint(kept.root).catch(() => undefined) : undefined;
+  const summary = kept && look !== undefined && look !== kept.look ? withNotices(written, [knowledgeChanged(kept.root)]) : written;
   await chat.updateRun(record.id, (saved, state) => {
-    Object.assign(saved.steps[index], { status: 'done', summary, ended: Date.now() });
+    // Git was asked in between: a second Mark step done must not close the step again.
+    if (saved.steps[index].status !== 'terminal') throw new Error(notTerminal);
+    Object.assign(saved.steps[index], { status: 'done', summary, ended: Date.now(), knowledge: undefined });
     state.entries.push({ author: step.role, run: record.id, profile: `${step.profile} · terminal`, text: summary });
   });
   await chat.afterStep(record.id);
