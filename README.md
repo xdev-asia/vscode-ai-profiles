@@ -8,7 +8,7 @@ It also manages Claude Code, Codex, and Gemini CLI accounts, chats with AI provi
 
 ## Installation
 
-Use VS Code **1.95 or later**, or a code-server release that includes VS Code 1.95 or later. Search Extensions for `xdev-asia.xdev-ai`.
+Use VS Code **1.104 or later**, or a code-server release that includes VS Code 1.104 or later. Search Extensions for `xdev-asia.xdev-ai`.
 
 - **VS Code Desktop.** Install from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=xdev-asia.xdev-ai).
 - **VS Code Remote.** Open your remote workspace and install xDev AI under the remote host in the Extensions view.
