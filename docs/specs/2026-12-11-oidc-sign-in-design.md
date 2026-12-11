@@ -1,6 +1,6 @@
 # Sign-in with the company's identity provider design (T5)
 
-Status: spec plan approved on 2026-12-11 with the decisions below; revised after a security review the same day; waits for the reviewer.
+Status: approved by the reviewer on 2026-12-11, after a security review the same day, with the decisions below. Code is written after the reviewer approves its plan.
 
 Roadmap line T5: "Sign-in with the company's identity provider (OIDC), and a record of who read a document." It is built first in Phase T (decision 10 of `docs/specs/2026-12-09-platform-gaps-design.md`).
 
@@ -22,6 +22,11 @@ The answers to the open questions of the first draft (reviewer, 2026-12-11):
 3. **The password of an account that is not an owner's** is deleted when that account is linked to an OIDC identity, not for every account at once.
 4. **No outbound proxy** in T5.
 5. **The trial's Keycloak** runs at `id.xdev.asia`, in namespace `xdev-id`, with realm `xdev`, client `xdev-ops`, and Postgres on `local-path`.
+
+The answers to the open questions of the revised draft (reviewer, 2026-12-11):
+
+1. **Only owners link by hand** (**Là tài khoản…**, **Bỏ liên kết**); an Admin links by setting an email.
+2. **The token endpoint and the keys must be on the issuer's origin** in T5. A provider that keeps them elsewhere (Google) is refused; a list of allowed hosts comes only when the company's provider needs one.
 
 ## Changes after the review of 2026-12-11
 
@@ -527,8 +532,7 @@ Deploying anything there is a separate step that the reviewer approves. The fact
 
 ## Open questions
 
-1. **Who links by hand.** This revision lets only owners use **Là tài khoản…** and **Bỏ liên kết**; an Admin links by setting an email, under `wholly()`. The wider choice is every Admin, under `wholly()`. Recommended: owners only. Moving an identity onto an account hands that account to the person, and a link made by mistake is undone by an owner anyway.
-2. **The token endpoint and the keys on the issuer's origin.** Keycloak fits. Some providers keep them on other hosts (Google's token endpoint is on `oauth2.googleapis.com`) and would be refused. Recommended: accept this for T5, and add a list of allowed hosts only when the company's provider needs one.
+None. The reviewer answered every question on 2026-12-11 (see **Decisions**).
 
 ## Not verified
 
