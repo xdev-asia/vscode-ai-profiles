@@ -422,9 +422,11 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
 
   /**
    * Removes a run with its worktrees. A service of it that nothing may stop (servicesThatCannotStop) refuses the
-   * removal, unless the person chose to leave it running: that choice goes to the chat and the audit log.
+   * removal, unless the person chose to leave it running: `leaveServices` holds the repositories whose service the
+   * question named. One that cannot be stopped now and was not named still refuses it, as the answer may have waited.
+   * The choice goes to the chat and the audit log.
    */
-  async removeRun(id: unknown, options: { leaveServices?: boolean } = {}): Promise<void> {
+  async removeRun(id: unknown, options: { leaveServices?: readonly string[] } = {}): Promise<void> {
     this.requireRunIdle(id);
     this.requireNotChecking(String(id), 'Remove the run');
     const record = this.run(id);
@@ -432,7 +434,8 @@ Return only a JSON object with a "reply" string and a "tasks" array. Each task h
     // One read: which services cannot be stopped, and the stop of the others.
     const config = record.trees?.length && record.services?.some(item => item.started && !item.stopped) ? await this.host?.services?.() : undefined;
     const left = config ? await this.servicesThatCannotStop(record.id, config) : [];
-    if (left.length && options.leaveServices !== true) throw new Error(cannotStopText(left.map(repoName)));
+    const unnamed = left.filter(repo => !options.leaveServices?.includes(repo));
+    if (unnamed.length) throw new Error(cannotStopText(unnamed.map(repoName)));
     if (record.trees?.length) {
       if (!this.host) throw new Error('Claude Code workers are not available here.');
       if (!left.length) await this.stopServices(record.id, undefined, undefined, config);

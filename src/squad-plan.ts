@@ -13,9 +13,10 @@ import { suggestRepository } from './squad-codegraph';
 import { workerEffort, workerEfforts, workerModel } from './squad-worker';
 import { terminalProfileId, type TerminalProfile, type TerminalProvider } from './terminal-profiles';
 import { workflowStage } from './workflow';
+import { noRoomText } from './command-agreement';
 import type { SquadChat } from './squad-chat';
 import {
-  addGate, approvers, chatPromptLimit, claudeAgent, claudeAlias, disposableRun, inVsCode, responseLimit, runLimit, runTitle, shorten, usableAccounts, venvNotes, workerCli,
+  addGate, approvers, chatPromptLimit, claudeAgent, claudeAlias, disposableRun, inVsCode, responseLimit, runLimit, runName, runTitle, shorten, usableAccounts, venvNotes, workerCli,
   workerRoles, type ActiveRun, type Agent, type GateOrigin, type Job, type LeadSession, type Plan, type RunRecord, type RunTree, type SquadOptions, type StartedRun,
   type Thread, type WorkerRole
 } from './squad-types';
@@ -356,6 +357,11 @@ export async function approve(chat: SquadChat, id: unknown, signal?: AbortSignal
   if (groups.length > runLimit || overflow.some(old => !disposableRun(old))) {
     throw new Error(`Squad keeps ${runLimit} runs per project. Push, merge, or remove an older run before approving ${groups.length > 1 ? `a plan with ${groups.length} parallel tasks` : 'another plan'}.`);
   }
+  // Nor does a run with a service that xDev AI may not stop: removing it for room would leave the service running unseen.
+  for (const old of overflow) {
+    const left = await chat.servicesThatCannotStop(old.id);
+    if (left.length) throw new Error(`${noRoomText(runLimit, runName(old), left.map(repoName))} The plan stays pending.`);
+  }
   if (groups.some(group => targetsOf(group).length)) await chat.host?.checkDisk?.();
 
   return chat.launch('Preparing the run…', signal, state => {
@@ -371,6 +377,13 @@ export async function approve(chat: SquadChat, id: unknown, signal?: AbortSignal
       completeStage(state, workflow, planResult(plan, jobs), 'auto');
     };
     for (const old of overflow) await chat.disposeRun(old);
+    // A run that did not make room after all (its service could not be stopped by now, or it is in use) is never cut
+    // from the list of runs: nothing is made, and the plan is pending again.
+    const stayed = overflow.find(old => chat.run(old.id));
+    if (stayed) {
+      await chat.write(state => { state.plan ??= plan; }, run);
+      throw new Error(`${await noRoomFrom(chat, stayed)} Nothing was made; the plan stays pending.`);
+    }
     const records: RunRecord[] = [];
     const batch = groups.length > 1 ? randomUUID() : undefined;
     const made: RunTree[] = [];
@@ -449,6 +462,13 @@ export async function discard(chat: SquadChat, id: unknown): Promise<void> {
     if (state.workflow?.planId === plan.id) state.workflow.planId = undefined;
     state.entries.push({ author: 'Squad', text: 'Plan discarded.' });
   });
+}
+
+/** Why a run that was to make room for a new one is still there after its clean-up. */
+export async function noRoomFrom(chat: SquadChat, record: RunRecord): Promise<string> {
+  const left = await chat.servicesThatCannotStop(record.id).catch(() => []);
+  return left.length ? noRoomText(runLimit, runName(record), left.map(repoName))
+    : `Squad keeps ${runLimit} runs per project, and the run “${runName(record)}” did not make room: it is in use, its work is no longer merged or pushed, or the setting of its service could not be read.`;
 }
 
 export function requirePlan(chat: SquadChat, id: unknown): Plan {

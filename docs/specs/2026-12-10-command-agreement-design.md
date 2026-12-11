@@ -255,7 +255,7 @@ The first pull request (`feat/command-agreement-services`) builds parts 1 to 11 
 The branch is merged with the S5 split, so the code is not where the table **Files and symbols to change** puts it:
 
 - The service functions (`serviceFor`, `startService`, `serviceForChecks`, `stopServices`) and the step are in `src/squad-run.ts`.
-- `forgetSetup()` is in `src/squad-plan.ts`.
+- `forgetSetup()`, and the check of approving that a run can make room, are in `src/squad-plan.ts`; the same check of combining is in `src/squad-merge.ts`.
 - `RunService`, `ServicesConfig` and `WorkerHost` are in `src/squad-types.ts`.
 - `removeRun`, `cleanRun`, `disposeRun` and `servicesThatCannotStop` stay in `src/squad-chat.ts`.
 - The host's `services:` is in `src/squad-host.ts`, `preflightFacts()` in `src/squad-settings.ts`, and the Remove dialog in `src/squad-messages.ts`.
@@ -263,7 +263,7 @@ The branch is merged with the S5 split, so the code is not where the table **Fil
 
 **Differences**
 
-- `registerCommandAgreement(context, squad, audit, changed)` also takes the Squad chat, as `registerKnowledge` does. It sets `squad.commandAgreement`, which the MCP tools use; it lists the running services for the withdraw question; and it calls `squad.forgetSetup()` (`src/squad-plan.ts`), the new way to drop the kept findings of the pending plan.
+- `registerCommandAgreement(context, squad, audit, changed)` also takes the Squad chat, as `registerKnowledge` does. It sets `squad.commandAgreement`, which the MCP tools use; it lists the running services for the withdraw question, those without a kept `stop` apart (after withdrawing, nothing may stop them); and it calls `squad.forgetSetup()` (`src/squad-plan.ts`), the new way to drop the kept findings of the pending plan.
 - `WorkerHost.services()` (`src/squad-types.ts`) may return a promise, because the key of the hashes is read from `context.secrets`. Its answer, `ServicesConfig`, holds `agreement(repo)` next to `trusted` and `setting`, from the same read. A host without `agreement` (the tests, an older host) has only the person's own entries. A host with it that gives no state for an entry that `readService()` accepts is treated as `needed`, so a gap between the two readers runs nothing.
 - `serviceEnv()` is gone. `startService()` (`src/squad-run.ts`) returns the variables of the read whose commands it ran, and the step and the checks use those.
 - `PreflightRepo` has `serviceChanged` as well as `serviceAgreement`, so that the finding can name the parts. `preflightFacts()` (`src/squad-settings.ts`) fills both with `agreementFacts()` from one `serviceCommands()` read. The `services:` of the host (`squadHost()` in `src/squad-host.ts`) is `serviceCommands`, in `src/command-agreement-command.ts`, where `inspect()` is used.
@@ -272,7 +272,7 @@ The branch is merged with the S5 split, so the code is not where the table **Fil
 
 **Choices where the text is silent**
 
-- **The key.** The hash key is 32 random bytes in `context.secrets` under `xdevAi.commands.hashKey`. It is made only when the setting has an entry. It is read back after it is stored, so two windows that start together use one key. A key that cannot be read is replaced by one for the window only, so every value looks changed and the person is asked again.
+- **The key.** The hash key is 32 random bytes in `context.secrets` under `xdevAi.commands.hashKey`. It is made only when the setting has an entry. A read waits for the key first, then reads the setting, its workspace levels, the store and the folders with no wait between them, so they are of one moment: a setting read before the wait and its levels after it could make an entry that left the workspace file meanwhile look like the person's own. It is read back after it is stored, so two windows that start together use one key. A key that cannot be read is replaced by one for the window only, so every value looks changed and the person is asked again.
 - **Asking.** There is one modal dialog per repository, with the button **Agree**. Closing one keeps nothing for it and goes on to the next.
 - **The warning.** It is a notice with the button **Review Service Commands**. It is said once per state of each entry: when the window starts, after a change of the setting, and when trust is granted. An untrusted workspace says nothing.
 - **A removed entry.** Its agreement is deleted from the store when the warning is worked out (part 9: "A removed entry is forgotten"). A change of the setting also drops the kept findings of the pending plan.
@@ -281,15 +281,17 @@ The branch is merged with the S5 split, so the code is not where the table **Fil
 - **A service with no `stop` that may run.**
   - Finish keeps its record running, and `services[].problem` and the chat say: "The service of <repository> was left running: it was started before xDev AI kept the stop command of a service …".
   - `SquadChat.servicesThatCannotStop(id)` is public. The Remove dialog (`src/squad-messages.ts`) and `xdev_squad_remove_run` (`src/mcp-squad-run.ts`) ask it before the confirmation.
-  - `removeRun(id, { leaveServices: true })` stops the other services of the run and not this one. It writes a chat entry ("As you chose, the service of … was left running …") and the audit entry `services_left_running` with the run and the repositories.
-  - `cleanRun()` is refused with the same sentence. `disposeRun()` leaves the run in place. A plan approved while the list of runs is full can then keep one run more than `runLimit`.
+  - `removeRun(id, { leaveServices: [repositories] })` stops the other services of the run and not the ones named. The names are those the question showed: a service that cannot be stopped by the time of the yes and was not named refuses the removal with the sentence above. It writes a chat entry ("As you chose, the service of … was left running …") and the audit entry `services_left_running` with the run and the repositories.
+  - `cleanRun()` is refused with the same sentence. `disposeRun()` leaves the run in place.
+  - Such a run never makes room for a new one, and no run is cut from the list of runs. Approving a plan whose room it would make is refused with `noRoomText()` (it names the run and the repository, and how to agree or remove the run leaving the service running), and the plan stays pending. Combining takes the next run that may be removed, or is refused the same way. A run that could make room when the action was checked and could not by its clean-up (the agreement was withdrawn in between, or the run is in use) stops the action before anything is made: the plan is pending again, or nothing is combined.
 - **MCP.**
   - Following the rule that every feature can be controlled through MCP, there are two more tools. `xdev_squad_service_commands` (Squad level `read`) gives the state of each repository's entry, without command text. `xdev_squad_withdraw_commands` (`run`, through `afterYes()`) withdraws as the command does.
   - `xdev_squad_agree_commands` takes an optional `repo`. Without it, it asks for the only repository that waits. It refuses a question longer than 4,000 characters only when the yes is given in the client; in VS Code the dialog shows it whole.
-  - With `leaveServices: true`, `xdev_squad_remove_run` uses the button **Remove and leave the service running**.
+  - With `leaveServices: true`, `xdev_squad_remove_run` uses the button **Remove and leave the service running**. Its yes leaves running only the services its confirmation named; they are logged as `leftRunning` with the arguments.
 - **`xdev_settings_set`.**
   - "Shown whole" (`servicesShownWhole()`) uses the 200-character cut of `quoted()` for the key, each command and each variable name that is not a plain name. The 2,500-character block limit already refuses the call.
-  - After the yes, an entry is agreed to only when the entry in effect is exactly the one written: an own entry, an entry already agreed to and a refused entry are skipped.
+  - The command block has a `folder:` line for each repository of the workspace with an entry in the value (`folderLines()`), because the folder is part of what is agreed to (part 1). The block with those lines must fit the 60-line and 2,500-character limits. When it does not, or when no repository of the workspace has an entry in the value, the yes changes the setting and agrees to nothing.
+  - After the yes, an entry is agreed to only when the entry in effect is exactly the one written, in the folder that was shown: an own entry, an entry already agreed to and a refused entry are skipped.
   - The result has `agreedTo` with the repositories.
 - **Names in sentences.** The chat, the step summary and the remove refusal call the first folder "workspace" (`repoName()`), as the existing service sentences do. The dialog, the warning and the preflight finding say "the workspace folder".
 - **Audit.** `commands_agree` holds the setting, the repository, the folder, the three commands and the names of the variables. `commands_withdraw` holds the setting and the repositories. Each has source `user` or `mcp`. The MCP tools are logged under their own names with `{ repo }` only.

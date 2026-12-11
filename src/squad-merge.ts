@@ -10,6 +10,8 @@ import type { FileChange, PushResult } from './squad-worktree';
 import { terminalProfileId } from './terminal-profiles';
 import type { RunGate } from './workflow';
 import type { SquadChat } from './squad-chat';
+import { noRoomText } from './command-agreement';
+import { noRoomFrom } from './squad-plan';
 import {
   addGate, claudeAgent, disposableRun, gitAnswer, inVsCode, runLimit, runName, shorten, type CombinedRun, type GateOrigin, type RunRecord, type RunStep, type RunTree,
   type StartedRun, type Thread, type WorkerHost
@@ -49,17 +51,32 @@ export async function combine(chat: SquadChat, input: unknown, signal?: AbortSig
   if (!chat.host || !mergeBranch) throw new Error('This window cannot combine runs.');
   const host = chat.host;
   const targets = [...new Set(sources.flatMap(record => (record.trees ?? []).filter(tree => tree.commit).map(tree => tree.target)))];
-  // The combined run is one more run. When the list is full, the oldest run whose work is merged or pushed makes room.
+  // The combined run is one more run. When the list is full, the oldest run whose work is merged or pushed makes room,
+  // unless it has a service that xDev AI may not stop: then the next one does.
   const kept = chat.read().runs ?? [];
-  const spare = kept.length >= runLimit ? [...kept].reverse().find(old => !ids.includes(old.id) && disposableRun(old)) : undefined;
-  if (kept.length >= runLimit && !spare) {
-    throw new Error(`Squad keeps ${runLimit} runs per project. Push, merge, or remove an older run before combining.`);
+  let spare: RunRecord | undefined;
+  let blocked: string | undefined;
+  if (kept.length >= runLimit) {
+    for (const old of [...kept].reverse()) {
+      if (ids.includes(old.id) || !disposableRun(old)) continue;
+      const left = await chat.servicesThatCannotStop(old.id);
+      if (!left.length) {
+        spare = old;
+        break;
+      }
+      blocked ??= noRoomText(runLimit, runName(old), left.map(repoName));
+    }
+    if (!spare) throw new Error(blocked ? `${blocked} Nothing was combined.` : `Squad keeps ${runLimit} runs per project. Push, merge, or remove an older run before combining.`);
   }
   await host.checkDisk?.();
   const directory = await chat.directory();
 
   return chat.launch(`Combining ${sources.length} runs…`, signal, () => undefined, async run => {
-    if (spare) await chat.disposeRun(spare);
+    if (spare) {
+      await chat.disposeRun(spare);
+      // A run that did not make room after all is never cut from the list of runs: nothing is made.
+      if (chat.run(spare.id)) throw new Error(`${await noRoomFrom(chat, spare)} Nothing was combined.`);
+    }
     const runId = randomUUID();
     const trees: RunTree[] = [];
     const results: CombinedRun[] = sources.map(record => ({ run: record.id, title: runName(record), branch: record.trees?.find(tree => tree.commit)?.branch ?? '', merged: false }));

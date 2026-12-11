@@ -1808,15 +1808,19 @@ test('a service started before stops were kept, whose entry is not agreed to: Fi
   assert.equal(chat.snapshot().runs.length, 0);
 });
 
-test('Remove and leave the service running removes the run, runs no stop, and is said in the chat and the audit log', async t => {
+test('Remove and leave the service running removes the run, runs no stop, and is said in the chat and the audit log; only the services the question named are left', async t => {
   const now = { state: 'agreed' };
   const audited = [];
   const { chat, calls, runId, entries } = await serviceRun(t, { setting: database, hostExtra: { services: agreedTo(now), audit: (...entry) => audited.push(entry) } });
   await (await chat.runStep(runId)).finished;
   await chat.write(state => { delete state.runs[0].services[0].stop; });
   now.state = 'changed';
-  await assert.rejects(chat.removeRun(runId, { leaveServices: false }), /cannot stop it/);
-  await chat.removeRun(runId, { leaveServices: true });
+  await assert.rejects(chat.removeRun(runId), /cannot stop it/);
+  await assert.rejects(chat.removeRun(runId, { leaveServices: [] }), /cannot stop it/);
+  // The question named another repository: by the yes this one cannot be stopped either, so the removal is refused.
+  await assert.rejects(chat.removeRun(runId, { leaveServices: ['api'] }), /: The service of workspace is still running and its commands are not agreed to on this computer/);
+  assert.equal(chat.snapshot().runs.length, 1);
+  await chat.removeRun(runId, { leaveServices: ['.'] });
   assert.equal(chat.snapshot().runs.length, 0);
   assert.equal(stops(calls), 0);
   assert.ok(entries().some(text => /^As you chose, the service of workspace was left running/.test(text)), entries().join('\n'));

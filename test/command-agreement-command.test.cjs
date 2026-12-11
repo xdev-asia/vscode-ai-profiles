@@ -258,9 +258,10 @@ test('an entry of the user settings runs without a question, also next to a work
   assert.equal(await folder.state('api'), 'needed');
 });
 
-test('withdrawing names the running services, clears the store and writes the audit entry; every entry is needed again', { timeout: 30_000 }, async t => {
+test('withdrawing names the running services, those without a kept stop apart, clears the store and writes the audit entry; every entry is needed again', { timeout: 30_000 }, async t => {
   const base = workspace(t);
-  const runs = [{ services: [{ repo: 'api', started: 1, stop: 'docker compose rm -sf db' }, { repo: 'web', started: 1, stopped: 2 }] }];
+  // The second run's service was started by an older xDev AI: no stop was kept for it.
+  const runs = [{ services: [{ repo: 'api', started: 1, stop: 'docker compose rm -sf db' }, { repo: 'web', started: 1, stopped: 2 }] }, { services: [{ repo: 'api', started: 3 }] }];
   const window = open(t, base, { workspace: { [setting]: { api, web } }, runs });
   await window.settled();
   window.answer = (_message, buttons) => buttons[0];
@@ -272,6 +273,7 @@ test('withdrawing names the running services, clears the store and writes the au
   const asked = window.dialogs().at(-1);
   assert.equal(asked.message, 'Withdraw the agreement to the service commands of this workspace?');
   assert.match(asked.detail, /Running now: the service of “api”\. Each keeps the stop command it was started with, which still runs/);
+  assert.match(asked.detail, /\n\nRunning now, started by an earlier version of xDev AI that kept no stop command: the service of “api”\. After withdrawing, xDev AI cannot stop it until a person here agrees to its commands again; removing its run then asks to leave it running\.$/);
   assert.doesNotMatch(asked.detail, /service of “web”/, 'a stopped service is not running');
   assert.deepEqual(Object.keys(window.agreed()).sort(), ['api', 'web'], 'closing withdraws nothing');
 
@@ -304,15 +306,38 @@ test('for MCP: the text agreed to is read again before it is kept, and a written
 
   // xdev_settings_set wrote a value: only the entries now in effect as written are agreed.
   const written = { api, web };
+  // The confirmation shows the folder of each repository, which is part of what is agreed to.
+  const shown = await window.agreement.folders(written);
+  assert.deepEqual(shown.map(item => [item.repo, item.key, item.folder]).sort(), [['api', 'api', join(base, 'api')], ['web', 'web', join(base, 'web')]]);
+  assert.deepEqual(await window.agreement.folders({ elsewhere: web }), [], 'an entry of no repository here has no folder');
   window.set('workspace', { api, web: { ...web, start: 'npm run other' } });
-  assert.deepEqual(await window.agreement.agreeWritten(written, 'mcp'), [], 'web is not in effect as it was shown');
+  assert.deepEqual(await window.agreement.agreeWritten(written, shown, 'mcp'), [], 'web is not in effect as it was shown');
   window.set('workspace', written);
-  assert.deepEqual(await window.agreement.agreeWritten(written, 'mcp'), ['web']);
+  assert.deepEqual(await window.agreement.agreeWritten(written, [], 'mcp'), [], 'no folder was shown');
+  assert.deepEqual(await window.agreement.agreeWritten(written, shown.map(item => ({ ...item, folder: join(base, 'other') })), 'mcp'), [], 'another folder was shown');
+  assert.equal(await window.state('web'), 'needed');
+  assert.deepEqual(await window.agreement.agreeWritten(written, shown, 'mcp'), ['web']);
   assert.equal(await window.state('web'), 'agreed');
   // An own entry needs nothing, and a refused one is never agreed to.
   window.set('workspace', { web: { start: 'npm run serve', env: { PATH: '/x' } } });
-  assert.deepEqual(await window.agreement.agreeWritten({ web: { start: 'npm run serve', env: { PATH: '/x' } } }, 'mcp'), []);
+  const refused = { web: { start: 'npm run serve', env: { PATH: '/x' } } };
+  assert.deepEqual(await window.agreement.agreeWritten(refused, await window.agreement.folders(refused), 'mcp'), []);
   assert.deepEqual(await window.agreement.list(), [], 'a refused entry has no state');
+});
+
+test('one read is of one moment: an entry removed from the workspace file while the key loads is not read as the person\'s own', { timeout: 30_000 }, async t => {
+  const base = workspace(t);
+  let release;
+  const loading = new Promise(resolve => { release = resolve; });
+  // The secret storage answers only when the test says so, as a slow keychain does at the first read of a window.
+  const window = open(t, base, { workspace: { [setting]: { api } }, secrets: { get: () => loading, set: () => undefined } });
+  const reading = window.serviceCommands();
+  window.set('workspace', undefined);
+  release(undefined);
+  const now = await reading;
+  assert.deepEqual(now.setting, {}, 'the setting is read after the key, with its levels');
+  assert.equal(now.agreement('api'), undefined);
+  await window.settled();
 });
 
 test('an untrusted workspace says nothing and cannot be reviewed', { timeout: 30_000 }, async t => {

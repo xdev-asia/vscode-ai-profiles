@@ -3,8 +3,8 @@ import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { basename, join, relative } from 'node:path';
 import {
-  agreementText, readServiceProblem, repositoryLabel, partsText, serviceAgreement, servicesSetting, serviceTerms, storedSetting,
-  type AgreedService, type AgreementState, type InspectedSetting, type PendingAgreement, type ServiceAgreement, type SquadCommandAgreement
+  agreementText, readServiceProblem, repositoryLabel, partsText, samePath, serviceAgreement, servicesSetting, serviceTerms, storedSetting,
+  type WrittenFolder, type AgreedService, type AgreementState, type InspectedSetting, type PendingAgreement, type ServiceAgreement, type SquadCommandAgreement
 } from './command-agreement';
 import { labelRoots, resolveRepository, workspaceRepositories, type LabeledRoot } from './squad-codegraph';
 import { serviceEntry } from './squad-services';
@@ -97,14 +97,19 @@ interface Reading {
 }
 
 async function reading(): Promise<Reading> {
-  const setting = vscode.workspace.getConfiguration('xdevAi.squad').get<unknown>('services') ?? {};
-  // No entry, no hash: the key is made only when there is something to keep.
-  const key = setting && typeof setting === 'object' && Object.keys(setting).length ? await hashKey() : new Uint8Array(0);
+  const services = () => vscode.workspace.getConfiguration('xdevAi.squad').get<unknown>('services') ?? {};
+  const first = services();
+  // No entry, no hash: the key is made only when there is something to keep. It is awaited before the read, so that
+  // the setting, its workspace levels, the store and the folders are of one moment: a setting read before the wait
+  // and its levels after it could make an entry from a workspace file look like the person's own.
+  const key = first && typeof first === 'object' && Object.keys(first).length ? await hashKey() : new Uint8Array(0);
+  const setting = services();
   const list = inspected();
   const store = state?.get<unknown>(agreedKey);
   const places = roots();
+  const trusted = vscode.workspace.isTrusted;
   return {
-    trusted: vscode.workspace.isTrusted, setting, list, places, key,
+    trusted, setting, list, places, key,
     of: repo => serviceAgreement({ setting, inspected: list, repo, root: resolveRepository(places, repo), store, key })
   };
 }
@@ -134,9 +139,14 @@ function waits(found: ServiceAgreement | undefined): found is ServiceAgreement &
   return found?.state.state === 'needed' || found?.state.state === 'changed';
 }
 
-/** The repositories whose service the runs of this workspace have running now. */
-function running(runs: readonly Pick<RunRecord, 'services'>[]): string[] {
-  return [...new Set(runs.flatMap(run => (run.services ?? []).filter(item => item.started && !item.stopped).map(item => item.repo)))];
+/**
+ * The repositories whose service the runs of this workspace have running now: `kept` with the stop command it was
+ * started with, `bare` without one, as a version before the agreement to service commands started it.
+ */
+function running(runs: readonly Pick<RunRecord, 'services'>[]): { kept: string[]; bare: string[] } {
+  const open = runs.flatMap(run => (run.services ?? []).filter(item => item.started && !item.stopped));
+  const of = (items: typeof open) => [...new Set(items.map(item => item.repo))];
+  return { kept: of(open.filter(item => item.stop !== undefined)), bare: of(open.filter(item => item.stop === undefined)) };
 }
 
 /**
@@ -199,7 +209,15 @@ export function registerCommandAgreement(
       void warn();
       return true;
     },
-    async agreeWritten(value, via) {
+    async folders(value) {
+      const places = roots();
+      return (await repositories(value)).flatMap((repo): WrittenFolder[] => {
+        const entry = serviceEntry(value, repo);
+        const folder = resolveRepository(places, repo);
+        return entry && folder ? [{ repo, key: entry.key, folder }] : [];
+      });
+    },
+    async agreeWritten(value, folders, via) {
       const now = await reading();
       const agreed: string[] = [];
       for (const repo of await repositories(value)) {
@@ -207,6 +225,9 @@ export function registerCommandAgreement(
         const found = now.of(repo);
         // An own entry needs nothing, and one agreed to as it is has nothing to add.
         if (!shown || readServiceProblem(value, repo) || !found || found.state.state === 'own' || found.state.state === 'agreed') continue;
+        // The folder is part of what is agreed to: only the one the confirmation showed for this repository.
+        const folder = folders.find(item => item.repo === repo)?.folder;
+        if (!folder || !samePath(folder, found.terms.root)) continue;
         // The entry in effect must be the one the confirmation showed, whatever else the settings hold.
         const terms = serviceTerms(shown.entry, found.terms.root, now.key);
         if (!terms || JSON.stringify(terms) !== JSON.stringify(found.terms)) continue;
@@ -222,12 +243,15 @@ export function registerCommandAgreement(
     async withdrawal() {
       const agreed = Object.keys(storedSetting(state?.get<unknown>(agreedKey)));
       const up = running(squad.snapshot().runs);
+      // A service without a kept stop is stopped with the agreed entry's stop: after withdrawing, with none.
+      const stranded = up.bare.filter(repo => agreed.includes(repo));
       return {
         agreed,
         title: 'Withdraw the agreement to the service commands of this workspace?',
         detail: `${agreed.length ? `Agreed to now on this computer: ${agreed.map(repositoryLabel).join(', ')}.` : 'Nothing is agreed to now.'} `
           + 'Afterwards no service command that comes from the workspace settings runs until a person here reads it and agrees again. Entries of your own user settings run as before.'
-          + (up.length ? `\n\nRunning now: the service of ${up.map(repositoryLabel).join(', ')}. Each keeps the stop command it was started with, which still runs when its run is finished or removed.` : '')
+          + (up.kept.length ? `\n\nRunning now: the service of ${up.kept.map(repositoryLabel).join(', ')}. Each keeps the stop command it was started with, which still runs when its run is finished or removed.` : '')
+          + (stranded.length ? `\n\nRunning now, started by an earlier version of xDev AI that kept no stop command: the service of ${stranded.map(repositoryLabel).join(', ')}. After withdrawing, xDev AI cannot stop it until a person here agrees to its commands again; removing its run then asks to leave it running.` : '')
       };
     },
     async withdraw(via) {

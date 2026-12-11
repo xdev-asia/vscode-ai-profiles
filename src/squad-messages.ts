@@ -177,13 +177,15 @@ export async function receiveViewMessage(view: MessageView, input: unknown): Pro
         const remove = branch ? (trees.length > 1 ? 'Remove worktrees' : 'Remove worktree') : 'Remove run';
         const pushed = trees.filter(tree => tree.pushed).map(tree => tree.target);
         // A service that nothing may stop: Remove is refused, and leaving it running is a second, explicit choice.
-        const left = (await view.teamChat.servicesThatCannotStop(run.id)).map(repoName);
+        const cannotStop = await view.teamChat.servicesThatCannotStop(run.id);
+        const left = cannotStop.map(repoName);
         const answer = await vscode.window.showWarningMessage(branch ? `Remove the ${trees.length > 1 ? `${trees.length} worktrees` : 'worktree'} and local branch ${branch}?` : 'Remove this run?', {
           modal: true,
           detail: `${branch ? `Unmerged local changes on this branch are deleted.${pushed.length ? ' Branches already pushed stay on the remote.' : ''}` : 'Its replies stay in the chat.'}${left.length ? `\n\n${cannotStopText(left)}` : ''}`
         }, remove, ...(left.length ? [leaveRunningLabel] : []));
         if (answer === remove) await view.teamChat.removeRun(run.id);
-        else if (answer === leaveRunningLabel && left.length) await view.teamChat.removeRun(run.id, { leaveServices: true });
+        // Only the services the question named are left running.
+        else if (answer === leaveRunningLabel && left.length) await view.teamChat.removeRun(run.id, { leaveServices: cannotStop });
         return;
       }
       case 'settings':

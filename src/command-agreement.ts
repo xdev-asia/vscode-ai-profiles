@@ -238,6 +238,14 @@ export function cannotStopText(where: readonly string[]): string {
 /** The second choice of Remove. */
 export const leaveRunningLabel = 'Remove and leave the service running';
 
+/**
+ * Why a new run, or a combined run, has no room: the run that would make room has a service that no stop that may
+ * run is known for. Squad never removes that run for room, nor cuts it from the list of runs.
+ */
+export function noRoomText(limit: number, run: string, where: readonly string[]): string {
+  return `Squad keeps ${limit} runs per project, and the run that would make room, “${run}”, cannot be removed: the service of ${where.join(', ')} is still running and its commands are not agreed to on this computer, so xDev AI cannot stop it. Agree with “xDev AI: Review Service Commands”, or remove that run with “${leaveRunningLabel}”.`;
+}
+
 /** Said in the confirmation of xdev_settings_set, inside the command block, when its yes is also the agreement. */
 export const settingAgreementSentence = 'Your yes is also this computer\'s agreement to run them.';
 
@@ -259,6 +267,17 @@ export function servicesShownWhole(value: unknown): boolean {
     const env = record.env && typeof record.env === 'object' && !Array.isArray(record.env) ? Object.keys(record.env) : [];
     return env.every(name => plainName.test(name) || whole(name));
   });
+}
+
+/** A repository with an entry of a value xdev_settings_set writes, the key of that entry, and the folder it runs in. */
+export interface WrittenFolder { repo: string; key: string; folder: string }
+
+/**
+ * The lines of the confirmation of xdev_settings_set that name the folder of each entry, which is part of what is agreed
+ * to (part 1). A repository whose folder is not shown is not agreed to.
+ */
+export function folderLines(folders: readonly WrittenFolder[]): string[] {
+  return folders.map(item => `${JSON.stringify(item.key)} folder: ${item.folder}`);
 }
 
 /** The longest text of a question an MCP client is shown whole (`detail` of a confirmation in src/mcp.ts). */
@@ -287,11 +306,13 @@ export interface SquadCommandAgreement {
   pending(): Promise<PendingAgreement[]>;
   /** Keeps the agreement for one repository when its entry still has `shown`; false, and nothing kept, when it differs. */
   agree(repo: string, shown: AgreedService, via: 'user' | 'mcp'): Promise<boolean>;
+  /** The repositories of the workspace with an entry in `value`, and the folder each runs in: what the confirmation shows. */
+  folders(value: unknown): Promise<WrittenFolder[]>;
   /**
    * After xdev_settings_set wrote `value` to xdevAi.squad.services: keeps the agreement for each entry of `value` that is
-   * now in effect exactly as shown. Returns the repositories agreed to.
+   * now in effect exactly as shown, in the folder `folders` showed for it. Returns the repositories agreed to.
    */
-  agreeWritten(value: unknown, via: 'user' | 'mcp'): Promise<string[]>;
+  agreeWritten(value: unknown, folders: readonly WrittenFolder[], via: 'user' | 'mcp'): Promise<string[]>;
   /** The question of withdrawing: what it names. */
   withdrawal(): Promise<{ title: string; detail: string; agreed: string[] }>;
   /** Clears every agreement of this workspace. */
