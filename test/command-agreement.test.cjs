@@ -123,3 +123,147 @@ test('the confirmation of xdev_settings_set shows a value whole only when no lin
   assert.equal(servicesShownWhole(null), false);
   assert.equal(servicesShownWhole([]), false);
 });
+
+// The worktree set-up and check commands (command-agreement-lists.ts): an entry is the list of one repository.
+const {
+  listAgreement, listAgreementText, listChanges, setupCommandsOf, setupLists, storedLists, writtenList
+} = require('../dist/command-agreement-lists.js');
+const { listShownWhole } = require('../dist/command-agreement.js');
+
+/** The settings as get() gives them: none set unless given. */
+const settingsOf = (given = {}) => ({
+  worktreeSetupCommands: [], verifyCommands: [], repositoryVerifyCommands: {}, workerAllowedCommands: [], repositoryAllowedCommands: {}, ...given
+});
+/** The workspace levels: `workspace` holds the values of the workspace settings, `folder` those of the first folder's own. */
+const levelsOf = (workspace = {}, folder = {}) => Object.fromEntries(Object.keys(settingsOf()).map(name =>
+  [name, [{ workspaceValue: workspace[name] }, { workspaceFolderValue: folder[name] }]]));
+const list = (kind, { repo = '.', settings = {}, workspace = settings, folder = {}, kept, at = root, otherLabels = [], trusted = true, platform } = {}) =>
+  listAgreement({ kind, repo, root: at, trusted, otherLabels, settings: settingsOf(settings), levels: levelsOf(workspace, folder), store: kept, platform });
+const keptList = (kind, repo, terms) => ({ [kind === 'setup' ? 'xdevAi.squad.worktreeSetupCommands' : 'xdevAi.sdlc.verifyCommands']: { [repo]: terms } });
+
+test('the checks from a workspace file need the agreement, whichever setting supplies them; the person\'s own do not, also next to a workspace list for another repository', () => {
+  // xdevAi.sdlc.verifyCommands from the workspace settings.
+  const shared = list('checks', { settings: { verifyCommands: ['npm test', { cwd: 'api', command: 'pytest' }] } });
+  assert.deepEqual([shared.state.state, shared.from, shared.source, shared.terms], ['needed', 'xdevAi.sdlc.verifyCommands', 'workspace', { root, commands: ['npm test', 'cd api && pytest'] }]);
+  // The same in the user settings only: the person's own.
+  assert.equal(list('checks', { settings: { verifyCommands: ['npm test'] }, workspace: {} }).state.state, 'own');
+  // A repository's own list from the workspace replaces the user's verify commands, and is the workspace's.
+  const own = list('checks', { repo: 'api', settings: { verifyCommands: ['npm test'], repositoryVerifyCommands: { api: ['pytest'] } }, workspace: { repositoryVerifyCommands: { api: ['pytest'] } } });
+  assert.deepEqual([own.state.state, own.from, own.terms.commands], ['needed', 'xdevAi.sdlc.repositoryVerifyCommands["api"]', ['pytest']]);
+  // A workspace list for another repository leaves the user's verify commands of this one the person's own.
+  assert.equal(list('checks', { repo: 'web', settings: { verifyCommands: ['npm test'], repositoryVerifyCommands: { api: ['pytest'] } }, workspace: { repositoryVerifyCommands: { api: ['pytest'] } } }).state.state, 'own');
+  // A user list of its own stands next to workspace verify commands, and a folder's own settings count as the workspace.
+  assert.equal(list('checks', { repo: 'api', settings: { verifyCommands: ['npm test'], repositoryVerifyCommands: { api: ['pytest'] } }, workspace: { verifyCommands: ['npm test'] } }).state.state, 'own');
+  assert.equal(list('checks', { settings: { verifyCommands: ['npm test'] }, workspace: {}, folder: { verifyCommands: ['npm test'] } }).state.state, 'needed');
+  // No command, or an untrusted workspace: no state, as nothing runs.
+  assert.equal(list('checks', {}), undefined);
+  assert.equal(list('checks', { settings: { repositoryVerifyCommands: { '.': [] }, verifyCommands: ['npm test'] } }), undefined);
+  assert.equal(list('checks', { settings: { verifyCommands: ['npm test'] }, trusted: false }), undefined);
+});
+
+test('while the verify commands are empty, the allowed commands that look like checks are the checks: a new one of that kind asks again, another command does not', () => {
+  const allowed = ['git log', 'npm test'];
+  const first = list('checks', { settings: { workerAllowedCommands: allowed } });
+  assert.deepEqual([first.state.state, first.source, first.from, first.terms.commands], ['needed', 'allowed', 'xdevAi.squad.workerAllowedCommands', ['npm test']]);
+  const kept = keptList('checks', '.', first.terms);
+  assert.equal(list('checks', { settings: { workerAllowedCommands: allowed }, kept }).state.state, 'agreed');
+  assert.equal(list('checks', { settings: { workerAllowedCommands: [...allowed, 'npm run dev'] }, kept }).state.state, 'agreed', 'not a check');
+  assert.deepEqual(list('checks', { settings: { workerAllowedCommands: [...allowed, 'npm run lint'] }, kept }).state, { state: 'changed', changed: ['commands'] });
+  // The user's allowed commands with an empty verify list in the workspace: the workspace chose them, so they ask.
+  assert.equal(list('checks', { settings: { workerAllowedCommands: allowed }, workspace: { verifyCommands: [] } }).state.state, 'needed');
+  assert.equal(list('checks', { settings: { workerAllowedCommands: allowed }, workspace: {} }).state.state, 'own');
+  // Once the verify commands are set, they are the checks, and the allowed commands of the workspace decide nothing.
+  assert.equal(list('checks', { settings: { workerAllowedCommands: allowed, verifyCommands: ['npm test'] }, workspace: { workerAllowedCommands: allowed } }).state.state, 'own');
+});
+
+test('a workspace key that holds no list still decides: VS Code joins the user and the workspace key by key, so it replaces the person\'s list of that key', () => {
+  const defaults = ['npm test', 'npm run build', 'npm run lint'];
+  for (const odd of [null, 'x', {}]) {
+    const named = JSON.stringify(odd);
+    // The person's own: no checks in the workspace folder. The workspace file's key replaces that list, and the
+    // allowed commands by default become the checks: the workspace decided them.
+    const checks = list('checks', { settings: { repositoryVerifyCommands: { '.': odd }, workerAllowedCommands: defaults }, workspace: { repositoryVerifyCommands: { '.': odd } } });
+    assert.deepEqual([checks.source, checks.terms.commands, checks.state.state], ['allowed', defaults, 'needed'], named);
+    // In a folder's own settings too, and under a key written with a trailing slash.
+    assert.equal(list('checks', { settings: { repositoryVerifyCommands: { './': odd }, workerAllowedCommands: defaults }, workspace: {}, folder: { repositoryVerifyCommands: { './': odd } } }).state.state, 'needed', named);
+    // The repository's own allowed commands, in a folder after the first.
+    assert.equal(list('checks', { repo: 'docs', settings: { repositoryAllowedCommands: { docs: ['make lint'] } }, workspace: { repositoryAllowedCommands: { 'docs\\': odd } }, otherLabels: ['docs'] }).state.state, 'needed', named);
+    // The set-up: a key "*" that holds no list makes the person's list of the repository run in place of their list for all.
+    const setup = list('setup', { repo: 'api', settings: { worktreeSetupCommands: { '*': odd, api: ['uv sync'] } }, workspace: { worktreeSetupCommands: { '*': odd } } });
+    assert.deepEqual([setup.from, setup.state.state], ['xdevAi.squad.worktreeSetupCommands["api"]', 'needed'], named);
+    assert.equal(list('setup', { repo: 'services/api', settings: { worktreeSetupCommands: { api: ['uv sync'] } }, workspace: { worktreeSetupCommands: { 'services/api/': odd } } }).state.state, 'needed', named);
+  }
+  // A value that is not an object replaces every list of the person; an empty object replaces none.
+  for (const whole of [null, 'x', []]) {
+    assert.equal(list('checks', { settings: { repositoryVerifyCommands: whole, workerAllowedCommands: defaults }, workspace: { repositoryVerifyCommands: whole } }).state.state, 'needed', JSON.stringify(whole));
+    assert.equal(list('setup', { repo: 'api', settings: { worktreeSetupCommands: { api: ['uv sync'] } }, workspace: { worktreeSetupCommands: whole } }).state.state, 'needed', JSON.stringify(whole));
+  }
+  assert.equal(list('checks', { settings: { workerAllowedCommands: defaults }, workspace: { repositoryVerifyCommands: {} } }).state.state, 'own');
+  assert.equal(list('setup', { repo: 'api', settings: { worktreeSetupCommands: { api: ['uv sync'] } }, workspace: { worktreeSetupCommands: {} } }).state.state, 'own');
+  // A key of another repository decides nothing.
+  assert.equal(list('checks', { settings: { workerAllowedCommands: defaults }, workspace: { repositoryVerifyCommands: { web: null } } }).state.state, 'own');
+  assert.equal(list('setup', { repo: 'api', settings: { worktreeSetupCommands: { api: ['uv sync'] } }, workspace: { worktreeSetupCommands: { web: null } } }).state.state, 'own');
+});
+
+test('a folder after the first without its own list gets the verify commands, and is agreed to on its own, in its own folder', () => {
+  const settings = { verifyCommands: ['make check'], repositoryVerifyCommands: { '.': ['npm test'] } };
+  const docs = process.platform === 'win32' ? 'C:\\work\\docs' : '/work/docs';
+  const first = list('checks', { settings, otherLabels: ['docs'] });
+  const other = list('checks', { repo: 'docs', settings, otherLabels: ['docs'], at: docs });
+  assert.deepEqual([first.terms.commands, first.from], [['npm test'], 'xdevAi.sdlc.repositoryVerifyCommands["."]']);
+  assert.deepEqual([other.terms.commands, other.from, other.state.state], [['make check'], 'xdevAi.sdlc.verifyCommands', 'needed']);
+  // Agreeing to the first folder's checks agrees to nothing of the other; the same commands in another folder ask again.
+  assert.equal(list('checks', { repo: 'docs', settings, otherLabels: ['docs'], at: docs, kept: keptList('checks', '.', first.terms) }).state.state, 'needed');
+  assert.deepEqual(list('checks', { repo: 'docs', settings, otherLabels: ['docs'], at: docs, kept: keptList('checks', 'docs', { ...other.terms, root }) }).state, { state: 'changed', changed: ['folder'] });
+  // Without a verify list, it falls back to its own allowed commands only.
+  const fallback = list('checks', { repo: 'docs', settings: { workerAllowedCommands: ['npm test'], repositoryAllowedCommands: { docs: ['make lint'] } }, otherLabels: ['docs'] });
+  assert.deepEqual([fallback.terms.commands, fallback.from], [['make lint'], 'xdevAi.squad.repositoryAllowedCommands["docs"]']);
+});
+
+test('the worktree set-up commands are one list for every repository or a list per repository; each is agreed to as it runs, in its order', () => {
+  assert.deepEqual(setupLists([{ cwd: 'api', command: 'uv sync' }]), { '*': [{ cwd: 'api', command: 'uv sync' }] });
+  assert.deepEqual(setupLists({ 'services/api/': ['uv sync'], ' ': ['x'], web: 'npm ci' }), { 'services/api': ['uv sync'] });
+  assert.deepEqual(setupCommandsOf({ api: ['uv sync', '*'] }, 'services/api'), ['uv sync'], 'by folder name, never "*"');
+  assert.equal(setupCommandsOf(Array.from({ length: 14 }, (_, index) => `make s${index}`), 'api').length, 12);
+  const one = list('setup', { repo: 'api', settings: { worktreeSetupCommands: [{ cwd: 'api', command: 'uv sync' }, 'npm ci'] } });
+  assert.deepEqual([one.state.state, one.from, one.terms.commands], ['needed', 'xdevAi.squad.worktreeSetupCommands', ['cd api && uv sync', 'npm ci']]);
+  const each = list('setup', { repo: 'api', settings: { worktreeSetupCommands: { api: ['uv sync'] } } });
+  assert.equal(each.from, 'xdevAi.squad.worktreeSetupCommands["api"]');
+  // The user's list, next to a workspace list for another repository, is the person's own.
+  assert.equal(list('setup', { repo: 'api', settings: { worktreeSetupCommands: { api: ['uv sync'], web: ['npm ci'] } }, workspace: { worktreeSetupCommands: { web: ['npm ci'] } } }).state.state, 'own');
+  // The order is part of it; the case of a Windows drive letter is not.
+  const kept = keptList('setup', 'api', one.terms);
+  assert.deepEqual(list('setup', { repo: 'api', settings: { worktreeSetupCommands: ['npm ci', { cwd: 'api', command: 'uv sync' }] }, kept }).state, { state: 'changed', changed: ['commands'] });
+  assert.deepEqual(listChanges({ root: 'C:\\work\\app', commands: ['a'] }, { root: 'c:\\WORK\\app', commands: ['a'] }, 'win32'), []);
+  assert.deepEqual(storedLists({ 'xdevAi.squad.worktreeSetupCommands': { api: { root, commands: ['a', 1] }, web: { root, commands: ['b'] } } }, 'setup'), { web: { root, commands: ['b'] } });
+  assert.deepEqual(agreementFacts({ state: 'changed', changed: ['commands'] }, 'setup'), { setupAgreement: 'changed', setupChanged: ['commands'] });
+  assert.deepEqual(agreementFacts({ state: 'needed' }, 'checks'), { checksAgreement: 'needed' });
+});
+
+test('the question of a list shows every command whole, on its own line in its order, with the agreed ones under them when they changed', () => {
+  const long = `node ${'scripts/'.repeat(18)}start12.cjs`;
+  const terms = { root, commands: [long, 'npm run lint'] };
+  const first = listAgreementText('checks', 'services/api', terms, undefined, 'xdevAi.sdlc.verifyCommands in the workspace settings (.vscode/settings.json)');
+  assert.equal(first.title, 'Let xDev AI run the check commands of “services/api”?');
+  assert.ok(first.detail.includes(`folder: ${root}\nrun:    ${long}\n        npm run lint\n\n`), first.detail);
+  assert.match(first.detail, /^They come from xdevAi\.sdlc\.verifyCommands in the workspace settings \(\.vscode\/settings\.json\), which the repository can carry\./);
+  assert.doesNotMatch(first.detail, /was:|…/);
+  const changed = listAgreementText('setup', '.', terms, { root, commands: ['npm ci'] }, 'xdevAi.squad.worktreeSetupCommands in the workspace settings (.vscode/settings.json)');
+  assert.equal(changed.title, 'Let xDev AI run the worktree set-up commands of the workspace folder?');
+  assert.ok(changed.detail.includes(`run:    ${long}\n        npm run lint\n  was:  npm ci\n\n`), changed.detail);
+  assert.match(changed.detail, /once in each new worktree of a run, before its first worker, and again without a question until they change\.$/);
+});
+
+test('xdev_settings_set agrees to what the written value gives each repository, and shows a list whole only when no line of it is cut', () => {
+  const settings = settingsOf({ repositoryVerifyCommands: { api: ['pytest'] } });
+  assert.deepEqual(writtenList('xdevAi.sdlc.verifyCommands', ['npm test'], '.', settings, []), ['npm test']);
+  assert.deepEqual(writtenList('xdevAi.sdlc.verifyCommands', ['npm test'], 'api', settings, []), [], 'its own list supplies api');
+  assert.deepEqual(writtenList('xdevAi.sdlc.verifyCommands', [], '.', settingsOf({ workerAllowedCommands: ['npm test'] }), []), [], 'an empty list supplies nothing');
+  assert.deepEqual(writtenList('xdevAi.sdlc.repositoryVerifyCommands', { web: ['npm test'] }, 'web', settings, []), ['npm test']);
+  assert.deepEqual(writtenList('xdevAi.squad.worktreeSetupCommands', { api: ['uv sync'] }, 'api', settings, []), ['uv sync']);
+  assert.deepEqual(writtenList('xdevAi.squad.workerAllowedCommands', ['npm test'], '.', settings, []), []);
+  assert.equal(listShownWhole(['npm test', { cwd: 'api', command: 'pytest' }]), true);
+  assert.equal(listShownWhole([`make ${'x'.repeat(295)}`]), false);
+  assert.equal(listShownWhole({ api: ['pytest'], [`k${'k'.repeat(250)}`]: ['x'] }), false);
+  assert.equal(listShownWhole(null), false);
+});

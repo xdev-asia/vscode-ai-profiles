@@ -165,10 +165,27 @@ export async function knowledgeStatus(fetch = false): Promise<Record<string, unk
 }
 
 export function registerKnowledge(
-  context: vscode.ExtensionContext, squad: { knowledge?: { status(): Promise<Record<string, unknown>> } }, audit: Audit, changed: () => void = () => {}
+  context: vscode.ExtensionContext,
+  squad: { knowledge?: { status(): Promise<Record<string, unknown>>; update?(apply?: boolean, root?: string): Promise<Record<string, unknown>> } },
+  audit: Audit, changed: () => void = () => {}
 ): void {
   state = context.workspaceState;
-  squad.knowledge = { status: () => knowledgeStatus(true) };
+  // For MCP clients: the status asks the remote, as the check every 15 minutes does, and the line follows it.
+  squad.knowledge = {
+    async status() {
+      const line = JSON.stringify(knowledgeLine());
+      const status = await knowledgeStatus(true);
+      if (JSON.stringify(knowledgeLine()) !== line) changed();
+      return status;
+    },
+    async update(apply = true, asked?: string) {
+      const { root, before, state: now, message } = await fastForward('mcp', apply, asked);
+      return {
+        folder: root, ...(apply ? { from: before, moved: now.head !== before } : {}), head: now.head, ...(now.branch ? { branch: now.branch } : {}),
+        behind: now.behind, ahead: now.ahead, localChanges: now.dirty, askedRemote: now.fetched, canUpdate: canUpdateKnowledge(now), message
+      };
+    }
+  };
 
   /**
    * Says it when a folder a person chose is not used any more, because the setting no longer says what was agreed:
@@ -264,30 +281,54 @@ export function registerKnowledge(
       : `“${picked.label}” is chosen, but its documents could not be listed.`);
   }
 
-  async function update(): Promise<void> {
+  /**
+   * What **Update Knowledge Repository** does, for the command and for `xdev_knowledge_update`: asks the remote, and
+   * fast-forwards the clone only when nothing of the person's would be touched; otherwise it refuses with the reason.
+   * The line of the Squad view follows what the clone is after, also when it was refused. Returns the clone's state, and
+   * the message the command shows, with `warning` when the remote could not be asked. With `apply` false it changes
+   * nothing: it asks and refuses alike, and says how far behind the clone is. `asked`, the folder a person said yes to
+   * updating: another folder chosen since is refused, not updated.
+   */
+  async function fastForward(source: 'user' | 'mcp', apply = true, asked?: string): Promise<{
+    root: string; before: string; state: KnowledgeState; message: string; warning: boolean;
+  }> {
     const found = chosenRoot();
     if (!found) throw new Error('No knowledge repository is chosen. Run “xDev AI: Choose Knowledge Repository”.');
+    if (asked !== undefined && found.root !== asked) {
+      throw new Error(`Another knowledge repository, ${found.root}, was chosen after the yes to update ${asked}. Nothing was updated.`);
+    }
     const before = (await run(['rev-parse', 'HEAD'], found.root)).trim();
+    const line = JSON.stringify(knowledgeLine());
     try {
-      behind = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Updating the knowledge repository…' }, () => updateKnowledge(found.root, run));
+      behind = apply
+        ? await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Updating the knowledge repository…' }, () => updateKnowledge(found.root, run))
+        : await updateKnowledge(found.root, run, false);
     } catch (error) {
       // Refused or failed: the line says what the clone is now, and offers Update only when it still may.
       behind = await knowledgeState(found.root, run, false).catch(() => behind);
       changed();
       throw error;
     }
-    cached = undefined;
-    const moved = behind.head !== before;
-    void audit.record('user', 'knowledge_update', true, { from: before.slice(0, 12), to: behind.head.slice(0, 12), askedRemote: behind.fetched });
-    changed();
+    const state = behind;
+    const moved = state.head !== before;
+    if (apply) {
+      cached = undefined;
+      void audit.record(source, 'knowledge_update', true, { from: before.slice(0, 12), to: state.head.slice(0, 12), askedRemote: state.fetched });
+      changed();
+    } else if (JSON.stringify(knowledgeLine()) !== line) changed();
+    const commits = `${state.behind} commit${state.behind === 1 ? '' : 's'}`;
     // A remote that did not answer says nothing about being up to date.
-    if (!behind.fetched) {
-      void vscode.window.showWarningMessage(moved
-        ? `The knowledge repository is now at ${behind.head.slice(0, 8)}, the newest commit an earlier fetch brought. Its remote could not be asked now.`
-        : 'The remote of the knowledge repository could not be asked, so it is not known whether the clone is up to date. Check the network and the sign-in, then update again.');
-      return;
-    }
-    void vscode.window.showInformationMessage(moved ? `The knowledge repository is now at ${behind.head.slice(0, 8)}.` : 'The knowledge repository is up to date.');
+    const message = !apply && state.behind ? `The knowledge repository is ${commits} behind its remote${state.fetched ? '' : ', as of an earlier fetch: its remote could not be asked now'}.`
+      : !state.fetched ? (moved
+        ? `The knowledge repository is now at ${state.head.slice(0, 8)}, the newest commit an earlier fetch brought. Its remote could not be asked now.`
+        : 'The remote of the knowledge repository could not be asked, so it is not known whether the clone is up to date. Check the network and the sign-in, then update again.')
+        : moved ? `The knowledge repository is now at ${state.head.slice(0, 8)}.` : 'The knowledge repository is up to date.';
+    return { root: found.root, before, state, message, warning: !state.fetched };
+  }
+
+  async function update(): Promise<void> {
+    const { message, warning } = await fastForward('user');
+    void (warning ? vscode.window.showWarningMessage(message) : vscode.window.showInformationMessage(message));
   }
 
   /** Asks the remote whether the clone is behind, and offers the update once for each commit it stands at. */

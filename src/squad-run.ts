@@ -9,19 +9,21 @@ import { chat as chatApi } from './core';
 import type { Role } from './squad';
 import { repoName } from './run-check';
 import { limited, maskValues, outputTail, readService, serviceEntry, waitReady, type ServiceRead } from './squad-services';
-import { leftRunningText, mayRun, notAgreedText, type AgreementState } from './command-agreement';
+import { checksSetting, leftRunningText, mayRun, notAgreedText, type AgreementState } from './command-agreement';
 import { sessionFolder } from './squad-storage';
 import { readCodexTranscript, readTranscript, type TranscriptItem } from './squad-transcript';
 import {
-  cannotClose, cmdRefuses, limitReached, parseGateOutput, parseWorkerOutput, shellProblem, shellStuck, summaryLimit, withTrailers, type DroppedCommand, type WorkerRequest, type WorkerResult
+  cannotClose, cmdRefuses, limitReached, parseGateOutput, parseWorkerOutput, sameFolder, shellProblem, shellStuck, summaryLimit, withTrailers, type DroppedCommand, type WorkerRequest,
+  type WorkerResult
 } from './squad-worker';
 import { terminalProfileId, terminalProviders, type TerminalProfile } from './terminal-profiles';
 import type { VerifyCheck } from './workflow';
 import type { SquadChat } from './squad-chat';
 import {
   checksStopped, claudeAgent, formatCost, formatTokens, gateChanges, historyLimit, limitMemoryMs, runName, ServiceFailure, shorten, stepLogLimit, stoppedWork, tokensUsed,
-  workerCli, type ActiveRun, type Agent, type AgentKind, type CliAgent, type GateVerdict, type Job, type RunRecord, type RunService, type RunSession, type RunStep,
-  type RunTree, type StartedRun, type StepActivity, type StepGate, type StepStatus, type TerminalKnowledge, type Thread, type WorkerHost, type ServicesConfig
+  workerCli, type ActiveRun, type Agent, type AgentKind, type CliAgent, type GateVerdict, type Job, type ResumedSession, type RunRecord, type RunService,
+  type RunSession, type RunStep, type RunTree, type StartedRun, type StepActivity, type StepGate, type StepStatus, type TerminalKnowledge, type Thread,
+  type WorkerHost, type ServicesConfig
 } from './squad-types';
 import {
   artifactNote, dataNote, gateEvidence, headlessFor, knowledgeChanged, knowledgeUnchecked, knowledgeWithheld, readOnlyGitNote, roleInstructions, textOnly, withNotices, workerInstructions,
@@ -160,10 +162,16 @@ export function verifyRun(chat: SquadChat, id: unknown): Promise<VerifyCheck[]> 
       await save(checks, true);
       for (const target of plan) {
         if (controller.signal.aborted) break;
-        const service = target.commands.length ? await chat.serviceForChecks(record.id, target.repo, target.cwd, controller.signal) : undefined;
+        // One read for the checks of this repository: what runs is the list whose agreement was looked at.
+        const list = target.commands.length ? await chat.checksFor(target.repo, target.commands, record.id) : { commands: [] };
+        if (list.failed) {
+          checks.push(list.failed);
+          continue;
+        }
+        const service = list.commands.length ? await chat.serviceForChecks(record.id, target.repo, target.cwd, controller.signal) : undefined;
         try {
           if (service?.failed) checks.push(service.failed);
-          for (const command of service?.failed ? [] : target.commands) {
+          for (const command of service?.failed ? [] : list.commands) {
             if (controller.signal.aborted) break;
             const result = await host.check!(target.cwd, command, controller.signal, service?.env);
             checks.push({ repo: target.repo, command, ok: result.code === 0, code: result.code, ms: result.ms, output: maskValues(result.output, service?.env) });
@@ -186,6 +194,21 @@ export function verifyRun(chat: SquadChat, id: unknown): Promise<VerifyCheck[]> 
   work.catch(() => undefined);
   chat.verifying.set(record.id, { controller, work });
   return work;
+}
+
+/**
+ * The checks of one repository when they run, with the agreement to them, from one read: the commands that run are the
+ * list whose state was worked out. A list from a workspace file that a person here has not agreed to runs no command,
+ * not even the service's, and gives `failed`: one check named after the setting it is written in, with no exit code,
+ * which keeps a run from passing. `planned` runs where the host keeps no agreement. `id`: the run the chat says it in.
+ */
+export async function checksFor(chat: SquadChat, repo: string, planned: readonly string[], id?: string): Promise<{ commands: readonly string[]; failed?: VerifyCheck }> {
+  const read = await chat.host?.verifyList?.(repo === '.' ? undefined : repo);
+  if (!read) return { commands: planned };
+  if (!read.commands.length || mayRun(read.agreement)) return { commands: read.commands };
+  const message = notAgreedText(repoName(repo), 'checks');
+  if (id) await chat.write(state => { state.entries.push({ author: 'Squad', run: id, text: message }); });
+  return { commands: [], failed: { repo, command: read.from ?? checksSetting, ok: false, code: null, ms: 0, output: message } };
 }
 
 /** The next step the user can act on: the first one not done or skipped. */
@@ -232,13 +255,17 @@ export function briefFrom(chat: SquadChat, input: unknown, fallback: string): st
 /**
  * Runs xdevAi.squad.worktreeSetupCommands in a worktree before its first worker, such as installing the Python
  * environment of api/ so that tests import the worktree's code and not the checkout's. Commands that passed are not
- * run again. A failed command fails the step with its exit code and output.
+ * run again. A failed command fails the step with its exit code and output. A list from a workspace file that a
+ * person here has not agreed to runs no command and fails the step before any worker; the list is read once for this.
  */
 export async function setupTree(chat: SquadChat, id: string, tree: RunTree, run: ActiveRun): Promise<void> {
   const host = chat.host!;
-  if (tree.setup?.done || !host.check) return;
-  const commands = [...(host.setupCommands?.(tree.target) ?? [])];
+  if (tree.setup?.done || !host.check || !host.setupList) return;
+  const list = await host.setupList(tree.target);
+  run.signal.throwIfAborted();
+  const commands = [...list.commands];
   if (!commands.length) return;
+  if (!mayRun(list.agreement)) throw new Error(notAgreedText(repoName(tree.target), 'setup'));
   const status = run.status;
   const passed = new Set(tree.setup?.checks.filter(check => check.ok).map(check => check.command));
   const checks = (tree.setup?.checks ?? []).filter(check => check.ok && commands.includes(check.command));
@@ -648,6 +675,8 @@ export async function executeStep(chat: SquadChat, id: string, index: number, br
       let ranCommands = 0;
       let crashed = 0;
       let result: WorkerResult;
+      // The knowledge repository the worker that ends the step was given, for its session to keep.
+      const given: { folder?: string } = {};
       for (;;) {
         const own = chat.host!.settings(step.role, tree.target);
         // The variables of the service this run started: they win over the project's .env values.
@@ -701,7 +730,7 @@ export async function executeStep(chat: SquadChat, id: string, index: number, br
                   allowed_commands: commands, environment_variables: environment,
                   changed_files: changed.length ? changed : undefined
                 })
-              }, [tree.repo], notices);
+              }, [tree.repo], notices, given);
             } catch (error) {
               run.signal.throwIfAborted();
               // The shell was probed until the step was refused; a start without the session would only probe again.
@@ -709,7 +738,7 @@ export async function executeStep(chat: SquadChat, id: string, index: number, br
               request.onActivity = chat.track(run, step.role, worker.name);
             }
           }
-          stdout ??= await chat.work(request, [tree.repo], notices);
+          stdout ??= await chat.work(request, [tree.repo], notices, given);
           run.signal.throwIfAborted();
           problems += run.live?.denied ?? 0;
           ranCommands += run.live?.commands ?? 0;
@@ -784,8 +813,8 @@ export async function executeStep(chat: SquadChat, id: string, index: number, br
         if (tokens) saved.tokens = (saved.tokens ?? 0) + tokens;
         if (result.sessionId) {
           saved.sessions.push({
-            role: step.role, profileId: worker.id, profile: worker.name, sessionId: result.sessionId, repo: tree.target,
-            ...(result.tokens ? { tokens: result.tokens } : {})
+            role: step.role, profileId: worker.id, profile: worker.name, sessionId: result.sessionId, repo: tree.target, step: index,
+            ...(result.tokens ? { tokens: result.tokens } : {}), ...(given.folder ? { knowledge: given.folder } : {})
           });
         }
         const current = saved.steps[index];
@@ -915,9 +944,10 @@ export async function gateStep(chat: SquadChat, id: string, index: number, run: 
  * The terminal gets the knowledge repository as a headless worker does (`work`): to read, closed to edits by the same
  * rules, and named in its instructions; or not at all when no rule can close it, and the person reads why, once. The
  * person can have any role edit in the terminal, so the rules must leave the worktree open whatever the role. What git
- * sees of the folder now is kept on the step, for Mark step done to compare; a folder git cannot describe now is not
- * given, since a change to it could not be seen. `cmdScript`: Claude Code starts through cmd.exe (a `.cmd` install on
- * Windows), which cannot be given a path with one of `cmdRefuses`, so such a folder is not given either.
+ * sees of the folder now is kept on the step, for Mark step done to compare, or what it saw when a session of the step
+ * still open was resumed in a terminal (`resumeKnowledge`); a folder git cannot describe now is not given, since a
+ * change to it could not be seen. `cmdScript`: Claude Code starts through cmd.exe (a `.cmd` install on Windows), which
+ * cannot be given a path with one of `cmdRefuses`, so such a folder is not given either.
  */
 export async function startTerminalStep(chat: SquadChat, id: unknown, briefInput?: unknown, cmdScript = false) {
   chat.requireRunIdle(id);
@@ -953,7 +983,11 @@ export async function startTerminalStep(chat: SquadChat, id: unknown, briefInput
       chat.requireNotInTerminal(now);
       throw new Error(`${step.role} changed while its terminal was being prepared. Look at the run, then try again.`);
     }
-    Object.assign(now, { brief, status: 'terminal', knowledge: told && look !== undefined ? { root: told.root, look } : undefined });
+    // A session of this step resumed in a terminal of this window and still open with the folder leaves its look to the
+    // step, which compares for both: what the session changed before the step's terminal opened is said, and said once.
+    const resumed = told && chat.resumed.find(kept => kept.closed === undefined && kept.run === record.id
+      && sameFolder(kept.root, told.root) && stepsOf(saved, kept.sessionId).includes(index));
+    Object.assign(now, { brief, status: 'terminal', knowledge: told && look !== undefined ? { root: told.root, look: resumed ? resumed.look : look } : undefined });
     if (open && !chat.withheld.has(key)) {
       chat.withheld.add(key);
       state.entries.push({ author: 'Squad', text: knowledgeWithheld[open] });
@@ -967,11 +1001,183 @@ export async function startTerminalStep(chat: SquadChat, id: unknown, briefInput
   };
 }
 
+/** The indexes of the steps whose workers ran a worker session; none for a session kept by an earlier version. */
+function stepsOf(record: RunRecord, sessionId: string): number[] {
+  return record.sessions.flatMap(part => part.sessionId === sessionId && part.step !== undefined ? [part.step] : []);
+}
+
 /**
- * Completes a step the user worked on in a terminal. When the terminal was given the knowledge repository and git now
- * sees the folder otherwise than when the terminal started, the step says so, as a headless worker's step does. When
- * git cannot describe the folder now, removed or no repository any more, the step says it could not be checked.
+ * The sessions resumed in a terminal of this window with `root` that belong to step `index` of `saved`, the run `id` as
+ * the write that is under way has it: those still open, and those that closed while the step waited in a terminal.
  */
+function sessionsOfStep(chat: SquadChat, id: string, saved: RunRecord, index: number, root: string): ResumedSession[] {
+  return chat.resumed.filter(kept => kept.run === id && sameFolder(kept.root, root) && stepsOf(saved, kept.sessionId).includes(index));
+}
+
+/** Counts looks and closed sessions in the order they happen, so that a look can tell which sessions it covers. */
+let lookOrder = 0;
+
+/**
+ * What a Claude Code worker session resumed in a terminal gets of the knowledge repository: what a step continued in a
+ * terminal gets (`startTerminalStep`), the folder to read under the same rules, or not at all, said once, when no rule
+ * can close it or git cannot describe it now. Not the section of the instructions: Claude Code sends again the
+ * instructions the session started with, which name the folder when its worker had it. So `closedDirs` holds what the
+ * session gets the rules for without the folder to read: the folder in use, when git cannot describe it, a rule can
+ * express it and the session's worker had it (a session kept by an earlier version is taken to have had it), and every
+ * other folder a worker of the session was given that still exists and that a rule can close.
+ *
+ * `ended`, for the caller to call when the terminal closes, compares the folder with how it was when the terminal
+ * opened, or when a step of the session was compared since (`stepCompared`), so that a change is said once. While a
+ * step of the session is still in a terminal with the same folder, that step compares it later for both, and `ended`
+ * says nothing. `cwd` is the worktree the terminal opens in.
+ */
+export async function resumeKnowledge(chat: SquadChat, id: unknown, sessionId: unknown, cwd: string, cmdScript = false): Promise<{
+  readDirs: string[]; closedDirs: string[]; knowledge: TerminalKnowledge; ended?: () => Promise<void>;
+}> {
+  const record = chat.run(id);
+  const parts = record?.sessions.filter(candidate => candidate.sessionId === sessionId) ?? [];
+  if (!record || !parts.length) throw new Error('This worker session is no longer available.');
+  // The folders the session's instructions may name besides the one in use now: one chosen before, or none now.
+  const named = (now?: string) => [...new Set(parts.flatMap(part => part.knowledge ? [part.knowledge] : []))]
+    .filter(dir => !(now && sameFolder(dir, now)) && existsSync(dir) && !cannotClose(dir, cwd) && !(cmdScript && cmdRefuses.test(dir)));
+  const found = await chat.host?.knowledge?.().catch(() => undefined);
+  const knowledge = found && existsSync(found.root) ? found : undefined;
+  if (!knowledge) return { readDirs: [], closedDirs: named(), knowledge: { given: false, reason: 'No knowledge repository is in use in this window.' } };
+  const closed = cannotClose(knowledge.root, cwd) ?? (cmdScript && cmdRefuses.test(knowledge.root) ? 'path' : undefined);
+  const look = closed ? undefined : await chat.host?.fingerprint?.(knowledge.root).catch(() => undefined);
+  // No rule can close the folder, or git cannot describe it now, so a change to it could not be seen.
+  if (look === undefined) {
+    const why = closed ?? 'unchecked';
+    const reason = knowledgeWithheld[why];
+    const key = `${why}:${knowledge.root}`;
+    if (!chat.withheld.has(key)) {
+      chat.withheld.add(key);
+      await chat.write(state => { state.entries.push({ author: 'Squad', text: reason }); }).catch(() => undefined);
+    }
+    const had = parts.some(part => part.step === undefined || (part.knowledge !== undefined && sameFolder(part.knowledge, knowledge.root)));
+    return { readDirs: [], closedDirs: [...(!closed && had ? [knowledge.root] : []), ...named(knowledge.root)], knowledge: { given: false, reason } };
+  }
+  const kept: ResumedSession = { run: record.id, sessionId: parts[0].sessionId, root: knowledge.root, look };
+  chat.resumed.push(kept);
+  return {
+    readDirs: [knowledge.root], closedDirs: named(knowledge.root), knowledge: { given: true, folder: knowledge.root },
+    ended: () => resumedSessionEnded(chat, kept, parts[0].role)
+  };
+}
+
+/**
+ * Compares the knowledge repository when a worker session resumed in a terminal ended, with how it was when the
+ * terminal opened or a step of the session was compared since, and says in the chat when it changed or could not be
+ * checked. Nothing while a step of the session is still in a terminal with the same folder: that step compares it later,
+ * from before the session resumed (`startTerminalStep` takes the session's look), and the session is kept as closed
+ * until then, so that a look taken before it closed is taken again (`checkedWrite`).
+ */
+export async function resumedSessionEnded(chat: SquadChat, kept: ResumedSession, role: Role): Promise<void> {
+  if (!chat.resumed.includes(kept) || kept.closed !== undefined) return;
+  // A write that ends a step of the session may be under way: what it saved decides.
+  await chat.settled();
+  const record = chat.run(kept.run);
+  const waiting = record && stepsOf(record, kept.sessionId).some(index => {
+    const step = record.steps[index];
+    return step?.status === 'terminal' && !!step.knowledge && sameFolder(step.knowledge.root, kept.root);
+  });
+  if (waiting) {
+    kept.closed = ++lookOrder;
+    return;
+  }
+  const at = chat.resumed.indexOf(kept);
+  if (at >= 0) chat.resumed.splice(at, 1);
+  const look = await chat.host?.fingerprint?.(kept.root).catch(() => undefined);
+  const notice = look === undefined ? knowledgeUnchecked(kept.root, `when the ${role} session resumed in a terminal ended`)
+    : look !== kept.look ? knowledgeChanged(kept.root, `while the ${role} session resumed in a terminal was open`) : undefined;
+  if (!notice) return;
+  // The run may have been removed meanwhile: the chat still hears it.
+  await chat.updateRun(kept.run, (_saved, state) => { state.entries.push({ author: 'Squad', run: kept.run, text: notice }); })
+    .catch(() => chat.write(state => { state.entries.push({ author: 'Squad', text: notice }); }))
+    .catch(() => undefined);
+}
+
+/**
+ * What a step continued in a terminal was compared with: its folder, what git saw of it then (undefined when git could
+ * not describe it), the line said, and `since`, where the look comes in the order of looks and closed sessions.
+ */
+interface TerminalCheck { root: string; look?: string; notice?: string; since: number }
+
+/**
+ * Compares the knowledge repository a step continued in a terminal keeps, when it was given one: the line the step ends
+ * with says when git now sees the folder otherwise than when the terminal started, as a headless worker's step does, and
+ * when git cannot describe it now, removed or no repository any more, that it could not be checked. Undefined for any
+ * other step. Mark step done, Skip step, Finish run and Remove run each ask it (`checkedWrite`), so that no way of
+ * ending such a step goes without the comparison.
+ */
+async function terminalCheck(chat: SquadChat, step: RunStep): Promise<TerminalCheck | undefined> {
+  const kept = step.status === 'terminal' ? step.knowledge : undefined;
+  if (!kept) return undefined;
+  const since = ++lookOrder;
+  const look = await chat.host?.fingerprint?.(kept.root).catch(() => undefined);
+  return { root: kept.root, look, since, notice: look === undefined ? knowledgeUnchecked(kept.root) : look !== kept.look ? knowledgeChanged(kept.root) : undefined };
+}
+
+/** A check of a step in a terminal is older than what it must cover: the write is given up, and the step looked at again. */
+class StaleCheck extends Error {}
+
+/** What a step keeps of the knowledge repository, as a key: steps that keep the same are compared by one look. */
+const keptKey = (kept: { root: string; look: string }) => `${kept.root}\n${kept.look}`;
+
+/**
+ * Ends steps continued in a terminal in one write of the run `id`, and compares the knowledge repository each keeps
+ * (`terminalCheck`) just before that write. `change` gets the run as the write has it and the check of each of its steps
+ * in a terminal by index, found by what the step keeps, so that a step put before another meanwhile changes nothing.
+ * The check is looked at again, up to three times, when a step of the run in a terminal has none, or a session of it
+ * closed after its look was taken: the session's last changes would not be covered. Within the write, every session of
+ * a compared step moves on to the step's look (`stepCompared`), so that it says only what changes after.
+ */
+async function checkedWrite(
+  chat: SquadChat, id: string, change: (saved: RunRecord | undefined, state: Thread, checks: ReadonlyMap<number, TerminalCheck>) => number[],
+  write: (update: (state: Thread) => void) => Promise<void> = update => chat.write(update)
+): Promise<void> {
+  for (let tries = 1; ; tries++) {
+    const looked = new Map<string, TerminalCheck>();
+    for (const step of chat.run(id)?.steps ?? []) {
+      if (step.status !== 'terminal' || !step.knowledge || looked.has(keptKey(step.knowledge))) continue;
+      const check = await terminalCheck(chat, step);
+      if (check) looked.set(keptKey(step.knowledge), check);
+    }
+    const strict = tries < 3;
+    try {
+      await write(state => {
+        const saved = state.runs?.find(candidate => candidate.id === id);
+        const checks = new Map<number, TerminalCheck>();
+        for (const [index, step] of saved?.steps.entries() ?? []) {
+          if (step.status !== 'terminal' || !step.knowledge) continue;
+          const check = looked.get(keptKey(step.knowledge));
+          const late = check && sessionsOfStep(chat, id, saved!, index, check.root).some(kept => kept.closed !== undefined && kept.closed > check.since);
+          if (strict && (!check || late)) throw new StaleCheck();
+          if (check) checks.set(index, check);
+        }
+        const compared = change(saved, state, checks);
+        for (const index of compared) stepCompared(chat, id, saved!, index, checks.get(index)!);
+      });
+      return;
+    } catch (error) {
+      if (!(error instanceof StaleCheck)) throw error;
+    }
+  }
+}
+
+/**
+ * Within the write that ends step `index` of `saved` continued in a terminal: a session of that step resumed in a
+ * terminal of this window and still open compares from the step's look when it closes, since the step said what changed
+ * before; one that closed while the step waited is covered by the step and is let go.
+ */
+function stepCompared(chat: SquadChat, id: string, saved: RunRecord, index: number, check: TerminalCheck): void {
+  for (const kept of sessionsOfStep(chat, id, saved, index, check.root)) {
+    if (kept.closed !== undefined) chat.resumed.splice(chat.resumed.indexOf(kept), 1);
+    else if (check.look !== undefined) kept.look = check.look;
+  }
+}
+
+/** Completes a step the user worked on in a terminal, with what `terminalCheck` says after its summary. */
 export async function completeStep(chat: SquadChat, id: unknown, summaryInput?: unknown): Promise<void> {
   chat.requireRunIdle(id);
   chat.requireNotChecking(String(id), 'Mark the step done');
@@ -979,28 +1185,61 @@ export async function completeStep(chat: SquadChat, id: unknown, summaryInput?: 
   const notTerminal = 'Mark a step done only after continuing it in a terminal.';
   if (step.status !== 'terminal') throw new Error(notTerminal);
   const written = typeof summaryInput === 'string' && summaryInput.trim() ? summaryInput.trim().slice(0, 2_000) : 'Done in the terminal.';
-  const kept = step.knowledge;
-  const look = kept ? await chat.host?.fingerprint?.(kept.root).catch(() => undefined) : undefined;
-  const notice = !kept ? undefined : look === undefined ? knowledgeUnchecked(kept.root) : look !== kept.look ? knowledgeChanged(kept.root) : undefined;
-  const summary = notice ? withNotices(written, [notice]) : written;
-  await chat.updateRun(record.id, (saved, state) => {
+  await checkedWrite(chat, record.id, (saved, state, checks) => {
+    if (!saved) throw new Error('This run is no longer available.');
     // Git was asked in between: a second Mark step done must not close the step again.
-    if (saved.steps[index].status !== 'terminal') throw new Error(notTerminal);
+    if (saved.steps[index]?.status !== 'terminal') throw new Error(notTerminal);
+    const notice = checks.get(index)?.notice;
+    const summary = notice ? withNotices(written, [notice]) : written;
     Object.assign(saved.steps[index], { status: 'done', summary, ended: Date.now(), knowledge: undefined });
     state.entries.push({ author: step.role, run: record.id, profile: `${step.profile} · terminal`, text: summary });
+    return checks.has(index) ? [index] : [];
   });
   await chat.afterStep(record.id);
 }
 
+/**
+ * Skips the current step. A step continued in a terminal that was given the knowledge repository is compared as at
+ * Mark step done (`terminalCheck`): the line goes after the step's summary and after the chat's word that it was skipped.
+ */
 export async function skipStep(chat: SquadChat, id: unknown): Promise<void> {
   chat.requireRunIdle(id);
   chat.requireNotChecking(String(id), 'Skip the step');
   const { record, index, step } = chat.activeRun(id);
-  await chat.updateRun(record.id, (saved, state) => {
-    Object.assign(saved.steps[index], { status: 'skipped', ...stoppedWork(saved.steps[index]) });
-    state.entries.push({ author: 'Squad', run: record.id, text: `Skipped ${step.role}.` });
+  await checkedWrite(chat, record.id, (saved, state, checks) => {
+    if (!saved) throw new Error('This run is no longer available.');
+    const now = saved.steps[index];
+    // Git was asked in between: the step may have been marked done or skipped meanwhile.
+    if (now?.status !== step.status) throw new Error(`${step.role} changed while it was being skipped. Look at the run, then try again.`);
+    const notice = checks.get(index)?.notice;
+    Object.assign(now, skipped(now, notice));
+    state.entries.push({ author: 'Squad', run: record.id, text: notice ? `Skipped ${step.role}.\n${notice}` : `Skipped ${step.role}.` });
+    return checks.has(index) ? [index] : [];
   });
   await chat.afterStep(record.id);
+}
+
+/** What a skipped step becomes: nothing is kept to compare, and the knowledge line, if any, follows its summary. */
+function skipped(step: RunStep, notice: string | undefined): Partial<RunStep> {
+  return { status: 'skipped', ...stoppedWork(step), knowledge: undefined, ...(notice ? { summary: withNotices(step.summary ?? '', [notice]) } : {}) };
+}
+
+/**
+ * The write that removes the run `id`: its steps still in a terminal with the knowledge repository are compared as at
+ * Finish run (`checkedWrite`), also for a session of theirs that closed while they waited, and `change` gets the lines
+ * to say in the chat, since the run is gone.
+ */
+export async function removeChecked(chat: SquadChat, id: string, change: (state: Thread, lines: string[]) => void): Promise<void> {
+  await checkedWrite(chat, id, (saved, state, checks) => {
+    const name = saved ? runName(saved) : '';
+    const lines = [...checks].flatMap(([index, check]) => {
+      const role = saved!.steps[index].role;
+      return check.look === undefined ? [knowledgeUnchecked(check.root, `when the run “${name}” was removed while ${role} was in a terminal`)]
+        : check.notice ? [knowledgeChanged(check.root, `while ${role} was in a terminal of the run “${name}”, which was removed`)] : [];
+    });
+    change(state, lines);
+    return [...checks.keys()];
+  });
 }
 
 /** Ends the run now: remaining steps are skipped and the worktree is committed locally. */
@@ -1043,9 +1282,17 @@ export async function closeRun(chat: SquadChat, id: string, status: 'done' | 'st
     }
   }
   await chat.stopServices(id, run);
-  await chat.updateRun(id, (saved, state) => {
+  // A step still in a terminal is skipped below; with the knowledge repository it is compared as at Mark step done, after
+  // the commits and the services, just before the write.
+  await checkedWrite(chat, id, (saved, state, checks) => {
+    if (!saved) throw new Error('This run is no longer available.');
     const remaining = saved.steps.some(step => step.status !== 'done' && step.status !== 'skipped');
-    for (const step of saved.steps) if (step.status !== 'done' && step.status !== 'skipped') Object.assign(step, { status: 'skipped', ...stoppedWork(step) });
+    for (const [index, step] of saved.steps.entries()) {
+      if (step.status === 'done' || step.status === 'skipped') continue;
+      const notice = checks.get(index)?.notice;
+      Object.assign(step, skipped(step, notice));
+      if (notice) state.entries.push({ author: 'Squad', run: id, text: `Skipped ${step.role}.\n${notice}` });
+    }
     for (const tree of saved.trees ?? []) {
       const changes = results.get(tree.target);
       if (changes) Object.assign(tree, { commit: changes.commit, stat: changes.stat, files: changes.files });
@@ -1072,7 +1319,8 @@ export async function closeRun(chat: SquadChat, id: string, status: 'done' | 'st
           : `No file changes on ${branch}${cost ? ` · ${cost}` : ''}.`;
     state.entries.push({ author: 'Squad', run: id, text });
     completeBuild(state);
-  }, run);
+    return [...checks.keys()];
+  }, update => chat.write(update, run));
 }
 
 function readGate(answer: string): { verdict: GateVerdict; reason: string } {

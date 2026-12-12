@@ -4,8 +4,8 @@ const { existsSync, readFileSync } = require('node:fs');
 const { PassThrough } = require('node:stream');
 const { test } = require('node:test');
 const {
-  describeTool, launch, parseGateOutput, parsePlanOutput, parseWorkerOutput, runClaude, streamActivities, terminalArguments, workerArguments, workerEnvironment,
-  workerSummary, workerTools
+  describeTool, launch, parseGateOutput, parsePlanOutput, parseWorkerOutput, resumeArguments, runClaude, streamActivities, terminalArguments, workerArguments,
+  workerEnvironment, workerSummary, workerTools
 } = require('../dist/squad-worker.js');
 
 const settings = { budgetUsd: 1, allowedCommands: ['npm test', 'rm -rf /; echo', 'dotnet test'], timeoutMs: 60_000 };
@@ -301,6 +301,38 @@ test('a terminal step may read the folders it is given and change nothing there,
   // Without a folder the arguments are what they were.
   for (const readDirs of [undefined, []]) {
     assert.deepEqual(terminalArguments({ ...step, readDirs }, '/tmp/x/system.md', false).args, ['--append-system-prompt-file', '/tmp/x/system.md', step.prompt]);
+  }
+
+  // A worker's session resumed in a terminal gets the same, after the session it resumes, and no instructions: Claude
+  // Code sends again the ones the session started with.
+  const resumed = resumeArguments('impl-session', step.readDirs, step.cwd);
+  assert.deepEqual(resumed, ['--resume', 'impl-session', ...closed]);
+  // Through a .cmd install they are passed on as they are, after what has cmd.exe run the script.
+  assert.deepEqual(launch('C:/npm/claude.cmd', resumed, 'win32', 'cmd.exe'), { command: 'cmd.exe', args: ['/d', '/s', '/c', 'call', 'C:/npm/claude.cmd', ...resumed] });
+  for (const readDirs of [[], ['/trees/run1'], ['/team/kb (old)']]) assert.deepEqual(resumeArguments('impl-session', readDirs, step.cwd), ['--resume', 'impl-session'], readDirs[0]);
+  // A session that is not given the folder, whose instructions still name it, keeps the mode and the rules without
+  // --add-dir. A folder both given and closed is named once; one no rule can close is left out.
+  assert.deepEqual(resumeArguments('impl-session', [], step.cwd, step.readDirs), ['--resume', 'impl-session', '--permission-mode', 'default', '--disallowedTools', closed.at(-1)]);
+  assert.deepEqual(resumeArguments('impl-session', step.readDirs, step.cwd, step.readDirs), resumed);
+  for (const closedDirs of [['/trees/run1'], ['/team/kb (old)']]) assert.deepEqual(resumeArguments('impl-session', [], step.cwd, closedDirs), ['--resume', 'impl-session'], closedDirs[0]);
+});
+
+test('the arguments of a resumed session reach a .cmd install unchanged', { skip: process.platform !== 'win32' }, t => {
+  const { spawnSync } = require('node:child_process');
+  const { mkdtempSync, rmSync, writeFileSync } = require('node:fs');
+  const { tmpdir } = require('node:os');
+  const { join } = require('node:path');
+  const root = mkdtempSync(join(tmpdir(), 'xdev-cmd-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, 'echo.js'), 'process.stdout.write(JSON.stringify(process.argv.slice(2)));');
+  writeFileSync(join(root, 'claude.cmd'), '@ECHO off\r\nnode "%~dp0\\echo.js" %*\r\n');
+  const kb = ['C:\\Team\\kb'];
+  for (const args of [resumeArguments('impl-session', kb, 'C:\\trees\\run1'), resumeArguments('impl-session', [], 'C:\\trees\\run1', kb)]) {
+    assert.ok(args.includes('--disallowedTools'));
+    const start = launch(join(root, 'claude.cmd'), args);
+    const result = spawnSync(start.command, start.args, { encoding: 'utf8', windowsHide: true });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), args);
   }
 });
 

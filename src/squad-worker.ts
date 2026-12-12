@@ -519,13 +519,34 @@ export function launch(
 export function terminalArguments(
   step: { system: string; prompt: string; cwd?: string; readDirs?: readonly string[] }, systemFile: string, script: boolean
 ): { args: string[]; system: string } {
-  const dirs = [...new Set(step.readDirs ?? [])].filter(dir => !cannotClose(dir, step.cwd));
-  const named = dirs.flatMap(dir => written(dir, process.platform).map(text => `Bash(*${text}*)`));
-  const rules = dirs.length ? [...readOnlyRules(dirs, step.cwd), ...named, gitPrintsOnly] : [];
-  const read = dirs.length ? ['--permission-mode', 'default', ...dirs.flatMap(dir => ['--add-dir', dir]), '--disallowedTools', rules.join(',')] : [];
+  const read = terminalReads(step.readDirs ?? [], step.cwd);
   return script
     ? { args: [...read, '--append-system-prompt-file', systemFile, 'Start the task described in your instructions.'], system: `${step.system}\n\nYour task:\n${step.prompt}` }
     : { args: [...read, '--append-system-prompt-file', systemFile, step.prompt], system: step.system };
+}
+
+/**
+ * What lets an interactive Claude Code session read `readDirs` and change nothing there: the permission mode, `--add-dir`
+ * and the rules, as `terminalArguments` describes. `closedDirs` get the permission mode and the rules without
+ * `--add-dir`: folders the session is not given but may know of. Empty when no folder can be closed. Both options that
+ * take several values are last, so the next option ends them.
+ */
+export function terminalReads(readDirs: readonly string[], cwd: string | undefined, closedDirs: readonly string[] = []): string[] {
+  const dirs = [...new Set(readDirs)].filter(dir => !cannotClose(dir, cwd));
+  const closed = [...new Set([...dirs, ...closedDirs])].filter(dir => !cannotClose(dir, cwd));
+  const named = closed.flatMap(dir => written(dir, process.platform).map(text => `Bash(*${text}*)`));
+  const rules = [...readOnlyRules(closed, cwd), ...named, gitPrintsOnly];
+  return closed.length ? ['--permission-mode', 'default', ...dirs.flatMap(dir => ['--add-dir', dir]), '--disallowedTools', rules.join(',')] : [];
+}
+
+/**
+ * Arguments that resume a worker's Claude Code session in an interactive terminal, with `readDirs` to read and
+ * `closedDirs` closed as a step continued in a terminal gets them (`terminalReads`). No instructions are passed: Claude
+ * Code sends again the ones the session started with, and takes no new ones on a resume. Nothing follows the rules, so
+ * no task is read as one of them.
+ */
+export function resumeArguments(sessionId: string, readDirs: readonly string[], cwd: string, closedDirs: readonly string[] = []): string[] {
+  return ['--resume', sessionId, ...terminalReads(readDirs, cwd, closedDirs)];
 }
 
 export function workerEnvironment(profile: TerminalProfile, base: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {

@@ -1,5 +1,8 @@
 import { readCommands, type DroppedCommand } from './squad-worker';
 
+/** A key of a setting that maps repositories to command lists, as it is read: forward slashes, no slash at the end. */
+const repositoryKeyOf = (repo: string) => repo.trim().replace(/\\/g, '/').replace(/\/+$/, '') || '.';
+
 /**
  * The lists of a setting that maps repositories to command lists: by key, with blank keys and non-lists left out.
  * A key is a path with forward slashes ("\" is read as "/"); "." is the first folder, and its own name never matches it.
@@ -7,14 +10,30 @@ import { readCommands, type DroppedCommand } from './squad-worker';
 export function repositoryLists(configured: unknown): Record<string, unknown[]> {
   if (!configured || typeof configured !== 'object' || Array.isArray(configured)) return {};
   return Object.fromEntries(Object.entries(configured as Record<string, unknown>).flatMap(([repo, commands]) =>
-    Array.isArray(commands) && repo.trim() ? [[repo.trim().replace(/\\/g, '/').replace(/\/+$/, '') || '.', commands]] : []));
+    Array.isArray(commands) && repo.trim() ? [[repositoryKeyOf(repo), commands]] : []));
+}
+
+/**
+ * Every key of such a setting, read as repositoryLists() reads it, whatever it holds. VS Code joins an object setting
+ * of the user and the workspace key by key, so a key of a workspace value replaces the person's list of that key even
+ * when it holds no list (null, a string, {}): it decides the repository's list as much as a list would.
+ */
+export function repositoryKeys(configured: unknown): Record<string, true> {
+  if (!configured || typeof configured !== 'object' || Array.isArray(configured)) return {};
+  return Object.fromEntries(Object.keys(configured).filter(repo => repo.trim()).map(repo => [repositoryKeyOf(repo), true]));
+}
+
+/** The key of a repository's list: its path in the workspace, else its folder name; '.' (the default) is the first folder. */
+export function listKey(lists: Readonly<Record<string, unknown>>, repo: string | undefined): string | undefined {
+  const name = (repo || '.').replace(/\\/g, '/');
+  const last = name.split('/').at(-1)!;
+  return Object.hasOwn(lists, name) ? name : Object.hasOwn(lists, last) ? last : undefined;
 }
 
 /** The list of a repository, by its path in the workspace or by its folder name; '.' (the default) is the first folder. */
 export function listFor(lists: Record<string, unknown[]>, repo: string | undefined): unknown[] | undefined {
-  const name = (repo || '.').replace(/\\/g, '/');
-  const last = name.split('/').at(-1)!;
-  return Object.hasOwn(lists, name) ? lists[name] : Object.hasOwn(lists, last) ? lists[last] : undefined;
+  const key = listKey(lists, repo);
+  return key === undefined ? undefined : lists[key];
 }
 
 /** True when the repository is in a workspace folder after the first one, by the labels of those folders. */

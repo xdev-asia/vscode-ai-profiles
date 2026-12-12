@@ -55,16 +55,17 @@ test('a rejected Copilot tool registration leaves Squad commands available', asy
 /* ---------- Merge and Push of a run that nothing checked ---------- */
 const { execFileSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
-const { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join, sep } = require('node:path');
 
 /**
  * The Squad view in a window with no folder, with one finished run whose branch is committed in a real repository
  * that has a remote. Nothing checked the run. `answer` is what the person clicks in the dialog. `workflow` is saved
- * as the workflow of the window, and `pick` is what the folder dialog answers. Any other field goes on the run's worktree.
+ * as the workflow of the window, `pick` is what the folder dialog answers, and `profiles` are the terminal accounts. Any
+ * other field goes on the run's worktree.
  */
-function squadWithRun(t, answer = () => undefined, settings = {}, { workflow, pick, ...treeFields } = {}) {
+function squadWithRun(t, answer = () => undefined, settings = {}, { workflow, pick, profiles = [], ...treeFields } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'xdev-squad-view-'));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const origin = join(root, 'origin.git');
@@ -124,7 +125,7 @@ function squadWithRun(t, answer = () => undefined, settings = {}, { workflow, pi
     subscriptions: [], extensionUri: { path: '/extension' }, globalStorageUri: { fsPath: join(root, 'storage') },
     workspaceState: { get: key => saved[key], update: async (key, value) => { saved[key] = value; }, keys: () => Object.keys(saved) },
     secrets: { onDidChange: () => disposable }
-  }, {}, { list: async () => [] }, () => disposable, undefined, { record: async (source, action, ok, details, error) => { audit.push({ source, action, ok, details, error }); } });
+  }, {}, { list: async () => profiles }, () => disposable, undefined, { record: async (source, action, ok, details, error) => { audit.push({ source, action, ok, details, error }); } });
   /** Sends what a button of the Squad view sends, and resolves with what the view answers. */
   const press = message => new Promise(resolve => {
     let receive;
@@ -237,6 +238,64 @@ const waitFor = async (found, what) => {
     await new Promise(resolve => setTimeout(resolve, 20));
   }
 };
+
+test('Resume in terminal gives a Claude Code session the knowledge repository, and compares it when that terminal closes', { timeout: 60_000 }, async t => {
+  const profile = { provider: 'claude', name: 'alex', configDir: join(tmpdir(), 'xdev-view-profiles', 'alex') };
+  const { chat, api, repo, root } = squadWithRun(t, undefined, { claudeExecutable: process.execPath }, { profiles: [profile] });
+  const { resumeArguments } = require('../dist/squad-worker.js');
+  const kb = join(root, 'kb');
+  mkdirSync(kb);
+  let seen = 'first';
+  chat.host.knowledge = async () => ({ root: kb, context: `Team knowledge (read-only): ${kb}` });
+  chat.host.fingerprint = async () => seen;
+  await chat.updateRun('r1', saved => { saved.sessions.push({ role: 'Implement', profileId: 'claude:alex', profile: 'alex', sessionId: 'impl-session', repo: '.' }); });
+  const opened = [];
+  const closers = new Set();
+  api.window.createTerminal = options => { const terminal = { creationOptions: options, show() {} }; opened.push(terminal); return terminal; };
+  api.window.onDidCloseTerminal = listener => { closers.add(listener); return { dispose: () => closers.delete(listener) }; };
+  const close = terminal => { for (const listener of [...closers]) listener(terminal); };
+
+  const resumed = await chat.delivery.resumeSession('r1', 'impl-session');
+  assert.deepEqual(resumed.knowledge, { given: true, folder: kb });
+  const [terminal] = opened;
+  assert.equal(terminal.creationOptions.cwd, repo, 'in the worktree of the session');
+  assert.deepEqual(terminal.creationOptions.shellArgs, resumeArguments('impl-session', [kb], repo));
+  assert.deepEqual(terminal.creationOptions.shellArgs.slice(0, 4), ['--resume', 'impl-session', '--permission-mode', 'default']);
+
+  // The step of the session is done, so the end of the terminal compares the folder; another terminal's end does not.
+  seen = 'second';
+  close({ name: 'another terminal' });
+  assert.equal(closers.size, 1);
+  close(terminal);
+  const changed = `The knowledge repository changed while the Implement session resumed in a terminal was open. Workers must not change it: check kb with git status.`;
+  await waitFor(() => chat.snapshot().entries.some(entry => entry.run === 'r1' && entry.text === changed), 'the comparison');
+  assert.equal(closers.size, 0, 'compared once');
+  assert.deepEqual(chat.resumed, []);
+
+  // A terminal that cannot open keeps nothing for its end.
+  const create = api.window.createTerminal;
+  api.window.createTerminal = () => { throw new Error('No terminal here.'); };
+  await assert.rejects(chat.delivery.resumeSession('r1', 'impl-session'), /No terminal here/);
+  assert.deepEqual([chat.resumed, closers.size], [[], 0]);
+  api.window.createTerminal = create;
+
+  // Git cannot describe the folder: the session, kept by an earlier version, may have had it in its instructions, so
+  // the rules still close it, without the folder to read and with nothing to compare.
+  seen = undefined;
+  const unchecked = await chat.delivery.resumeSession('r1', 'impl-session');
+  assert.equal(unchecked.knowledge.given, false);
+  const args = opened[1].creationOptions.shellArgs;
+  assert.deepEqual(args, resumeArguments('impl-session', [], repo, [kb]));
+  assert.deepEqual([args.slice(0, 4), args.includes('--add-dir'), args[4]], [['--resume', 'impl-session', '--permission-mode', 'default'], false, '--disallowedTools']);
+  assert.equal(closers.size, 0);
+
+  // Without a knowledge repository the session opens as it did before, and nothing waits for its end.
+  chat.host.knowledge = async () => undefined;
+  const plain = await chat.delivery.resumeSession('r1', 'impl-session');
+  assert.deepEqual(plain.knowledge, { given: false, reason: 'No knowledge repository is in use in this window.' });
+  assert.deepEqual(opened[2].creationOptions.shellArgs, ['--resume', 'impl-session']);
+  assert.equal(closers.size, 0);
+});
 
 test('Run Checks of the Squad view runs the verify commands in the worktree, and the run is then checked and merges without a warning', { timeout: 60_000 }, async t => {
   // A command that passes only in the repository of the run.

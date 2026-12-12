@@ -1,14 +1,46 @@
 import { createHash, createHmac } from 'node:crypto';
 import { posix, win32 } from 'node:path';
-import { readService, serviceEntry } from './squad-services';
+import { entryText, readService, serviceEntry } from './squad-services';
 
 /**
  * The agreement of a person at this computer to the commands that xDev AI runs by itself (S9,
  * docs/specs/2026-12-10-command-agreement-design.md). Plain values in and out: nothing here reads a setting, the
- * workspace state or the secret key. The settings this pull request covers: xdevAi.squad.services. The store is kept
- * per setting and per repository, so that the worktree set-up and verify commands join it without a migration.
+ * workspace state or the secret key. The services are here; the worktree set-up and check commands, whose entry is
+ * the list of one repository, are in command-agreement-lists.ts. The store is kept per setting and per repository.
  */
 export const servicesSetting = 'xdevAi.squad.services';
+export const setupSetting = 'xdevAi.squad.worktreeSetupCommands';
+/**
+ * The checks of a repository are kept under this key whichever setting supplies them: its own list in
+ * xdevAi.sdlc.repositoryVerifyCommands replaces this one, and while both are empty the allowed commands that look
+ * like checks stand in. What is agreed is the commands that would run, not the setting they come from.
+ */
+export const checksSetting = 'xdevAi.sdlc.verifyCommands';
+export const repositoryChecksSetting = 'xdevAi.sdlc.repositoryVerifyCommands';
+
+/** The commands an agreement is for: a repository's service, its worktree set-up, or its checks. */
+export type CommandKind = 'services' | 'setup' | 'checks';
+export const commandKinds: readonly CommandKind[] = ['services', 'setup', 'checks'];
+
+/** The key each kind is kept under in the store. */
+export const kindSetting: Readonly<Record<CommandKind, string>> = { services: servicesSetting, setup: setupSetting, checks: checksSetting };
+
+/** The kind of the commands a setting holds, for the settings a person agrees to; undefined for any other. */
+export function settingKind(setting: string): CommandKind | undefined {
+  return setting === servicesSetting ? 'services' : setting === setupSetting ? 'setup'
+    : setting === checksSetting || setting === repositoryChecksSetting ? 'checks' : undefined;
+}
+
+const nouns: Readonly<Record<CommandKind, string>> = { services: 'service commands', setup: 'worktree set-up commands', checks: 'check commands' };
+
+/** How a sentence names the commands of a kind, such as "check commands". */
+export function commandsNoun(kind: CommandKind): string {
+  return nouns[kind];
+}
+
+/** The titles of the two commands, as the Command Palette shows them after “xDev AI:”. */
+export const reviewTitle = 'Review Workspace Commands';
+export const withdrawTitle = 'Withdraw Agreement to Workspace Commands';
 
 /** What a person agreed to for the entry of one repository: the commands as written, and each variable's value as a keyed hash. */
 export interface AgreedService {
@@ -22,9 +54,9 @@ export interface AgreedService {
   env: Record<string, string>;
 }
 
-/** The parts of an entry that can differ from what was agreed, in the order they are named. */
-export type AgreementPart = 'folder' | 'start' | 'ready' | 'stop' | 'variables';
-const partOrder: readonly AgreementPart[] = ['folder', 'start', 'ready', 'stop', 'variables'];
+/** The parts of an entry that can differ from what was agreed, in the order they are named; `commands` is of a list. */
+export type AgreementPart = 'folder' | 'commands' | 'start' | 'ready' | 'stop' | 'variables';
+const partOrder: readonly AgreementPart[] = ['folder', 'commands', 'start', 'ready', 'stop', 'variables'];
 
 /**
  * Whether xDev AI may run the commands of an entry: `own` (only the person's user settings name the repository),
@@ -164,10 +196,26 @@ export function serviceAgreement(input: {
   return { repo: input.repo, key: found.key, terms, ...(agreed ? { agreed } : {}), state: agreementState(terms, agreed, own, input.platform) };
 }
 
-/** What the check of the setup gets of a state (PreflightRepo.serviceAgreement, serviceChanged): nothing when the commands may run. */
-export function agreementFacts(state: AgreementState | undefined): { serviceAgreement?: 'needed' | 'changed'; serviceChanged?: AgreementPart[] } {
-  if (state?.state === 'needed') return { serviceAgreement: 'needed' };
-  if (state?.state === 'changed') return { serviceAgreement: 'changed', serviceChanged: state.changed };
+/** The fields of PreflightRepo that carry the state of each kind. */
+const factFields = {
+  services: ['serviceAgreement', 'serviceChanged'], setup: ['setupAgreement', 'setupChanged'], checks: ['checksAgreement', 'checksChanged']
+} as const;
+
+/** What PreflightRepo holds of the agreements: for each kind, `needed` or `changed` with the parts. */
+export type AgreementFacts = {
+  [K in CommandKind as typeof factFields[K][0]]?: 'needed' | 'changed';
+} & {
+  [K in CommandKind as typeof factFields[K][1]]?: readonly AgreementPart[];
+};
+
+/**
+ * What the check of the setup gets of a state (PreflightRepo.serviceAgreement and serviceChanged for the services,
+ * setupAgreement and checksAgreement for the lists): nothing when the commands may run.
+ */
+export function agreementFacts(state: AgreementState | undefined, kind: CommandKind = 'services'): AgreementFacts {
+  const [field, parts] = factFields[kind];
+  if (state?.state === 'needed') return { [field]: 'needed' };
+  if (state?.state === 'changed') return { [field]: 'changed', [parts]: state.changed };
   return {};
 }
 
@@ -182,8 +230,8 @@ export function partsText(parts: readonly AgreementPart[]): string {
 }
 
 /** The title of the question for one repository. */
-export function agreementTitle(repo: string): string {
-  return `Let xDev AI run the service commands of ${repositoryLabel(repo)}?`;
+export function agreementTitle(repo: string, kind: CommandKind = 'services'): string {
+  return `Let xDev AI run the ${commandsNoun(kind)} of ${repositoryLabel(repo)}?`;
 }
 
 export const agreementEnd = 'xDev AI runs these commands on this computer at each step of a run and for its checks, and again without a question until they change.';
@@ -218,29 +266,41 @@ export function agreementText(repo: string, terms: AgreedService, agreed: Agreed
   };
 }
 
-/** Why a step does not start: the entry of its repository is not agreed to. */
-export function notAgreedText(where: string): string {
-  return `The service commands of ${where} are not agreed to on this computer. Read them with “xDev AI: Review Service Commands”, then run the step again.`;
+/** The command that shows the questions, as a sentence names it. */
+const review = `“xDev AI: ${reviewTitle}”`;
+
+/**
+ * Why a step does not start (the service or the worktree set-up commands of its repository), or why the checks of a
+ * repository ran no command: its commands are not agreed to.
+ */
+export function notAgreedText(where: string, kind: CommandKind = 'services'): string {
+  return kind === 'checks'
+    ? `The check commands of ${where} are not agreed to on this computer, so none of them ran. Read them with ${review}, then run the checks again.`
+    : `The ${commandsNoun(kind)} of ${where} are not agreed to on this computer. Read them with ${review}, then run the step again.`;
 }
 
-/** The finding of the check of the setup, for a plan or the workspace. */
-export function agreementFindingText(repo: string, state: 'needed' | 'changed', changed: readonly AgreementPart[] = []): string {
+/**
+ * The finding of the check of the setup, for a plan or the workspace. Without the service or the set-up commands no
+ * step starts; without the checks, the checks of a run there fail without running a command.
+ */
+export function agreementFindingText(repo: string, state: 'needed' | 'changed', changed: readonly AgreementPart[] = [], kind: CommandKind = 'services'): string {
   const where = repo === '.' ? 'the workspace folder' : repo;
-  const how = 'Read and agree to them with “xDev AI: Review Service Commands”, or call xdev_squad_agree_commands.';
+  const how = `Read and agree to them with ${review}, or call xdev_squad_agree_commands.`;
+  const what = kind === 'checks' ? 'so the checks of a run there fail without running a command' : 'so no step can start there';
   return state === 'needed'
-    ? `The service commands of ${where} are not agreed to on this computer, so no step can start there. ${how}`
-    : `The service commands of ${where} changed since they were agreed to on this computer (${partsText(changed)}), so no step can start there. ${how}`;
+    ? `The ${commandsNoun(kind)} of ${where} are not agreed to on this computer, ${what}. ${how}`
+    : `The ${commandsNoun(kind)} of ${where} changed since they were agreed to on this computer (${partsText(changed)}), ${what}. ${how}`;
 }
 
 /** What Finish says of a service that nothing may stop: started before stops were kept, and its entry is not agreed to. */
 export function leftRunningText(where: string): string {
-  return `The service of ${where} was left running: it was started before xDev AI kept the stop command of a service, and its commands are not agreed to on this computer, so xDev AI cannot stop it. Agree with “xDev AI: Review Service Commands”; its stop then runs when the run is removed.`;
+  return `The service of ${where} was left running: it was started before xDev AI kept the stop command of a service, and its commands are not agreed to on this computer, so xDev AI cannot stop it. Agree with ${review}; its stop then runs when the run is removed.`;
 }
 
 /** Why a run cannot be removed: a service of it runs, and no stop that may run is known for it. */
 export function cannotStopText(where: readonly string[]): string {
   const names = where.join(', ');
-  return `The service of ${names} is still running and its commands are not agreed to on this computer, so xDev AI cannot stop it. Agree with “xDev AI: Review Service Commands” and remove the run again, or choose “Remove and leave the service running”.`;
+  return `The service of ${names} is still running and its commands are not agreed to on this computer, so xDev AI cannot stop it. Agree with ${review} and remove the run again, or choose “Remove and leave the service running”.`;
 }
 
 /** The second choice of Remove. */
@@ -251,7 +311,7 @@ export const leaveRunningLabel = 'Remove and leave the service running';
  * run is known for. Squad never removes that run for room, nor cuts it from the list of runs.
  */
 export function noRoomText(limit: number, run: string, where: readonly string[]): string {
-  return `Squad keeps ${limit} runs per project, and the run that would make room, “${run}”, cannot be removed: the service of ${where.join(', ')} is still running and its commands are not agreed to on this computer, so xDev AI cannot stop it. Agree with “xDev AI: Review Service Commands”, or remove that run with “${leaveRunningLabel}”.`;
+  return `Squad keeps ${limit} runs per project, and the run that would make room, “${run}”, cannot be removed: the service of ${where.join(', ')} is still running and its commands are not agreed to on this computer, so xDev AI cannot stop it. Agree with ${review}, or remove that run with “${leaveRunningLabel}”.`;
 }
 
 /** Said in the confirmation of xdev_settings_set, inside the command block, when its yes is also the agreement. */
@@ -260,6 +320,7 @@ export const settingAgreementSentence = 'Your yes is also this computer\'s agree
 /** One line of a confirmation of xdev_settings_set is cut at 200 characters (`quoted` in squad-services.ts). */
 const lineLimit = 200;
 const plainName = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const whole = (item: unknown) => typeof item !== 'string' && typeof item !== 'number' ? true : JSON.stringify(String(item)).length <= lineLimit;
 
 /**
  * Whether the confirmation of xdev_settings_set shows every part of a services value whole: no repository key, command
@@ -267,7 +328,6 @@ const plainName = /^[A-Za-z_][A-Za-z0-9_]*$/;
  */
 export function servicesShownWhole(value: unknown): boolean {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const whole = (item: unknown) => typeof item !== 'string' && typeof item !== 'number' ? true : JSON.stringify(String(item)).length <= lineLimit;
   return Object.entries(value).every(([repo, entry]) => {
     if (!whole(repo)) return false;
     const record = entry && typeof entry === 'object' && !Array.isArray(entry) ? entry as Record<string, unknown> : {};
@@ -275,6 +335,17 @@ export function servicesShownWhole(value: unknown): boolean {
     const env = record.env && typeof record.env === 'object' && !Array.isArray(record.env) ? Object.keys(record.env) : [];
     return env.every(name => plainName.test(name) || whole(name));
   });
+}
+
+/**
+ * The same for a value of the worktree set-up, verify or repository verify commands: a list, or lists by repository.
+ * No key and no command is cut.
+ */
+export function listShownWhole(value: unknown): boolean {
+  const entries = (list: unknown) => !Array.isArray(list) || list.every(entry => whole(entryText(entry)));
+  if (Array.isArray(value)) return entries(value);
+  if (!value || typeof value !== 'object') return false;
+  return Object.entries(value).every(([repo, list]) => whole(repo) && entries(list));
 }
 
 /** A repository with an entry of a value xdev_settings_set writes, the key of that entry, and the folder it runs in. */
@@ -291,38 +362,69 @@ export function folderLines(folders: readonly WrittenFolder[]): string[] {
 /** The longest text of a question an MCP client is shown whole (`detail` of a confirmation in src/mcp.ts). */
 export const clientDetailLimit = 4_000;
 
+/** What a person agrees to for one repository's worktree set-up or checks: the commands as they run, in their order. */
+export interface AgreedCommands {
+  /** The repository's folder on this computer. */
+  root: string;
+  commands: string[];
+}
+
 /** An entry that waits for an agreement, with the question for it. */
 export interface PendingAgreement {
+  commands: CommandKind;
   repo: string;
+  /** For a service, the key its entry is written under; for a list, where it is written, such as xdevAi.sdlc.verifyCommands. */
   key: string;
   state: 'needed' | 'changed';
   changed?: AgreementPart[];
   title: string;
   detail: string;
   /** What Agree keeps: compared with the entry again before it is kept. */
-  terms: AgreedService;
+  terms: AgreedService | AgreedCommands;
 }
+
+/** One entry with its state, as the MCP tools list it: no command text, no value. */
+export interface AgreementItem {
+  commands: CommandKind;
+  repo: string;
+  /** Where the entry is written: `xdevAi.squad.services["api"]`, `xdevAi.sdlc.verifyCommands`, … */
+  from: string;
+  /** For a service, the key its entry is written under. */
+  key?: string;
+  state: AgreementState['state'];
+  changed?: AgreementPart[];
+}
+
+/** One repository's commands of one kind. */
+export interface AgreementOf { commands: CommandKind; repo: string }
 
 /**
  * What the agreement offers Squad and MCP clients (set by command-agreement-command.ts on the SquadChat). Nothing here
  * agrees by itself: `agree` and `agreeWritten` are called after a person's yes.
  */
 export interface SquadCommandAgreement {
-  /** Every repository with an entry of xdevAi.squad.services, with its state; a refused entry is left out. */
-  list(): Promise<{ repo: string; key: string; state: AgreementState['state']; changed?: AgreementPart[] }[]>;
+  /**
+   * Every repository with an entry of xdevAi.squad.services, and every repository with worktree set-up or check
+   * commands, with its state; a refused service entry is left out. `kinds` limits it to those kinds, so that a
+   * question about the services alone does not look for the repositories of the lists.
+   */
+  list(kinds?: readonly CommandKind[]): Promise<AgreementItem[]>;
   /** The entries that wait for an agreement, each with its question. */
   pending(): Promise<PendingAgreement[]>;
-  /** Keeps the agreement for one repository when its entry still has `shown`; false, and nothing kept, when it differs. */
-  agree(repo: string, shown: AgreedService, via: 'user' | 'mcp'): Promise<boolean>;
-  /** The repositories of the workspace with an entry in `value`, and the folder each runs in: what the confirmation shows. */
-  folders(value: unknown): Promise<WrittenFolder[]>;
+  /** Keeps the agreement for one repository's commands when they are still `shown`; false, and nothing kept, when they differ. */
+  agree(commands: CommandKind, repo: string, shown: AgreedService | AgreedCommands, via: 'user' | 'mcp'): Promise<boolean>;
   /**
-   * After xdev_settings_set wrote `value` to xdevAi.squad.services: keeps the agreement for each entry of `value` that is
-   * now in effect exactly as shown, in the folder `folders` showed for it. Returns the repositories agreed to.
+   * The repositories of the workspace whose commands `value` would supply when written to `setting`, and the folder each
+   * runs in: what the confirmation shows. Nothing for a setting that is not agreed to.
    */
-  agreeWritten(value: unknown, folders: readonly WrittenFolder[], via: 'user' | 'mcp'): Promise<string[]>;
+  folders(setting: string, value: unknown): Promise<WrittenFolder[]>;
+  /**
+   * After xdev_settings_set wrote `value` to `setting`: keeps the agreement for each repository whose commands in effect
+   * are now exactly what `value` supplies, in the folder `folders` showed for it. Returns the repositories agreed to.
+   */
+  agreeWritten(setting: string, value: unknown, folders: readonly WrittenFolder[], via: 'user' | 'mcp'): Promise<string[]>;
   /** The question of withdrawing: what it names. */
-  withdrawal(): Promise<{ title: string; detail: string; agreed: string[] }>;
+  withdrawal(): Promise<{ title: string; detail: string; agreed: AgreementOf[] }>;
   /** Clears every agreement of this workspace. */
-  withdraw(via: 'user' | 'mcp'): Promise<string[]>;
+  withdraw(via: 'user' | 'mcp'): Promise<AgreementOf[]>;
 }

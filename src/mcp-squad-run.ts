@@ -5,7 +5,7 @@ import type { SquadContext } from './mcp-squad';
 import type { McpTool } from './mcp-transport';
 import { approvers, chatPromptLimit } from './squad-chat';
 import { repoName } from './run-check';
-import { cannotStopText, clientDetailLimit, leaveRunningLabel, repositoryLabel } from './command-agreement';
+import { cannotStopText, clientDetailLimit, commandKinds, commandsNoun, leaveRunningLabel, repositoryLabel, reviewTitle, withdrawTitle } from './command-agreement';
 import { terminalProviderIds, type TerminalProvider } from './terminal-profiles';
 
 /** Tools that plan, run, check, combine, and deliver Squad work, use the team board, set up Spec Kit, and handle chats and runs: Squad control run. */
@@ -260,11 +260,11 @@ export function squadRunTools(ctx: SquadContext): McpTool[] {
       await squad.completeStep(findRun(runId).id, summary);
       return { run: runView(findRun(runId)) };
     }, ['runId']),
-    squadRunTool('squad_session_resume', 'Open a worker session of a run in a terminal at VS Code, so the user continues the conversation there.', {
+    squadRunTool('squad_session_resume', 'Open a worker session of a run in a terminal at VS Code, so the user continues the conversation there. "knowledge" says whether a Claude Code session may read the team’s knowledge repository (read-only, as a step continued in a terminal), or why not. The chat says whether it changed once the terminal closes, without saying again what a step of the session said; while the session’s own step is in a terminal, xdev_squad_complete_step compares the folder for both.', {
       ...runArg, sessionId: { type: 'string', maxLength: 80, description: 'A session id from xdev_squad_run.' }
     }, async ({ runId, sessionId }) => {
-      await needs(delivery().resumeSession)(findRun(runId).id, String(sessionId));
-      return { done: true };
+      const opened = await needs(delivery().resumeSession)(findRun(runId).id, String(sessionId));
+      return { done: true, ...(opened?.knowledge ? { knowledge: opened.knowledge } : {}) };
     }),
     squadRunTool('squad_discard_file', 'Put one changed file of a run back to how it was before the run. On a finished run a new local commit records this. Always asks the user first.', {
       ...runArg, file: { type: 'string', maxLength: 1_000, description: 'A changed file from xdev_squad_run with changes true.' },
@@ -292,35 +292,40 @@ export function squadRunTools(ctx: SquadContext): McpTool[] {
         `${branch ? 'Unmerged local changes on this branch are deleted. Branches already pushed stay on the remote.' : 'Its replies stay in the chat.'}${leaving}`, left.length ? leaveRunningLabel : 'Remove', signal,
         () => squad.removeRun(record.id, left.length ? { leaveServices: cannotStop } : undefined), squadStillRuns);
     }, ['runId']),
-    squadRunTool('squad_agree_commands', 'Ask the user to read and agree to the service commands (xdevAi.squad.services) of a repository that come from the workspace settings or a workspace file. Until they agree on this computer, no step starts in that repository, its checks fail, and a plan for it is not approved (the preflight finding "service"). Entries of the user\'s own settings need no agreement. The question shows every command whole and the names of the variables, never their values. Nothing is agreed before the user\'s yes: in VS Code, or in this client when xdevAi.mcp.confirmIn is client. Without repo: the one repository that waits.', {
-      repo: { type: 'string', maxLength: 300, description: 'The repository as xdev_squad_service_commands or the preflight finding names it; needed when several wait.' }
-    }, async ({ repo }, signal) => {
+    squadRunTool('squad_agree_commands', 'Ask the user to read and agree to commands that xDev AI runs by itself on this computer and that come from the workspace settings or a workspace file: the service commands of a repository (xdevAi.squad.services), its worktree set-up commands (xdevAi.squad.worktreeSetupCommands), or its check commands (its list in xdevAi.sdlc.repositoryVerifyCommands, else xdevAi.sdlc.verifyCommands, else the allowed commands that look like checks). Until they agree on this computer: with services or set-up commands waiting, no step starts in that repository and a plan for it is not approved (the preflight findings "service" and "setup-commands"); with check commands waiting, its checks run no command and give one failed check that names the setting (the finding "check-commands"). Commands of the user\'s own settings need no agreement. The question shows every command whole, the folder, and the names of variables, never their values. Nothing is agreed before the user\'s yes: in VS Code, or in this client when xdevAi.mcp.confirmIn is client. Without repo and commands: the one entry that waits; xdev_squad_workspace_commands lists them.', {
+      repo: { type: 'string', maxLength: 300, description: 'The repository as xdev_squad_workspace_commands or the preflight finding names it; needed when several wait.' },
+      commands: { type: 'string', enum: [...commandKinds], description: 'Which commands of the repository: services, setup (worktree set-up) or checks; needed when several of one repository wait.' }
+    }, async ({ repo, commands }, signal) => {
       const agreement = squad.commandAgreement;
-      if (!agreement) throw new Error('The agreement to service commands is not available in this window.');
+      if (!agreement) throw new Error('The agreement to workspace commands is not available in this window.');
       const pending = await agreement.pending();
-      if (!pending.length) return { done: false, note: 'No service command of this workspace waits for an agreement: each is agreed to on this computer or comes from the user’s own settings.' };
+      if (!pending.length) return { done: false, note: 'No command of this workspace waits for an agreement: each is agreed to on this computer or comes from the user’s own settings.' };
       const wanted = typeof repo === 'string' && repo.trim() ? repo.trim() : undefined;
-      const item = wanted ? pending.find(candidate => candidate.repo === wanted) : pending.length === 1 ? pending[0] : undefined;
-      if (!item) {
-        throw new Error(wanted ? `The service commands of ${wanted} do not wait for an agreement. These do: ${pending.map(candidate => candidate.repo).join(', ')}.` : `Several repositories wait; name one with repo: ${pending.map(candidate => candidate.repo).join(', ')}.`);
+      const kind = commandKinds.find(candidate => candidate === commands);
+      const matching = pending.filter(candidate => (!wanted || candidate.repo === wanted) && (!kind || candidate.commands === kind));
+      const names = pending.map(candidate => `${candidate.repo} (${candidate.commands})`).join(', ');
+      if (matching.length !== 1) {
+        throw new Error(matching.length ? `Several wait; name one with repo and commands: ${matching.map(candidate => `${candidate.repo} (${candidate.commands})`).join(', ')}.`
+          : `The ${kind ? commandsNoun(kind) : 'commands'}${wanted ? ` of ${wanted}` : ''} do not wait for an agreement. These do: ${names}.`);
       }
+      const [item] = matching;
       // Where the whole text does not fit, there is no yes: a client sees 4,000 characters of the question.
       if (viaClient() && item.detail.length > clientDetailLimit) {
-        throw new Error(`The service commands of ${repositoryLabel(item.repo)} are too long to show whole in the AI client, so they cannot be agreed to here. The user agrees to them in VS Code with “xDev AI: Review Service Commands”.`);
+        throw new Error(`The ${commandsNoun(item.commands)} of ${repositoryLabel(item.repo)} are too long to show whole in the AI client, so they cannot be agreed to here. The user agrees to them in VS Code with “xDev AI: ${reviewTitle}”.`);
       }
-      return afterYes('squad_agree_commands', { repo: item.repo }, item.title, item.detail, 'Agree', signal, async () => {
+      return afterYes('squad_agree_commands', { repo: item.repo, commands: item.commands }, item.title, item.detail, 'Agree', signal, async () => {
         // Read once more: an entry that changed while this waited is not agreed to.
-        if (!await agreement.agree(item.repo, item.terms, 'mcp')) {
-          throw new Error(`The service commands of ${repositoryLabel(item.repo)} changed while this waited, so nothing was agreed. Call xdev_squad_agree_commands again to show the user the new text.`);
+        if (!await agreement.agree(item.commands, item.repo, item.terms, 'mcp')) {
+          throw new Error(`The ${commandsNoun(item.commands)} of ${repositoryLabel(item.repo)} changed while this waited, so nothing was agreed. Call xdev_squad_agree_commands again to show the user the new text.`);
         }
-        return { repo: item.repo, agreed: true };
+        return { repo: item.repo, commands: item.commands, agreed: true };
       }, squadStillRuns);
     }, []),
-    squadRunTool('squad_withdraw_commands', 'Withdraw the agreement to the service commands of this workspace on this computer, as “xDev AI: Withdraw Agreement to Service Commands” does: afterwards no service command from the workspace settings runs until the user agrees again. A running service keeps the stop command it was started with. Always asks the user first.', {}, async (_args, signal) => {
+    squadRunTool('squad_withdraw_commands', `Withdraw the agreement to the commands of this workspace on this computer (service, worktree set-up and check commands), as “xDev AI: ${withdrawTitle}” does: afterwards none of them from the workspace settings runs until the user agrees again. A running service keeps the stop command it was started with. Always asks the user first.`, {}, async (_args, signal) => {
       const agreement = squad.commandAgreement;
-      if (!agreement) throw new Error('The agreement to service commands is not available in this window.');
+      if (!agreement) throw new Error('The agreement to workspace commands is not available in this window.');
       const asked = await agreement.withdrawal();
-      if (!asked.agreed.length) return { done: false, note: 'No service command is agreed to in this workspace on this computer.' };
+      if (!asked.agreed.length) return { done: false, note: 'No command is agreed to in this workspace on this computer.' };
       return afterYes('squad_withdraw_commands', {}, asked.title, asked.detail, 'Withdraw', signal, async () => ({ withdrawn: await agreement.withdraw('mcp') }), squadStillRuns);
     }, [])
   ];

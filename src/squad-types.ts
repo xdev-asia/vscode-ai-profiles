@@ -72,6 +72,32 @@ export interface RunSession {
   repo?: string;
   /** Tokens the session had used when this run of it ended, for a CLI that reports them. */
   tokens?: number;
+  /**
+   * The index of the step whose worker ran this part of the session; it moves with the step when steps are put before
+   * it (`insertSteps`). Absent in runs kept by earlier versions.
+   */
+  step?: number;
+  /**
+   * The knowledge repository its worker was given in this part of the session, which its instructions name. Absent when
+   * none was, and in runs kept by earlier versions.
+   */
+  knowledge?: string;
+}
+
+/**
+ * A worker session resumed in a terminal of this window that was given the knowledge repository: the folder, and what
+ * git saw of it when the terminal opened, or when a step of the session was compared since (`resumeKnowledge`).
+ */
+export interface ResumedSession {
+  run: string;
+  sessionId: string;
+  root: string;
+  look: string;
+  /**
+   * Set when the terminal closed while a step of the session waited in a terminal, which then compares for both: when
+   * it closed, in the order in which looks are taken, so that a look taken before is known not to cover the session.
+   */
+  closed?: number;
 }
 
 export type StepStatus = 'pending' | 'running' | 'terminal' | 'done' | 'blocked' | 'failed' | 'skipped';
@@ -328,6 +354,18 @@ export interface ServicesConfig {
   variables?(repo: string): string | undefined;
 }
 
+/**
+ * The worktree set-up or check commands of a repository with the agreement to them, from one read
+ * (command-agreement-lists.ts): what runs is the list whose state was worked out.
+ */
+export interface CommandList {
+  commands: readonly string[];
+  /** The state of the agreement to the list; a host without it runs the list as the person's own. */
+  agreement?: AgreementState;
+  /** Where the list is written, such as `xdevAi.sdlc.verifyCommands`: the check that fails in its place is named after it. */
+  from?: string;
+}
+
 /** A finished run, kept after the run itself is removed so the panel can show trends. */
 export interface RunMetric {
   time: number;
@@ -504,8 +542,11 @@ export interface WorkerHost {
   worktrees: Pick<Worktrees, 'create' | 'commit' | 'remove' | 'changes' | 'changedFiles' | 'discard'> & Partial<Pick<Worktrees, 'setup' | 'mergeBranch' | 'mergedInto' | 'startMerge' | 'finishMerge' | 'abortMerge'>>;
   /** Paths, such as node_modules, linked from the main checkout into each new worktree. */
   worktreeLinks?(): readonly string[];
-  /** Commands that prepare a new worktree of a repository, such as "cd api && uv sync"; run through check(). */
-  setupCommands?(repo: string): readonly string[];
+  /**
+   * Commands that prepare a new worktree of a repository, such as "cd api && uv sync", with the agreement to them, from
+   * one read; run through check(). Nothing of a list from a workspace file that a person here has not agreed to runs.
+   */
+  setupList?(repo: string): CommandList | Promise<CommandList>;
   /**
    * xdevAi.squad.services as written, whether the workspace is trusted, and the state of the agreement to each entry,
    * from one read. The commands run through check(); nothing runs in an untrusted workspace, and nothing of an entry
@@ -564,6 +605,11 @@ export interface WorkerHost {
   quota?(profile: TerminalProfile): Promise<number | undefined>;
   /** The quality-gate commands the SDLC Verify stage runs in a repository's worktree. */
   verifyCommands?(repo?: string): readonly string[];
+  /**
+   * The same with the agreement to them, from one read, when the checks of one repository run: what runs is this list.
+   * A host without it runs verifyCommands as the person's own.
+   */
+  verifyList?(repo?: string): CommandList | Promise<CommandList>;
   /** Runs one quality-gate command through the shell in a folder. */
   check?(cwd: string, command: string, signal: AbortSignal, env?: Readonly<Record<string, string>>): Promise<{ code: number | null; output: string; ms: number }>;
   /** Adds an approved changelog entry to CHANGELOG.md in a folder. */
@@ -733,6 +779,12 @@ export function archiveChat(state: Thread): void {
   ].slice(0, chatLimit);
 }
 
+/** Puts steps into a run at `at`, and moves the step index each worker session keeps with the steps that move. */
+export function insertSteps(saved: RunRecord, at: number, steps: readonly RunStep[]): void {
+  saved.steps.splice(at, 0, ...steps);
+  for (const session of saved.sessions) if (session.step !== undefined && session.step >= at) session.step += steps.length;
+}
+
 /**
  * The end time of a step that is skipped or closed while someone worked in it, in a terminal or as a worker: they may
  * have changed files. A step that never started changed none and gets no end time.
@@ -795,8 +847,8 @@ export interface SquadDelivery {
   health?(runId: string): Promise<string[]>;
   /** Opens the current step of a run in an interactive Claude Code terminal at VS Code, and says whether it got the knowledge repository. */
   openStep?(runId: string, brief?: string): Promise<{ knowledge?: TerminalKnowledge } | undefined>;
-  /** Opens a worker session of a run in a terminal at VS Code. */
-  resumeSession?(runId: string, sessionId: string): Promise<void>;
+  /** Opens a worker session of a run in a terminal at VS Code, and says whether it got the knowledge repository. */
+  resumeSession?(runId: string, sessionId: string): Promise<{ knowledge?: TerminalKnowledge } | void>;
   /** Gives a role, or every role with `all`, an account; an empty account takes it away from one role. */
   assignRole?(role: Role | 'all', account: string): Promise<void>;
   /** Squad worktrees of this workspace's repositories that no run in this window uses. */

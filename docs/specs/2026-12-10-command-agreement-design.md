@@ -299,6 +299,83 @@ The branch is merged with the S5 split, so the code is not where the table **Fil
 - **Names in sentences.** The chat, the step summary and the remove refusal call the first folder "workspace" (`repoName()`), as the existing service sentences do. The dialog, the warning and the preflight finding say "the workspace folder".
 - **Audit.** `commands_agree` holds the setting, the repository, the folder, the three commands and the names of the variables. `commands_withdraw` holds the setting and the repositories. Each has source `user` or `mcp`. The MCP tools are logged under their own names with `{ repo }` only.
 
+### The second pull request
+
+The second pull request (`feat/command-agreement-checks`) gives the same agreement to `xdevAi.squad.worktreeSetupCommands`, `xdevAi.sdlc.verifyCommands` and `xdevAi.sdlc.repositoryVerifyCommands`. The pure part is in `src/command-agreement-lists.ts`; the store, the questions and the warning stay in `src/command-agreement-command.ts`.
+
+**What is agreed to**
+
+- **An entry is the list of one repository.** From one read of the settings, `listAgreement()` works out the commands that would run for a repository, in their order, whatever setting they come from. It keeps `{ root, commands }` (`AgreedCommands`).
+  - The commands are kept as they run, with a `{ cwd, command }` entry as `cd cwd && command` (`readCommands()`), not as written.
+  - The parts that can change are `folder` and `commands`. The order of the commands is part of the list.
+  - A list with no command has no state, because nothing runs: no list set, an own list `[]`, or an untrusted workspace.
+- **Store keys.** The set-up lists are kept under `xdevAi.squad.worktreeSetupCommands`, and the checks under `xdevAi.sdlc.verifyCommands`, next to `xdevAi.squad.services`. Nothing is migrated.
+  - The checks are kept under one key whichever setting supplies them. A repository's list in `repositoryVerifyCommands` replaces the verify commands, so the two are one list per repository.
+  - The same commands from the other setting are not asked again ("whatever setting they come from").
+- **The person's own list.** A list is the person's own when no workspace-level value of a setting that decides it reads anything for the repository (`decidingSettings()`).
+  - The set-up is decided by `worktreeSetupCommands`: one list for every repository, or the repository's own key.
+  - The checks are read in order until one setting supplies them: the repository's own list in `repositoryVerifyCommands`, then `verifyCommands`, then the allowed commands. The allowed commands are `workerAllowedCommands` in the first folder, plus the repository's own `repositoryAllowedCommands`.
+  - Each setting up to the one that supplied the list counts. A workspace value of an earlier setting can be what makes the later one supply the list: an empty `verifyCommands: []`, or an own list that is ignored.
+  - So the user's verify commands next to workspace allowed commands are the person's own. The user's allowed commands under a workspace `verifyCommands: []` are not.
+  - In the settings keyed by repository (`worktreeSetupCommands` as an object, `repositoryVerifyCommands`, `repositoryAllowedCommands`), a workspace-level key of the repository decides whatever it holds (`repositoryKeys()`, `setupKeys()`).
+    - VS Code joins an object setting of the user and the workspace key by key, so a workspace `{ ".": null }`, `"x"` or `{}` replaces the person's list of that key.
+    - Example: the user's `repositoryVerifyCommands: { ".": [] }` (no checks) under a workspace `{ ".": null }` gives the allowed commands by default as the checks, and they ask. So does a workspace `{ "*": null }` that makes the person's list of `api` run in place of their list for all.
+    - A workspace value that is not an object replaces every list of the person, so it decides too. An object without the repository's key, `{}` included, decides nothing.
+    - The keys are read as the lists are: a backslash as `/` (not for the set-up), no slash at the end, `.` for the first folder. The services did this already: `serviceEntry()` keeps a key whatever it holds.
+- **While `verifyCommands` is empty.** The checks are the allowed commands that look like checks (`verifyFor()`), so those are what is agreed to.
+  - A new allowed command that looks like a check changes the list and asks again. Such a command has `test`, `lint`, `build`, `check`, `typecheck`, `tsc` or `vet` as a word.
+  - Any other new allowed command changes nothing.
+  - The question says: "They come from the allowed commands that look like checks (xdevAi.squad.workerAllowedCommands), because no check is set in xdevAi.sdlc.verifyCommands, in …".
+- **A folder after the first without its own list** gets `verifyCommands`, as before (`verifyPlanFor()`).
+  - Its checks are a list of their own, agreed to per repository with its folder. The first folder's agreement agrees to nothing of it.
+  - So one `verifyCommands` from a workspace file asks once per repository.
+  - Without `verifyCommands`, it falls back to its own `repositoryAllowedCommands` only, and that is what it agrees to.
+- **Which repositories.** The set-up is asked for every repository of the workspace, as the services are. The checks are asked for the same repositories and the workspace folder itself (`.`): the Verify stage checks it without a run, whether or not it is a repository.
+- **When the repositories are looked for.** Finding the repositories runs `git` in the folders of the workspace. `workerAllowedCommands` holds three commands by default, so a list setting always has a value.
+  - The warning is worked out at the start, when a watched setting changes, when the workspace is trusted, and when a folder is added to the workspace or removed from it. An added folder can bring repositories whose commands the workspace file already names. This was missing for the services on `main` too. A change of the folders also drops the kept findings of a pending plan (`after()`), as a change of the settings does.
+  - The warning, **Review Workspace Commands** and `xdev_squad_agree_commands` want only what waits. They look at the lists only when a workspace level holds a value of a list setting (`listsFromWorkspace()`). Without one, every list is the person's own and none waits.
+  - `xdev_squad_service_commands` asks for the services alone (`list(['services'])`), so it looks for the repositories only when `xdevAi.squad.services` has an entry, as in the first pull request.
+  - `xdev_squad_workspace_commands` lists the person's own lists too, so it looks whenever a list setting has a value, but not in an untrusted workspace, where no list runs and none has a state.
+
+**Running the commands**
+
+- **One read.** `WorkerHost.setupList(repo)` replaces `setupCommands`, and `WorkerHost.verifyList(repo)` is new. Each returns `CommandList { commands, agreement, from }` from one read (`commandList()` in `src/command-agreement-command.ts`).
+  - `setupTree()` runs the commands of that read.
+  - `verifyRun()` and `verifyStage()` still plan with `verifyCommands()`, which decides whether there is anything to check.
+  - Before the checks of each repository, they read the list once more with `checksFor()` (`src/squad-run.ts`). The commands of that read run, not the planned ones.
+  - A host without `verifyList` (the tests, an older host) runs the planned commands as the person's own.
+- **Without the agreement, the set-up.** `setupTree()` throws before any set-up command, the service and the worker: "The worktree set-up commands of <repository> are not agreed to on this computer. Read them with “xDev AI: Review Workspace Commands”, then run the step again." A worktree whose set-up is done is not set up again, and its list is not read.
+- **Without the agreement, the checks.** No command runs, not the service's either, and there is one failed check. The chat of the run says it. Masking of the output and the time limit of a check are as before. The failed check has:
+  - `command`: where the list is written (`from`). That is `xdevAi.sdlc.verifyCommands` or `xdevAi.sdlc.repositoryVerifyCommands["<key>"]`. For the allowed commands it is `xdevAi.squad.workerAllowedCommands`, or `xdevAi.squad.repositoryAllowedCommands["<key>"]` in a folder after the first.
+  - `ok` false, `code` null and `ms` 0.
+  - `output`: "The check commands of <repository> are not agreed to on this computer, so none of them ran. Read them with “xDev AI: Review Workspace Commands”, then run the checks again."
+- **The preflight** has two new codes. `PreflightRepo` has `setupAgreement`, `setupChanged`, `checksAgreement` and `checksChanged`. `preflightFacts()` fills them with `agreementFacts(state, kind)` from one `commandStates()` read.
+  - `setup-commands` ("Worktree set-up") has level `stop`: the step fails before its worker, as for the service.
+  - `check-commands` ("Check commands") has level `warn`: the steps run, and only the checks fail.
+
+**The commands and MCP**
+
+- **The two commands.** Their titles are now **Review Workspace Commands** and **Withdraw Agreement to Workspace Commands**, because they cover three kinds and "Service" would mislead.
+  - The ids stay `xdevAi.squad.reviewCommands` and `xdevAi.squad.withdrawCommands`, so no alias is needed.
+  - Every sentence that named the old title names the new one.
+  - The questions come one per repository and kind: the services first, then the set-up, then the checks.
+  - The warning names each kind. It ends with "No step can start there …" when no check list waits, "The checks of a run there fail …" when only check lists wait, and "Nothing of them runs …" otherwise.
+  - Withdrawing clears every kind. The audit log gets one `commands_withdraw` for each setting that had agreements.
+  - `commands_agree` of a list holds the setting, the repository, the folder and the commands.
+- **MCP tools.**
+  - The new read tool `xdev_squad_workspace_commands` returns `{ commands: [{ commands, repo, from, key?, state, changed? }] }`, where `commands` is `services`, `setup` or `checks`.
+  - `xdev_squad_service_commands` keeps its name and its answer, for the services alone, because the README named it.
+  - `xdev_squad_agree_commands` takes `commands` (`services`, `setup` or `checks`) next to `repo`. Without them it asks for the one entry that waits. When several match, it names them as `repo (kind)`. Its result and its log entry carry `commands` too.
+  - `xdev_squad_withdraw_commands` returns `withdrawn` as `{ commands, repo }` entries.
+  - `SquadCommandAgreement.agree` takes the kind first; `folders` and `agreeWritten` take the setting first.
+- **`xdev_settings_set`** of the three settings is the agreement, under the rules of the services.
+  - The command block shows every entry whole (`listShownWhole()`: no key and no command over 200 characters).
+  - The block has a `folder:` line for each repository whose list the written value would give (`writtenList()`, the other settings as they are).
+  - After the yes, a repository is agreed to only when its list in effect is exactly what the written value gives it, in the folder that was shown.
+  - Writing `verifyCommands` agrees to the repositories whose checks it supplies, not to one with its own list. Writing an empty list agrees to nothing.
+  - In an untrusted workspace no folder is shown, and the yes agrees to nothing.
+- **What is not an agreement.** Two writes are no agreement by themselves: a value saved in **Squad → Project** (`saveSetupValue()` writes `verifyCommands` and `workerAllowedCommands` to the workspace settings), and a preset (`xdev_project_apply_preset`). The warning asks after the save.
+
 ## Not verified
 
 - How VS Code treats a setting without `scope`, and how it joins an object setting of the user and the workspace: not run here. The repository shows only that the code writes such settings to the workspace target (`host.setting` in `src/mcp.ts`, `choose()` in `src/knowledge-command.ts`). Part 3 does not depend on it.

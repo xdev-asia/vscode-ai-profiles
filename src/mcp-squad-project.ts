@@ -200,6 +200,18 @@ export function squadProjectTools(ctx: SquadContext): McpTool[] {
       return afterYes('notion_publish', { what, name }, `Publish ${subject} to Notion?`, 'Its content is sent to Notion and shown under the project’s documents page, to everyone who can open that page.', 'Publish', signal,
         async () => ({ page: await squad.notion!.publish(what, typeof name === 'string' ? name.trim() : undefined) }), squadStillRuns);
     }, ['what']),
+    squadRunTool('knowledge_update', 'Update the team’s knowledge repository of this window as “xDev AI: Update Knowledge Repository” does: ask its remote, then fast-forward the clone to its remote branch. Refused, with the reason and nothing changed, when the clone has local changes or commits of its own: the user updates it by hand then. A clone that is up to date needs no update and nothing is asked. Otherwise always asks the user first. Returns the state after it: head, behind, ahead, localChanges, askedRemote (false when the remote could not be asked; the clone then moves only to what an earlier fetch brought), canUpdate, and the message the command shows. Refused, with nothing changed, when another repository was chosen while the question waited. xdev_knowledge_status asks the remote too and does not move the clone.', {}, async (_args, signal) => {
+      const knowledge = squad.knowledge;
+      if (!knowledge?.update) throw new Error('The knowledge repository is not available in this window.');
+      // Asked first, with nothing changed: a refusal and a clone with nothing to take need no yes.
+      const now = await knowledge.update(false);
+      if (now.canUpdate !== true) return { done: false, ...now };
+      const commits = `${String(now.behind)} commit${now.behind === 1 ? '' : 's'}`;
+      return afterYes('knowledge_update', {}, 'Update the knowledge repository?',
+        `${String(now.folder)} is ${commits} behind its remote${now.branch ? ` on ${String(now.branch)}` : ''}${now.askedRemote ? '' : ', as of an earlier fetch'}. It moves forward to the remote’s commit; nothing of yours there is changed. A step that runs, or waits in a terminal, meanwhile will say that the repository changed.`,
+        // The yes is for the folder it names: another one chosen while the question waited is refused.
+        'Update', signal, () => knowledge.update!(true, String(now.folder)), squadStillRuns);
+    }, []),
     squadRunTool('squad_stop', 'Stop Squad work that is running now: the step of one run when runId is given, otherwise every step and request.', runArg, ({ runId }) => {
       squad.cancel(typeof runId === 'string' && runId ? findRun(runId).id : undefined);
       return activity();

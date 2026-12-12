@@ -389,6 +389,64 @@ test('Update says so when the remote could not be asked, instead of “up to dat
   assert.equal((await window.workspaceKnowledge()).index.head, newest);
 });
 
+test('MCP clients update the clone as Update does: asked first with nothing moved, the same refusals, MCP in the audit log, and the line follows', async t => {
+  const repo = repository(t, { 'README.md': '# Knowledge\n' });
+  const window = open(t, [['kb', repo.kb]]);
+  const knowledge = window.squad.knowledge;
+  await assert.rejects(knowledge.update(), /No knowledge repository is chosen/);
+  await window.choose();
+  for (let round = 0; !window.knowledgeBehind() && round < 500; round++) await wait(20);
+  let state = await knowledge.update(false);
+  assert.deepEqual([state.folder, state.behind, state.canUpdate, state.askedRemote, state.message], [repo.kb, 0, false, true, 'The knowledge repository is up to date.']);
+
+  // A teammate pushes. The status asks the remote, as the check every 15 minutes does, and the line follows it.
+  const other = join(repo.base, 'other');
+  sh(repo.base, 'clone', '--quiet', repo.origin, other);
+  identify(other, 'Khoa');
+  repo.commit(other, { 'b.md': '# B\n' }, 'Add B');
+  sh(other, 'push', '--quiet', 'origin', 'HEAD:main');
+  let before = window.changes;
+  assert.equal((await knowledge.status()).behind, 1);
+  assert.ok(window.changes > before, 'the view is drawn again');
+  assert.equal(window.knowledgeLine().action, 'update');
+
+  // Asked again, with nothing moved: how far behind, and the line follows.
+  const newest = repo.commit(other, { 'c.md': '# C\n' }, 'Add C');
+  sh(other, 'push', '--quiet', 'origin', 'HEAD:main');
+  before = window.changes;
+  const head = sh(repo.kb, 'rev-parse', 'HEAD').trim();
+  state = await knowledge.update(false);
+  assert.deepEqual([state.head, state.behind, state.canUpdate, state.moved, state.message], [head, 2, true, undefined, 'The knowledge repository is 2 commits behind its remote.']);
+  assert.equal(sh(repo.kb, 'rev-parse', 'HEAD').trim(), head, 'not moved');
+  assert.ok(window.changes > before);
+  assert.ok(!window.audited.some(entry => entry[1] === 'knowledge_update'), 'asking is no update');
+
+  // Local changes: refused with the words of the command, asked or not, and nothing moves.
+  writeFileSync(join(repo.kb, 'README.md'), '# Changed here\n');
+  for (const apply of [false, true]) {
+    await assert.rejects(knowledge.update(apply), error => error.message === 'The knowledge repository has local changes. Commit or stash them, then update it by hand.');
+  }
+  assert.equal(sh(repo.kb, 'rev-parse', 'HEAD').trim(), head);
+  assert.equal(window.knowledgeLine().action, undefined, 'the line offers nothing that would touch them');
+  sh(repo.kb, 'checkout', '--', 'README.md');
+
+  // A yes given for another folder than the one chosen now updates nothing.
+  const elsewhere = join(repo.base, 'elsewhere');
+  await assert.rejects(knowledge.update(true, elsewhere), error => error.message === `Another knowledge repository, ${repo.kb}, was chosen after the yes to update ${elsewhere}. Nothing was updated.`);
+  assert.equal(sh(repo.kb, 'rev-parse', 'HEAD').trim(), head);
+  assert.ok(!window.audited.some(entry => entry[1] === 'knowledge_update'));
+
+  // The update of the folder the yes was for: the clone moves, MCP is named in the audit log, and the state after is returned.
+  const said = window.said.length;
+  state = await knowledge.update(true, repo.kb);
+  assert.deepEqual([state.from, state.head, state.moved, state.behind, state.canUpdate, state.askedRemote, state.message],
+    [head, newest, true, 0, false, true, `The knowledge repository is now at ${newest.slice(0, 8)}.`]);
+  const [source, action, ok, details] = window.audited.at(-1);
+  assert.deepEqual([source, action, ok, details.from, details.to], ['mcp', 'knowledge_update', true, head.slice(0, 12), newest.slice(0, 12)]);
+  assert.equal(window.knowledgeLine(), undefined);
+  assert.equal(window.said.length, said, 'the client says it; VS Code shows nothing');
+});
+
 test('the line of the Squad view: Update for a clone that is only behind, Choose for a choice that is not used any more, and nothing when all is well', async t => {
   const repo = repository(t, { 'README.md': '# Knowledge\n' });
   const window = open(t, [['kb', repo.kb]]);

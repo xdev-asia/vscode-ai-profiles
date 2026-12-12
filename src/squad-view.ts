@@ -34,7 +34,7 @@ import { findCard, kanbanBoard, kanbanMove, kanbanPage, remainingSteps, type Kan
 import { CodegraphPauses, workspaceRepositories } from './squad-codegraph';
 import { knowledgeLine } from './knowledge-command';
 import { sessionIdPattern } from './squad-codex';
-import { commandText, launch, readCommands, terminalArguments, workerSummary } from './squad-worker';
+import { commandText, launch, readCommands, resumeArguments, terminalArguments, workerSummary } from './squad-worker';
 import { findingName, type PreflightFinding } from './squad-preflight';
 import { git, validBranch, Worktrees, type LeftoverWorktree, type MergeRequestMode } from './squad-worktree';
 import { mergeSkills, readSyncFolder, syncProfileSkills, writeSyncFolder } from './skill-sync';
@@ -1846,8 +1846,13 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     await vscode.window.showTextDocument(document, { preview: true });
   }
 
-  /** @internal */
-  async resumeSession(id: unknown, sessionId: unknown): Promise<void> {
+  /**
+   * Opens a worker's session in an interactive terminal. A Claude Code session gets the knowledge repository as a step
+   * continued in a terminal does (`SquadChat.resumeKnowledge`), and the folder is compared when this window sees the
+   * terminal close. A Codex session opens as before, without the folder.
+   * @internal
+   */
+  async resumeSession(id: unknown, sessionId: unknown): Promise<{ knowledge: TerminalKnowledge }> {
     const run = this.requireRun(id);
     const session = run.sessions.find(candidate => candidate.sessionId === sessionId);
     if (!session) throw new Error('This worker session is no longer available.');
@@ -1856,9 +1861,39 @@ class SquadView implements vscode.WebviewViewProvider, vscode.Disposable {
     const profile: TerminalProfile | undefined = (await this.profiles.list()).find(candidate => terminalProfileId(candidate) === session.profileId);
     if (!profile || (profile.provider !== 'claude' && profile.provider !== 'codex')) throw new Error('The account for this session was removed.');
     if (!sessionIdPattern.test(session.sessionId)) throw new Error('This session id cannot be resumed.');
-    // Codex keeps the sign-in of an account from xDev AI in a file in the account's folder.
-    const args = profile.provider === 'codex' ? ['-c', 'cli_auth_credentials_store=file', 'resume', session.sessionId] : ['--resume', session.sessionId];
-    this.openClaudeTerminal(`${session.role} · ${session.profile}`, profile, tree.path, await this.cliExecutable(profile.provider), args);
+    const name = `${session.role} · ${session.profile}`;
+    const executable = await this.cliExecutable(profile.provider);
+    if (profile.provider === 'codex') {
+      // Codex keeps the sign-in of an account from xDev AI in a file in the account's folder.
+      this.openClaudeTerminal(name, profile, tree.path, executable, ['-c', 'cli_auth_credentials_store=file', 'resume', session.sessionId]);
+      return { knowledge: { given: false, reason: 'Only a Claude Code session resumed in a terminal is given the knowledge repository; a Codex session opens without it.' } };
+    }
+    // What a .cmd install cannot be given is refused before anything is said or kept: the knowledge repository's path
+    // is left out by resumeKnowledge, and the other arguments are fixed text or written from that path.
+    launch(executable, ['--resume', session.sessionId]);
+    const script = process.platform === 'win32' && /\.cmd$/i.test(executable);
+    const resumed = await this.teamChat.resumeKnowledge(run.id, session.sessionId, tree.path, script);
+    const ended = resumed.ended;
+    let terminal: vscode.Terminal;
+    try {
+      terminal = this.openClaudeTerminal(name, profile, tree.path, executable, resumeArguments(session.sessionId, resumed.readDirs, tree.path, resumed.closedDirs));
+    } catch (error) {
+      // Nothing opened: what was kept for the terminal is let go.
+      if (ended) await ended();
+      throw error;
+    }
+    if (ended) {
+      // VS Code says so when the session exits or the person closes the terminal, not when the window closes first.
+      // Move Terminal into New Window keeps the terminal open. Detach Session, or dragging the terminal into another
+      // VS Code window, closes it here while the session goes on, with the exit status a close by the person has: the
+      // folder is compared then.
+      const closed = vscode.window.onDidCloseTerminal(candidate => {
+        if (candidate !== terminal) return;
+        closed.dispose();
+        void ended();
+      });
+    }
+    return { knowledge: resumed.knowledge };
   }
 
   /** @internal */

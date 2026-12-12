@@ -10,7 +10,7 @@ import { readCommands, splitCommand, type DroppedCommand } from './squad-worker'
  * says what will go wrong; a `note` says what cannot be done, such as checking a run.
  */
 export type PreflightLevel = 'stop' | 'warn' | 'note';
-export type PreflightCode = 'shell' | 'dropped-command' | 'no-verify' | 'same-account' | 'command-not-allowed' | 'service' | 'git-bash-holder';
+export type PreflightCode = 'shell' | 'dropped-command' | 'no-verify' | 'same-account' | 'command-not-allowed' | 'service' | 'setup-commands' | 'check-commands' | 'git-bash-holder';
 
 export interface PreflightFinding {
   level: PreflightLevel;
@@ -52,6 +52,12 @@ export interface PreflightRepo {
   serviceAgreement?: 'needed' | 'changed';
   /** What changed since the agreement, for `changed`. */
   serviceChanged?: readonly AgreementPart[];
+  /** The same for the worktree set-up commands of the repository (command-agreement-lists.ts). */
+  setupAgreement?: 'needed' | 'changed';
+  setupChanged?: readonly AgreementPart[];
+  /** The same for its checks, whichever setting supplies them. */
+  checksAgreement?: 'needed' | 'changed';
+  checksChanged?: readonly AgreementPart[];
 }
 
 export interface PreflightInput {
@@ -84,7 +90,8 @@ export const holderFindingText = 'The Git Bash process that xDev AI keeps runnin
 
 const names: Record<PreflightCode, string> = {
   shell: 'Shell cannot start', 'dropped-command': 'Dropped command', 'no-verify': 'No checks',
-  'same-account': 'Same account', 'command-not-allowed': 'Command not allowed', service: 'Service', 'git-bash-holder': 'Git Bash holder'
+  'same-account': 'Same account', 'command-not-allowed': 'Command not allowed', service: 'Service', 'setup-commands': 'Worktree set-up',
+  'check-commands': 'Check commands', 'git-bash-holder': 'Git Bash holder'
 };
 
 /** The short plain name of a finding's code. */
@@ -236,6 +243,10 @@ export function preflight(input: PreflightInput): PreflightFinding[] {
     if (facts.service) found.push({ level: 'warn', code: 'service', repo, text: facts.service });
     // A step there fails before its worker starts, so the plan is not approved: the dialog is where the commands are read.
     if (facts.serviceAgreement) found.push({ level: 'stop', code: 'service', repo, text: agreementFindingText(repo, facts.serviceAgreement, facts.serviceChanged) });
+    // The set-up commands run before the first worker, so a step there fails as for the service.
+    if (facts.setupAgreement) found.push({ level: 'stop', code: 'setup-commands', repo, text: agreementFindingText(repo, facts.setupAgreement, facts.setupChanged, 'setup') });
+    // The steps run; only the checks fail, with one check that names the setting, until a person here agrees.
+    if (facts.checksAgreement) found.push({ level: 'warn', code: 'check-commands', repo, text: agreementFindingText(repo, facts.checksAgreement, facts.checksChanged, 'checks') });
   }
   const accounts = new Set(tasks.filter(task => task.role === 'Implement' && task.account).map(task => task.account));
   if ((input.accountsAvailable ?? 2) > 1) {

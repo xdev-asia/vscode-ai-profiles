@@ -341,11 +341,15 @@ export function knowledgeNotice(state: KnowledgeState | undefined): string | und
   return `The knowledge repository is ${commits} behind and ${state.dirty ? 'has local changes' : state.ahead ? `${state.ahead} ahead` : 'not on a branch'}: update it by hand`;
 }
 
-/** Fast-forwards the clone to its remote branch. It refuses when that would touch the user's work. */
-export async function updateKnowledge(root: string, git: KnowledgeGit): Promise<KnowledgeState> {
+/**
+ * Fast-forwards the clone to its remote branch. It refuses when that would touch the user's work. With `apply` false it
+ * asks the remote and refuses alike, and returns the state without moving the clone.
+ */
+export async function updateKnowledge(root: string, git: KnowledgeGit, apply = true): Promise<KnowledgeState> {
   const state = await knowledgeState(root, git, true);
   if (!state.behind) return state;
   if (!canUpdateKnowledge(state)) throw new Error(state.dirty ? 'The knowledge repository has local changes. Commit or stash them, then update it by hand.' : 'The knowledge repository has commits of its own. Update it by hand.');
+  if (!apply) return state;
   await git(['merge', '--ff-only', '@{upstream}'], root);
   // `fetched` stays what this update found: false when the clone moved only to what an earlier fetch had brought.
   return { ...await knowledgeState(root, git, false), fetched: state.fetched };
